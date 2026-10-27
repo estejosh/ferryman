@@ -10005,7 +10005,7 @@ async fn agent_command(command: Agent) -> Result<()> {
                 println!("  hours      {window}");
             }
             println!(
-                "  memory    {} MB available / keeps {} MB free",
+                "  memory     {} MB available / keeps {} MB free",
                 status
                     .memory_available_mb
                     .map(|mb| mb.to_string())
