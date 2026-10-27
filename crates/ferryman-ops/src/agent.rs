@@ -3284,7 +3284,7 @@ pub async fn work_once(
     note_engines(route, config, &identity, report).await;
     let held = hold_off(route, config, !waiting.is_empty())?;
     let waiting_ids: Vec<String> = waiting.iter().map(|task| task.order.id.clone()).collect();
-    note_outage(route, config, &identity, &waiting_ids, report);
+    note_outage(config, &waiting_ids, report);
     note_presence(route, &identity, held.clone(), report);
     if let Some(reason) = held {
         // Only said when there was work to decline: an idle machine stays quiet, and
@@ -3985,18 +3985,11 @@ fn watch_stuck(
 /// Tell the owner when no engine here can work, and when that clears: one notice per
 /// outage, again daily while it lasts (see [`crate::engines::outage_step`]). Best effort,
 /// and retried next pass when it could not be sent.
-fn note_outage(
-    route: &ProjectRoute,
-    config: &AgentConfig,
-    identity: &AgentIdentity,
-    held: &[String],
-    report: &dyn Progress,
-) {
+fn note_outage(config: &AgentConfig, held: &[String], report: &dyn Progress) {
     let now = chrono::Utc::now();
     let ledger = crate::engines::Ledger::load(&config.agent);
     let lines = crate::engines::none_can_work(&config.engines, &ledger, now);
     let machine = ferryman_channel::receipts::machine_label();
-    let prefix = ferryman_channel::policy::no_engine_prefix(&config.agent);
     match crate::engines::outage_step(&config.agent, lines.is_some(), now) {
         crate::engines::OutageStep::Quiet => {}
         crate::engines::OutageStep::Tell { since } => {
@@ -4006,25 +3999,60 @@ fn note_outage(
                 since.format("%a %H:%M UTC"),
                 lines.join("; ")
             ));
-            let id = format!("{prefix}{}", now.timestamp());
-            match ferryman_channel::policy::ask_no_engine(
-                route, identity, &id, &machine, &lines, since, held,
-            ) {
-                Ok(_) => crate::engines::outage_told(&config.agent, now),
-                Err(error) => report.warn(&format!("could not tell the owner: {error:#}")),
+            let text = format!(
+                "No engine on {machine} can work, since {}: {}. Work held: {}. Top up the                  engine's credit or add another engine to this agent's agent.toml.",
+                since.format("%a %H:%M UTC"),
+                lines.join("; "),
+                if held.is_empty() {
+                    "none".into()
+                } else {
+                    held.join(", ")
+                }
+            );
+            if send_engine_notice(&machine, "down", text, now, report) {
+                crate::engines::outage_told(&config.agent, now);
             }
         }
         crate::engines::OutageStep::Resolved { since } => {
-            let id = format!("{}back-{}", prefix, now.timestamp());
-            match ferryman_channel::policy::ask_engines_back(
-                route, identity, &id, &machine, since, now,
-            ) {
-                Ok(_) => {
-                    report.info("an engine can work again; the owner has been told");
-                    crate::engines::outage_cleared(&config.agent);
-                }
-                Err(error) => report.warn(&format!("could not tell the owner: {error:#}")),
+            let text = format!(
+                "Resolved: an engine on {machine} can work again (down since {}).",
+                since.format("%a %H:%M UTC")
+            );
+            if send_engine_notice(&machine, "up", text, now, report) {
+                report.info("an engine can work again; the owner has been told");
+                crate::engines::outage_cleared(&config.agent);
             }
+        }
+    }
+}
+
+/// Hand the operator notice to `ferry notify`'s inbox. False (so it is retried next pass)
+/// when it could not be written.
+fn send_engine_notice(
+    machine: &str,
+    state: &str,
+    text: String,
+    at: chrono::DateTime<chrono::Utc>,
+    report: &dyn Progress,
+) -> bool {
+    use ferryman_channel::notices;
+    let Some(dir) = notices::dir() else {
+        report.warn("no machine state folder; the engine notice was not sent");
+        return false;
+    };
+    let notice = notices::Notice {
+        source: "ferryman-engines".into(),
+        subject: machine.into(),
+        state: state.into(),
+        level: notices::Level::Act,
+        text,
+        at,
+    };
+    match notices::submit(&dir, &notice) {
+        Ok(_) => true,
+        Err(error) => {
+            report.warn(&format!("could not tell the owner: {error:#}"));
+            false
         }
     }
 }
@@ -10508,16 +10536,15 @@ engine.coder.model = "big-coder"
     fn no_engine_able_to_work_tells_the_owner_once_a_day_and_says_when_it_clears() {
         hermetic_machine();
         let comms = tempfile::tempdir().unwrap();
-        let (route, config) = channel_with_order_for_wisp(comms.path(), "t-held", NO_ENGINE);
-        let identity = AgentIdentity::from_seed("wisp", [7; 32]);
+        let (_, config) = channel_with_order_for_wisp(comms.path(), "t-held", NO_ENGINE);
         let engine = config.engines[0].name.clone();
         let held = vec!["t-held".to_string()];
-        let prefix = ferryman_channel::policy::no_engine_prefix("wisp");
-        let notices = || {
-            ferryman_channel::questions::pending(&route)
-                .into_iter()
-                .filter(|question| question.id.starts_with(&prefix))
-                .collect::<Vec<_>>()
+        let mut seen = Vec::new();
+        let mut notices = || {
+            seen.extend(
+                ferryman_channel::notices::take_inbox(&ferryman_channel::notices::dir().unwrap()).0,
+            );
+            seen.clone()
         };
 
         crate::engines::mark_exhausted(
@@ -10526,16 +10553,10 @@ engine.coder.model = "big-coder"
             chrono::Utc::now() + chrono::Duration::hours(6),
             "Insufficient Balance",
         );
-        note_outage(&route, &config, &identity, &held, &crate::Silent);
+        note_outage(&config, &held, &crate::Silent);
         let first = notices();
         assert_eq!(first.len(), 1, "{first:?}");
-        for needle in [
-            &engine,
-            "Insufficient Balance",
-            "t-held",
-            "topping up",
-            "since",
-        ] {
+        for needle in [&engine, "Insufficient Balance", "t-held", "Top up", "since"] {
             assert!(
                 first[0].text.contains(needle),
                 "{needle}: {}",
@@ -10544,8 +10565,8 @@ engine.coder.model = "big-coder"
         }
 
         // Every pass while it lasts says nothing more.
-        note_outage(&route, &config, &identity, &held, &crate::Silent);
-        note_outage(&route, &config, &identity, &held, &crate::Silent);
+        note_outage(&config, &held, &crate::Silent);
+        note_outage(&config, &held, &crate::Silent);
         assert_eq!(notices().len(), 1);
 
         // A day on it is said again, under a new id.
@@ -10561,12 +10582,12 @@ engine.coder.model = "big-coder"
         crate::engines::update("wisp", |ledger| {
             ledger.engines.get_mut(&engine).unwrap().exhausted_until = None;
         });
-        note_outage(&route, &config, &identity, &held, &crate::Silent);
+        note_outage(&config, &held, &crate::Silent);
         let all = notices();
         assert_eq!(all.len(), 2, "{all:?}");
         assert!(all[1].text.starts_with("Resolved"), "{}", all[1].text);
         assert!(crate::engines::Ledger::load("wisp").outage.is_none());
-        note_outage(&route, &config, &identity, &held, &crate::Silent);
+        note_outage(&config, &held, &crate::Silent);
         assert_eq!(notices().len(), 2);
     }
 
