@@ -1019,6 +1019,9 @@ pub struct Ledger {
     /// Questions to the owner whose signed answers this machine has already acted on.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub applied: Vec<String>,
+    /// Set while no engine here can take work; see [`outage_step`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outage: Option<Outage>,
 }
 
 /// Where an agent's engine ledger lives on this machine.
@@ -1475,6 +1478,104 @@ pub fn all_exhausted(specs: &[EngineSpec], ledger: &Ledger, now: DateTime<Utc>) 
         }
     }
     Some(format!("every engine is out of credit: {}", why.join("; ")))
+}
+
+/// Each engine here and why, when none of them can take work: all out of credit, cooling
+/// off after failed runs, or failing their probe. `None` when at least one can, or when
+/// none are configured.
+#[must_use]
+pub fn none_can_work(
+    specs: &[EngineSpec],
+    ledger: &Ledger,
+    now: DateTime<Utc>,
+) -> Option<Vec<String>> {
+    let mut lines = Vec::new();
+    for spec in specs {
+        let availability = availability(spec, &ledger.state(&spec.name), now);
+        if !matches!(
+            availability,
+            Availability::Exhausted { .. }
+                | Availability::CoolingOff { .. }
+                | Availability::Down(_)
+        ) {
+            return None;
+        }
+        lines.push(format!("{}: {}", spec.name, availability.describe()));
+    }
+    (!lines.is_empty()).then_some(lines)
+}
+
+/// This machine has had no engine that can work since `since`, and the owner was told at
+/// `told_at` (never, if it could not be sent).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Outage {
+    pub since: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub told_at: Option<DateTime<Utc>>,
+}
+
+/// How often a lasting outage is said again.
+pub const OUTAGE_REPEAT_HOURS: i64 = 24;
+
+/// What to tell the owner this pass.
+#[derive(Debug, Clone, PartialEq)]
+pub enum OutageStep {
+    Quiet,
+    /// New, or still going and not said for a day.
+    Tell {
+        since: DateTime<Utc>,
+    },
+    /// It was going and is not now.
+    Resolved {
+        since: DateTime<Utc>,
+    },
+}
+
+/// Compare the outage on record with whether none can work now, and say what to tell the
+/// owner: one notice per outage, again after [`OUTAGE_REPEAT_HOURS`] while it lasts, and a
+/// resolved one when it clears. The caller reports back with [`outage_told`] or
+/// [`outage_cleared`] once the notice is out, so one that could not be sent is tried again.
+pub fn outage_step(agent: &str, none_can: bool, now: DateTime<Utc>) -> OutageStep {
+    let mut step = OutageStep::Quiet;
+    update(agent, |ledger| match (none_can, ledger.outage.clone()) {
+        (true, None) => {
+            ledger.outage = Some(Outage {
+                since: now,
+                told_at: None,
+            });
+            step = OutageStep::Tell { since: now };
+        }
+        (true, Some(outage))
+            if outage
+                .told_at
+                .is_none_or(|at| now - at >= chrono::Duration::hours(OUTAGE_REPEAT_HOURS)) =>
+        {
+            step = OutageStep::Tell {
+                since: outage.since,
+            };
+        }
+        (false, Some(outage)) => {
+            step = OutageStep::Resolved {
+                since: outage.since,
+            }
+        }
+        _ => {}
+    });
+    step
+}
+
+/// The owner was told about the outage now.
+pub fn outage_told(agent: &str, now: DateTime<Utc>) {
+    update(agent, |ledger| {
+        if let Some(outage) = &mut ledger.outage {
+            outage.told_at = Some(now);
+        }
+    });
+}
+
+/// The owner was told it is over.
+pub fn outage_cleared(agent: &str) {
+    update(agent, |ledger| ledger.outage = None);
 }
 
 // --- the engine policy ------------------------------------------------------------------
@@ -3350,6 +3451,36 @@ engine.local.tier = "chore"
                 .unwrap()
                 .contains("daily budget")
         );
+    }
+
+    #[test]
+    fn none_can_work_needs_every_engine_out_and_names_each() {
+        let now = monday_noon();
+        let specs = vec![
+            http("deepseek", Tier::Build, "https://api.deepseek.com"),
+            http("nvidia", Tier::Build, "https://integrate.api.nvidia.com/v1"),
+        ];
+        let mut ledger = Ledger::default();
+        ledger.engines.insert(
+            "deepseek".into(),
+            EngineState {
+                exhausted_until: Some(now + chrono::Duration::hours(6)),
+                exhausted_reason: Some("Insufficient Balance".into()),
+                ..EngineState::default()
+            },
+        );
+        assert!(none_can_work(&specs, &ledger, now).is_none());
+        ledger.engines.insert(
+            "nvidia".into(),
+            EngineState {
+                down: Some("connection refused".into()),
+                ..EngineState::default()
+            },
+        );
+        let lines = none_can_work(&specs, &ledger, now).unwrap();
+        assert!(lines[0].contains("deepseek") && lines[0].contains("Insufficient Balance"));
+        assert!(lines[1].contains("nvidia") && lines[1].contains("connection refused"));
+        assert!(none_can_work(&[], &ledger, now).is_none());
     }
 
     #[test]

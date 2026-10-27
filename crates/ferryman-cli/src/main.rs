@@ -9992,11 +9992,20 @@ async fn agent_command(command: Agent) -> Result<()> {
             } else {
                 println!("  new work   ready to claim");
             }
+            if let Some(since) = &status.no_engine_since {
+                println!("  ENGINES    none can work, since {since}");
+            }
+            for line in &status.engines_out {
+                println!("  engine     {line}");
+            }
+            if !status.held_work.is_empty() {
+                println!("  held       {}", status.held_work.join(", "));
+            }
             if let Some(window) = &status.claim_window {
                 println!("  hours      {window}");
             }
             println!(
-                "  memory     {} MB available / keeps {} MB free",
+                "  memory    {} MB available / keeps {} MB free",
                 status
                     .memory_available_mb
                     .map(|mb| mb.to_string())

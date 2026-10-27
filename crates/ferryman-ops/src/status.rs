@@ -56,6 +56,13 @@ pub struct AgentStatus {
     pub min_free_ram_mb: u64,
     /// This machine's most recent local log lines, newest last.
     pub recent_log: Vec<String>,
+    /// Engines that cannot take work right now (out of credit, cooling off, failing
+    /// probes), each with why.
+    pub engines_out: Vec<String>,
+    /// Set when none of the engines can: since when.
+    pub no_engine_since: Option<String>,
+    /// Orders open to this agent that it is not taking.
+    pub held_work: Vec<String>,
 }
 
 /// The task held by `agent` among `tasks`, with heartbeat age against `now`.
@@ -120,6 +127,27 @@ pub fn examine(start: &Path) -> Result<AgentStatus> {
     let tasks = ferryman_channel::list_tasks(&route)?;
     let now = Utc::now();
     let current_task = current_task(&tasks, &config.agent, now);
+    let ledger = crate::engines::Ledger::load(&config.agent);
+    let engines_out: Vec<String> = config
+        .engines
+        .iter()
+        .filter_map(|spec| {
+            let availability = crate::engines::availability(spec, &ledger.state(&spec.name), now);
+            matches!(
+                availability,
+                crate::engines::Availability::Exhausted { .. }
+                    | crate::engines::Availability::CoolingOff { .. }
+                    | crate::engines::Availability::Down(_)
+            )
+            .then(|| format!("{}: {}", spec.name, availability.describe()))
+        })
+        .collect();
+    let no_engine_since = crate::engines::none_can_work(&config.engines, &ledger, now)
+        .and(ledger.outage.as_ref())
+        .map(|outage| outage.since.format("%a %Y-%m-%d %H:%M UTC").to_string());
+    let held_work: Vec<String> = ferryman_channel::work_among(&route, &config.agent, tasks.clone())
+        .map(|waiting| waiting.iter().map(|task| task.order.id.clone()).collect())
+        .unwrap_or_default();
 
     let gate = governor::may_claim(&config);
     let (ready_to_claim, claim_blocked_reason) = match gate {
@@ -142,6 +170,13 @@ pub fn examine(start: &Path) -> Result<AgentStatus> {
         memory_available_mb: governor::available_memory_mb(),
         min_free_ram_mb: config.min_free_ram_mb,
         recent_log: crate::runlog::tail(5),
+        no_engine_since,
+        held_work: if ready_to_claim && engines_out.is_empty() {
+            Vec::new()
+        } else {
+            held_work
+        },
+        engines_out,
     })
 }
 
