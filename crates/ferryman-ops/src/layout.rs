@@ -56,8 +56,9 @@ impl StaleLock {
     /// Dead is proven only for a pid that parsed and is not running.
     #[must_use]
     pub fn proven_dead(&self) -> bool {
-        self.pid
-            .is_some_and(|pid| !crate::agent::process_alive(pid))
+        self.pid.is_some()
+            && fs::read_to_string(&self.path)
+                .is_ok_and(|text| crate::agent::lock_holder(&text).is_none())
     }
 }
 
@@ -122,15 +123,17 @@ pub fn stale_locks(root: &Root) -> Vec<StaleLock> {
                     continue;
                 }
                 seen.push(path.clone());
-                let pid = fs::read_to_string(&path)
-                    .ok()
-                    .and_then(|text| text.trim().parse::<u32>().ok());
+                let text = fs::read_to_string(&path).ok();
+                let pid = text.as_deref().and_then(crate::agent::lock_pid);
                 let lock = StaleLock {
                     project: entry.project_id.clone(),
                     path,
                     pid,
                 };
-                let alive = pid.is_some_and(crate::agent::process_alive);
+                let alive = text
+                    .as_deref()
+                    .and_then(crate::agent::lock_holder)
+                    .is_some();
                 if !alive {
                     found.push(lock);
                 }

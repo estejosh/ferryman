@@ -893,8 +893,8 @@ fn live_locks(repo: &Path) -> Vec<String> {
         }
         let pid = fs::read_to_string(file.path())
             .ok()
-            .and_then(|text| text.trim().parse::<u32>().ok());
-        if pid.is_some_and(crate::agent::process_alive) {
+            .and_then(|text| crate::agent::lock_holder(&text));
+        if pid.is_some() {
             out.push(format!(
                 "a worker holds the lock {} (pid {})",
                 file.path().display(),

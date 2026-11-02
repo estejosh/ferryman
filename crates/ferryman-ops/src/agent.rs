@@ -26,6 +26,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use ferryman_channel::{
     AgentIdentity, ProjectRoute, Recommendation, Review, Task, TaskResult, TaskState,
 };
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -2472,14 +2473,102 @@ pub struct WorkerLock {
     path: PathBuf,
 }
 
+/// What a lock file records. A bare pid proves nothing after a reboot: the number is
+/// handed to whatever starts next (2026-11-01: pipewire inherited the dead worker's pid,
+/// every lock read as held, and the worker crash-looped 2545 times over 23 hours).
+#[derive(Serialize, Deserialize)]
+struct LockRecord {
+    pid: u32,
+    start_time: u64,
+    boot_id: String,
+    agent: String,
+}
+
+/// Identifies this boot. Linux has a real id; elsewhere the boot time stands in.
+fn boot_id() -> String {
+    #[cfg(target_os = "linux")]
+    if let Ok(id) = fs::read_to_string("/proc/sys/kernel/random/boot_id") {
+        return id.trim().to_string();
+    }
+    format!("boot-{}", sysinfo::System::boot_time())
+}
+
+/// Outside Linux the boot id is a boot time computed as now minus uptime, which can
+/// move by a second between reads. Treating that as a reboot would let a second worker
+/// take a live lock, so boot times within a few seconds count as the same boot.
+fn same_boot(a: &str, b: &str) -> bool {
+    let time = |id: &str| id.strip_prefix("boot-").and_then(|t| t.parse::<u64>().ok());
+    match (time(a), time(b)) {
+        (Some(x), Some(y)) => x.abs_diff(y) <= 5,
+        _ => a == b,
+    }
+}
+
+/// A live process's name and start time (seconds since the epoch), if the pid exists.
+fn probe(pid: u32) -> Option<(String, u64)> {
+    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
+    let pid = Pid::from_u32(pid);
+    let mut system = System::new();
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&[pid]),
+        true,
+        ProcessRefreshKind::nothing(),
+    );
+    let process = system.process(pid)?;
+    Some((
+        process.name().to_string_lossy().to_ascii_lowercase(),
+        process.start_time(),
+    ))
+}
+
+/// Who holds a lock: `Ok(pid)` if a live ferry worker, `Err(true)` if the lock is from a
+/// previous boot (stale by definition), `Err(false)` for any other reason it is not held.
+fn lock_holder_with(
+    text: &str,
+    boot: &str,
+    probe: impl Fn(u32) -> Option<(String, u64)>,
+) -> std::result::Result<u32, bool> {
+    let is_ferry = |name: &str| name.contains("ferry");
+    if let Ok(rec) = serde_json::from_str::<LockRecord>(text) {
+        if !same_boot(&rec.boot_id, boot) {
+            return Err(true);
+        }
+        let (name, start) = probe(rec.pid).ok_or(false)?;
+        // ponytail: 2s slack for start-time rounding between reads; none needed in practice.
+        return (is_ferry(&name) && start.abs_diff(rec.start_time) <= 2)
+            .then_some(rec.pid)
+            .ok_or(false);
+    }
+    // A bare pid, written by an older worker: no start time to compare, so the name is
+    // all there is to tell a ferry worker from a recycled pid.
+    let pid: u32 = text.trim().parse().map_err(|_| false)?;
+    let (name, _) = probe(pid).ok_or(false)?;
+    is_ferry(&name).then_some(pid).ok_or(false)
+}
+
+/// The pid a lock file's text names, live or not; `None` if it holds neither form.
+pub(crate) fn lock_pid(text: &str) -> Option<u32> {
+    serde_json::from_str::<LockRecord>(text)
+        .map(|rec| rec.pid)
+        .ok()
+        .or_else(|| text.trim().parse().ok())
+}
+
+/// The pid of the live ferry worker a lock file's text names, if any.
+pub(crate) fn lock_holder(text: &str) -> Option<u32> {
+    lock_holder_with(text, &boot_id(), probe).ok()
+}
+
 impl WorkerLock {
     /// Release a lock that moved with its checkout. Only follow it when the old
     /// path vanished and the new file still names this process.
     pub fn follow_moved_checkout(&mut self, attachment: &Path, agent: &str) {
         let moved = attachment.join(format!("worker-{}.lock", canonical(agent)));
         if !self.path.exists()
-            && fs::read_to_string(&moved).ok().as_deref()
-                == Some(std::process::id().to_string().as_str())
+            && fs::read_to_string(&moved)
+                .ok()
+                .and_then(|text| lock_pid(&text))
+                == Some(std::process::id())
         {
             self.path = moved;
         }
@@ -2491,24 +2580,49 @@ impl WorkerLock {
         // No exemption for this process's own pid. Taking the same lock twice from one
         // process is the same bug as taking it from two - the fleet poller holds one per
         // channel, and two of those naming one channel would be two loops over it.
-        if let Ok(text) = fs::read_to_string(&path)
-            && let Ok(pid) = text.trim().parse::<u32>()
-            && process_alive(pid)
-        {
-            return Ok(None);
+        if let Ok(text) = fs::read_to_string(&path) {
+            match lock_holder_with(&text, &boot_id(), probe) {
+                Ok(_) => return Ok(None),
+                Err(true) => eprintln!(
+                    "taking over {}: the lock is from a previous boot",
+                    path.display()
+                ),
+                Err(false) => {}
+            }
         }
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).ok();
         }
-        fs::write(&path, std::process::id().to_string())
+        let pid = std::process::id();
+        let record = LockRecord {
+            pid,
+            start_time: probe(pid).map_or(0, |(_, start)| start),
+            boot_id: boot_id(),
+            agent: canonical(agent),
+        };
+        fs::write(&path, serde_json::to_string(&record)?)
             .with_context(|| format!("write {}", path.display()))?;
         Ok(Some(Self { path }))
+    }
+
+    /// "pid 123 (ferry)" for whoever holds the lock now, for messages about refusals.
+    #[must_use]
+    pub fn holder(attachment: &Path, agent: &str) -> String {
+        let path = attachment.join(format!("worker-{}.lock", canonical(agent)));
+        let held = fs::read_to_string(path).ok().and_then(|t| lock_holder(&t));
+        match held {
+            Some(pid) => format!(
+                "pid {pid} ({})",
+                probe(pid).map_or_else(|| "unknown".into(), |(name, _)| name)
+            ),
+            None => "an unknown holder".into(),
+        }
     }
 }
 
 impl Drop for WorkerLock {
     fn drop(&mut self) {
-        // Best effort. A lock left behind by a kill -9 is handled by the pid check on the
+        // Best effort. A lock left behind by a kill -9 is handled by the check on the
         // next start, so failing to clean up here costs nothing.
         let _ = fs::remove_file(&self.path);
     }
@@ -2559,8 +2673,8 @@ pub fn worker_alive(attachment: &Path, agent: &str) -> bool {
     let path = attachment.join(format!("worker-{}.lock", canonical(agent)));
     fs::read_to_string(path)
         .ok()
-        .and_then(|text| text.trim().parse::<u32>().ok())
-        .is_some_and(process_alive)
+        .and_then(|text| lock_holder(&text))
+        .is_some()
 }
 
 /// Kill a lingering orphan process by pid, best effort. Only ever this machine's own
@@ -6388,6 +6502,50 @@ mod tests {
             let _held = WorkerLock::take(dir.path(), "fang").unwrap().unwrap();
         }
         assert!(WorkerLock::take(dir.path(), "fang").unwrap().is_some());
+    }
+
+    fn rec(pid: u32, start: u64, boot: &str) -> String {
+        format!(r#"{{"pid":{pid},"start_time":{start},"boot_id":"{boot}","agent":"fang"}}"#)
+    }
+
+    #[test]
+    fn a_reused_pid_that_is_not_a_ferry_worker_is_not_a_holder() {
+        let probe = |_| Some(("pipewire".to_string(), 100));
+        assert_eq!(
+            lock_holder_with(&rec(2438, 100, "b"), "b", probe),
+            Err(false)
+        );
+    }
+
+    #[test]
+    fn a_boot_time_that_drifts_a_second_is_the_same_boot() {
+        assert!(same_boot("boot-1000", "boot-1001"));
+        assert!(!same_boot("boot-1000", "boot-2000"));
+        assert!(!same_boot("abc", "def"));
+    }
+
+    #[test]
+    fn a_lock_from_a_previous_boot_is_stale() {
+        let probe = |_| Some(("ferry".to_string(), 100));
+        assert_eq!(
+            lock_holder_with(&rec(2438, 100, "old"), "new", probe),
+            Err(true)
+        );
+    }
+
+    #[test]
+    fn a_ferry_process_with_another_start_time_is_a_recycled_pid() {
+        let probe = |_| Some(("ferry".to_string(), 999));
+        assert_eq!(lock_holder_with(&rec(7, 100, "b"), "b", probe), Err(false));
+    }
+
+    #[test]
+    fn a_genuine_second_worker_is_refused() {
+        let probe = |_| Some(("ferry".to_string(), 101));
+        assert_eq!(lock_holder_with(&rec(7, 100, "b"), "b", probe), Ok(7));
+        let dir = tempfile::tempdir().unwrap();
+        let _held = WorkerLock::take(dir.path(), "fang").unwrap().unwrap();
+        assert!(WorkerLock::take(dir.path(), "fang").unwrap().is_none());
     }
 
     #[test]

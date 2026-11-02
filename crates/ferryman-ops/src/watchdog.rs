@@ -709,6 +709,71 @@ pub fn publish(report: &Report) -> Result<PathBuf> {
     Ok(path)
 }
 
+/// A worker that exits at start under a supervisor that restarts it is a crash loop, and
+/// failing silently for a day is the bug. Count consecutive failed starts in the report
+/// folder; from the third, publish an unhealthy report the master reads.
+pub fn note_failed_start(why: &str) -> u32 {
+    let (Ok(dir), Ok(machine)) = (report_dir(), crate::identity::machine_name()) else {
+        return 0;
+    };
+    let counter = dir.join(format!("{machine}.restarts"));
+    let n = std::fs::read_to_string(&counter)
+        .ok()
+        .and_then(|t| t.trim().parse::<u32>().ok())
+        .unwrap_or(0)
+        + 1;
+    let _ = std::fs::create_dir_all(&dir);
+    let _ = std::fs::write(&counter, n.to_string());
+    if n >= 3 {
+        let _ = publish(&crash_report(
+            machine,
+            false,
+            format!("worker crash-looping, {n} restarts: {why}"),
+        ));
+    }
+    n
+}
+
+/// A start that got as far as holding a lock: clear the count, and say so if it had been
+/// reported.
+pub fn note_started() {
+    let (Ok(dir), Ok(machine)) = (report_dir(), crate::identity::machine_name()) else {
+        return;
+    };
+    let counter = dir.join(format!("{machine}.restarts"));
+    let n = std::fs::read_to_string(&counter)
+        .ok()
+        .and_then(|t| t.trim().parse::<u32>().ok())
+        .unwrap_or(0);
+    if n > 0 {
+        let _ = std::fs::remove_file(&counter);
+    }
+    if n >= 3 {
+        let _ = publish(&crash_report(
+            machine,
+            true,
+            format!("worker recovered after {n} restarts"),
+        ));
+    }
+}
+
+fn crash_report(machine: String, healthy: bool, facts: String) -> Report {
+    Report {
+        at: Utc::now(),
+        machine,
+        healthy,
+        facts,
+        decision: Decision {
+            action: Action::AlertOnly,
+            by: "worker".into(),
+            confidence: None,
+            overruled: None,
+        },
+        done: Vec::new(),
+        explanation: None,
+    }
+}
+
 /// Every machine's latest report.
 pub fn reports() -> Vec<Report> {
     let Ok(dir) = report_dir() else {

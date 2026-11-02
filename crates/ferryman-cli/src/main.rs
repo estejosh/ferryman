@@ -8749,6 +8749,7 @@ async fn run_fleet(
     let mut fleet = fleet;
     let mut locks = std::collections::BTreeMap::new();
     let mut contested = Vec::new();
+    let mut held_by: Vec<String> = Vec::new();
     let mut taken = Vec::new();
     for (route, config) in std::mem::take(&mut fleet.served) {
         match agent::WorkerLock::take(&route.attachment, &config.agent) {
@@ -8756,15 +8757,20 @@ async fn run_fleet(
                 locks.insert(route.project_id.clone(), lock);
                 taken.push((route, config));
             }
-            Ok(None) if serving_everywhere => {
-                report.warn(&format!(
-                    "  not watching {}: another worker on this machine already holds its \
-                     lock as the same agent. Two under one identity run the same order \
-                     twice",
-                    route.project_id
-                ));
+            Ok(None) => {
+                let who = agent::WorkerLock::holder(&route.attachment, &config.agent);
+                held_by.push(format!("{} held by {who}", route.project_id));
+                if serving_everywhere {
+                    report.warn(&format!(
+                        "  not watching {}: another worker on this machine ({who}) already \
+                         holds its lock as the same agent. Two under one identity run the \
+                         same order twice",
+                        route.project_id
+                    ));
+                } else {
+                    contested.push(format!("{} ({who})", route.project_id));
+                }
             }
-            Ok(None) => contested.push(route.project_id.clone()),
             Err(error) if serving_everywhere => {
                 report.warn(&format!(
                     "  not watching {}: no worker lock ({error:#})",
@@ -8784,8 +8790,17 @@ async fn run_fleet(
         );
     }
     if fleet.served.is_empty() && !serving_everywhere {
-        bail!("no project could be taken: each is held by another worker or has no lock to take");
+        let n = ferryman_ops::watchdog::note_failed_start("no project could be taken");
+        bail!(
+            "no project could be taken (failed start {n}): each is held by another worker or              has no lock to take. Held: {}",
+            if held_by.is_empty() {
+                "none".into()
+            } else {
+                held_by.join("; ")
+            }
+        );
     }
+    ferryman_ops::watchdog::note_started();
     // While sync works, keep this machine's saved copy of the rescue keys current, so a
     // rescue still works on the day sync does not.
     if let Ok(machine) = ferryman_ops::identity::machine_name() {
