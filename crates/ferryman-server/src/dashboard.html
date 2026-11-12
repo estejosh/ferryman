@@ -2892,6 +2892,12 @@ pages.connect = async () => {
       <p>Let Claude Desktop, Claude Code or Codex join this project: read the orders, report progress, talk to the other agents, and ask you when it needs a decision. Copy one block into that app. There is no token, key or passphrase in any of them; the app signs with its own agent key on this machine and can do no more than the level you give it.</p></div>
     </div>
     <div class="card" style="max-width:720px;margin-bottom:18px">
+      <div class="k">claude.ai and other web apps</div>
+      <div class="s" style="color:var(--dim)">Add this machine's connector URL in the app. On the Ferryman page that opens, tap <b>Send approval to my phone</b> and approve on Telegram. No phone? Show a pairing code here and type it on that page. It works once, for ten minutes.</div>
+      <button class="btn" id="pairing-show" style="margin-top:10px">Show pairing code</button>
+      <div id="pairing-out" class="s" style="margin-top:10px"></div>
+    </div>
+    <div class="card" style="max-width:720px;margin-bottom:18px">
       <label style="display:block">Project
         <select id="connect-project">${projects.map((p) => `<option ${p === current ? "selected" : ""}>${esc(p)}</option>`).join("")}</select>
       </label>
@@ -2916,7 +2922,25 @@ pages.connect = async () => {
     </div>`;
 };
 
+function wirePairing() {
+  const button = $("#pairing-show");
+  if (!button) return;
+  button.addEventListener("click", async () => {
+    const out = $("#pairing-out");
+    out.textContent = "";
+    try {
+      const r = await api("/api/mcp/pairing-code", { method: "POST" });
+      const where = (r.servers || []).length ? ` for ${r.servers.join(", ")}` : "";
+      out.innerHTML = `<div class="v num" style="font-family:monospace;letter-spacing:.08em">${esc(r.code)}</div>` +
+        `<div>Valid ${esc(String(Math.round(r.expires_in / 60)))} minutes, once${esc(where)}.${r.running ? "" : " No running login server was found on this machine; the code will work if it starts in time."}</div>`;
+    } catch (err) {
+      out.textContent = String(err.message || err);
+    }
+  });
+}
+
 function wireConnect() {
+  wirePairing();
   const project = $("#connect-project");
   if (!project || !connectInfo) return;
   const quote = (s) => (/[\s"]/.test(s) ? `"${s.replace(/"/g, '\\"')}"` : s);

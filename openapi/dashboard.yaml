@@ -199,6 +199,18 @@ paths:
         '200': {description: how many appointments were removed}
         '401': {description: no active session}
         '403': {description: read-only, or not the master}
+  /api/mcp/pairing-code:
+    post:
+      summary: The master gets a one-time pairing code for connecting a web app
+      description: >
+        A code for the login page of this machine's `ferry mcp serve --http` (claude.ai and
+        other web apps), for people without the Telegram one-tap approval. Ten minutes,
+        single use, recorded (as a hash) wherever a running server on this machine reads
+        codes. Master only. The code is in this response and nowhere else.
+      responses:
+        '200': {description: 'code, expires_in (seconds), running (a server was found), servers (their public URLs)'}
+        '401': {description: no active session}
+        '403': {description: read-only, or not the master}
   /api/swarm:
     get:
       summary: Which projects the swarm may work

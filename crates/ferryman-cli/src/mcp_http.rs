@@ -6,6 +6,10 @@
 //! put it behind TLS (the edge/ACME step, or a tunnel you control). It answers only to the
 //! one `Host` named by `--public-url`, and every `/mcp` request is checked for a live
 //! access token for that exact resource before its body is read.
+//!
+//! A person says yes to an app in one of two ways: one tap on Telegram ("Send approval to
+//! my phone", [`crate::mcp_approval`]), or a pairing code from the dashboard, `ferry pair`
+//! or `ferry mcp pair` ([`ferryman_channel::mcp_pairing`]). No token is issued before that.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -24,7 +28,9 @@ use serde_json::{Value, json};
 
 use crate::mcp::{HTTP_PROTOCOLS, MAX_LINE_BYTES, Server, handle_line};
 use crate::mcp_agent::RouteSource;
-use crate::mcp_oauth::{self as oauth, CodeRequest, OAuthError, Store};
+use crate::mcp_approval::{self as approval, Approvals, Poll, Tap};
+use crate::mcp_oauth::{self as oauth, CodeCheck, CodeRequest, OAuthError, Store};
+use crate::mcp_telegram::{self as telegram, Notifier};
 
 /// What `--http` was started with.
 #[derive(Clone, Debug)]
@@ -120,6 +126,16 @@ pub fn default_state_dir() -> Result<PathBuf> {
 #[derive(Clone)]
 struct AppAgent(String);
 
+/// One-tap approval on Telegram: where to send, who may answer.
+#[derive(Clone)]
+pub struct Telegram {
+    pub notifier: Arc<dyn Notifier>,
+    pub settings: telegram::Settings,
+}
+
+/// The cookie that carries the wait id between `/authorize` and `/authorize/wait`.
+const WAIT_COOKIE: &str = "fm_wait";
+
 pub struct App {
     cfg: Config,
     server: Mutex<Server>,
@@ -130,14 +146,18 @@ pub struct App {
     store: Mutex<Store>,
     /// Times of recent wrong pairing codes.
     failures: Mutex<Vec<i64>>,
+    /// Logins waiting on a tap.
+    approvals: Mutex<Approvals>,
+    telegram: Option<Telegram>,
 }
 
 impl App {
-    pub fn new(server: Server, cfg: Config) -> Result<Arc<Self>> {
-        Self::with_source(server, cfg, Arc::new(crate::mcp_agent::root_routes))
-    }
-
-    pub fn with_source(server: Server, cfg: Config, source: RouteSource) -> Result<Arc<Self>> {
+    pub fn with_telegram(
+        server: Server,
+        cfg: Config,
+        source: RouteSource,
+        telegram: Option<Telegram>,
+    ) -> Result<Arc<Self>> {
         let store = Store::open(&cfg.state_dir)?;
         Ok(Arc::new(Self {
             cfg,
@@ -146,11 +166,94 @@ impl App {
             apps: Mutex::new(HashMap::new()),
             store: Mutex::new(store),
             failures: Mutex::new(Vec::new()),
+            approvals: Mutex::new(Approvals::default()),
+            telegram,
         }))
     }
 
     fn store(&self) -> std::sync::MutexGuard<'_, Store> {
         self.store.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn approvals(&self) -> std::sync::MutexGuard<'_, Approvals> {
+        self.approvals
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// A Telegram button was pressed (`data` as sent, by user `from`, in `chat`). `None` when
+    /// it is not a login button; otherwise what to show the presser. The message is edited
+    /// to say what happened.
+    pub async fn press(&self, data: &str, from: i64, chat: i64) -> Option<String> {
+        let (tap, approve) = approval::parse_callback(data)?;
+        let telegram = self.telegram.as_ref()?;
+        let outcome = self.approvals().tap(
+            tap,
+            approve,
+            from,
+            chat,
+            &telegram.settings.approvers,
+            oauth::unix_now(),
+        );
+        let toast = match outcome {
+            Tap::Decided {
+                approved,
+                chat,
+                message,
+                agent,
+            } => {
+                let text = if approved {
+                    format!("Approved: {agent} is connecting now.")
+                } else {
+                    format!("Denied: {agent} was not connected.")
+                };
+                eprintln!(
+                    "ferry mcp: a login for {agent} was {} on Telegram",
+                    if approved { "approved" } else { "denied" }
+                );
+                let _ = telegram.notifier.edit(chat, message, text).await;
+                if approved { "Approved" } else { "Denied" }
+            }
+            Tap::NotAllowed => "You are not an approver for this Ferryman",
+            Tap::WrongChat => "Answer in the chat the request was sent to",
+            Tap::Expired => "That request expired",
+            Tap::AlreadyDecided => "Already answered",
+            Tap::Unknown => "That request is gone",
+        };
+        Some(toast.to_string())
+    }
+
+    /// Presses the Telegram bridge received for us, and requests that expired unanswered.
+    pub async fn housekeeping(&self) {
+        for press in telegram::take_handed_off(&self.cfg.state_dir) {
+            let data = format!(
+                "{}{}:{}",
+                approval::CALLBACK_PREFIX,
+                press.tap,
+                if press.approve { "y" } else { "n" }
+            );
+            let _ = self.press(&data, press.from, press.chat).await;
+        }
+        let expired = self.approvals().expired_messages(oauth::unix_now());
+        if let Some(telegram) = &self.telegram {
+            for (chat, message) in expired {
+                let _ = telegram
+                    .notifier
+                    .edit(
+                        chat,
+                        message,
+                        "Expired: nobody answered within ten minutes. Nothing was connected."
+                            .into(),
+                    )
+                    .await;
+            }
+        }
+    }
+
+    /// Whether a login is waiting on a tap.
+    #[must_use]
+    pub fn waiting_on_telegram(&self) -> bool {
+        self.approvals().waiting(oauth::unix_now())
     }
 
     /// The projects a remote app would see, and at which level.
@@ -218,6 +321,7 @@ pub fn router(app: Arc<App>) -> Router {
             "/authorize",
             get(authorize_page).post(authorize_submit).layer(small()),
         )
+        .route("/authorize/wait", get(authorize_wait))
         .route("/token", post(token).layer(small()))
         .layer(middleware::from_fn_with_state(app.clone(), host_guard))
         .with_state(app)
@@ -228,6 +332,51 @@ pub async fn serve_listener(listener: tokio::net::TcpListener, app: Arc<App>) ->
     axum::serve(listener, router(app))
         .await
         .context("http server stopped")
+}
+
+/// While a login waits on a tap, read the bot's button presses; always pass on what the
+/// Telegram bridge handed off and close out expired requests. Never logs the token.
+async fn watch_telegram(app: Arc<App>, bot: Option<Arc<telegram::Bot>>) {
+    let mut offset = 0;
+    let mut said_taken = false;
+    let mut said_error = false;
+    loop {
+        app.housekeeping().await;
+        let Some(bot) = bot.as_ref().filter(|_| app.waiting_on_telegram()) else {
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            continue;
+        };
+        match bot.presses(offset, 10).await {
+            Ok(telegram::Updates::Presses {
+                next_offset,
+                presses,
+            }) => {
+                offset = next_offset;
+                said_error = false;
+                for press in presses {
+                    if let Some(toast) = app.press(&press.data, press.from, press.chat).await {
+                        bot.answer(&press.callback_id, &toast).await;
+                    }
+                }
+            }
+            Ok(telegram::Updates::Taken) => {
+                if !said_taken {
+                    eprintln!(
+                        "ferry mcp: `ferry telegram` reads this bot's updates; it hands login answers to this server"
+                    );
+                    said_taken = true;
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            }
+            Err(error) => {
+                if !said_error {
+                    eprintln!("ferry mcp: could not read Telegram: {error:#}");
+                    said_error = true;
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            }
+        }
+    }
 }
 
 /// `ferry mcp serve --http`: bind, print how to connect, and serve until killed.
@@ -249,7 +398,6 @@ pub fn run(server: Server, options: &HttpOptions, agent: &str) -> Result<()> {
             "ferry mcp: each app you pair gets its own identity, a Worker in every project here (plain HTTP on http://{}: keep it behind TLS)",
             options.addr
         );
-        eprintln!("ferry mcp: run `ferry mcp pair` for a one-time code to connect an app");
     } else if eligible.is_empty() {
         bail!(
             "'{}' is not seated as a Worker or Member in any live project here, so there is nothing to serve. \
@@ -257,7 +405,34 @@ pub fn run(server: Server, options: &HttpOptions, agent: &str) -> Result<()> {
             cfg.agent
         );
     }
-    let app = App::new(server, cfg.clone())?;
+    let (telegram, bot) = match telegram::load(telegram::root_env_file().as_deref()) {
+        Ok(Some((token, settings))) => {
+            let bot = Arc::new(telegram::Bot::new(token)?);
+            eprintln!(
+                "ferry mcp: one-tap approval is on: login requests go to Telegram, {} approver(s)",
+                settings.approvers.len()
+            );
+            (
+                Some(Telegram {
+                    notifier: bot.clone(),
+                    settings,
+                }),
+                Some(bot),
+            )
+        }
+        Ok(None) => {
+            eprintln!(
+                "ferry mcp: one-tap approval is off (no TELEGRAM_BOT_TOKEN); apps connect with a pairing code"
+            );
+            (None, None)
+        }
+        Err(error) => {
+            eprintln!("ferry mcp: one-tap approval is off: {error:#}");
+            (None, None)
+        }
+    };
+    let source: RouteSource = Arc::new(crate::mcp_agent::root_routes);
+    let app = App::with_telegram(server, cfg.clone(), source, telegram)?;
     let addr = options.addr;
     if !cfg.per_app() {
         eprintln!("ferry mcp: connector URL {}", cfg.resource);
@@ -266,8 +441,19 @@ pub fn run(server: Server, options: &HttpOptions, agent: &str) -> Result<()> {
             eligible.len(),
             cfg.agent
         );
-        eprintln!("ferry mcp: run `ferry mcp pair` for a one-time code to connect an app");
     }
+    let announced =
+        ferryman_channel::mcp_pairing::announce(&ferryman_channel::mcp_pairing::ServerRecord {
+            state_dir: cfg.state_dir.clone(),
+            public_url: cfg.origin.clone(),
+            pid: std::process::id(),
+            started: oauth::unix_now(),
+        });
+    eprintln!(
+        "ferry mcp: state in {} (found by `ferry pair` through {} pointer(s)); a pairing code: `ferry pair`, or the dashboard",
+        cfg.state_dir.display(),
+        announced.len()
+    );
     std::thread::spawn(move || {
         tokio::runtime::Builder::new_multi_thread()
             .enable_all()
@@ -277,6 +463,7 @@ pub fn run(server: Server, options: &HttpOptions, agent: &str) -> Result<()> {
                 let listener = tokio::net::TcpListener::bind(addr)
                     .await
                     .with_context(|| format!("bind {addr}"))?;
+                tokio::spawn(watch_telegram(app.clone(), bot));
                 serve_listener(listener, app).await
             })
     })
@@ -628,7 +815,33 @@ fn page(body: &str) -> String {
     )
 }
 
-fn consent(valid: &Valid, p: &HashMap<String, String>, error: Option<&str>) -> String {
+/// "Member", "worker", or "worker and member": the levels an app would have.
+fn level_summary(projects: &[(String, ferryman_channel::access::Level)]) -> String {
+    let mut levels: Vec<&str> = projects.iter().map(|(_, level)| level.as_str()).collect();
+    levels.sort_unstable();
+    levels.dedup();
+    levels.join(" and ")
+}
+
+fn request_of(valid: &Valid) -> approval::Request {
+    approval::Request {
+        client_id: valid.client_id.clone(),
+        client_name: valid.client_name.clone(),
+        redirect_uri: valid.redirect_uri.clone(),
+        challenge: valid.challenge.clone(),
+        state: valid.state.clone(),
+        scope: valid.scope.clone(),
+        agent: valid.agent.clone(),
+        projects: valid.projects.len(),
+        level: level_summary(&valid.projects),
+    }
+}
+
+/// How to get a pairing code, for people without the phone path.
+const GET_A_CODE: &str = "Get a code from the Ferryman dashboard (<b>Show pairing code</b>), or run \
+     <code>ferry pair</code> on the machine this server runs on. A code works once, for ten minutes.";
+
+fn consent(app: &App, valid: &Valid, p: &HashMap<String, String>, error: Option<&str>) -> String {
     let host = url::Url::parse(&valid.redirect_uri)
         .ok()
         .and_then(|u| u.host_str().map(String::from))
@@ -663,18 +876,33 @@ fn consent(valid: &Valid, p: &HashMap<String, String>, error: Option<&str>) -> S
     .map(|(k, v)| format!("<input type=hidden name=\"{k}\" value=\"{}\">", escape(v)))
     .collect();
     let error = error
-        .map(|e| format!("<p class=err>{}</p>", escape(e)))
+        .map(|e| format!("<p class=err>{e}</p>"))
         .unwrap_or_default();
+    let phone = if app.telegram.is_some() {
+        format!(
+            "<form method=post action=/authorize>{hidden}<input type=hidden name=via value=telegram>\
+             <button class=primary>Send approval to my phone</button></form>\
+             <p class=small>You get a Telegram message with Approve and Deny. Tap Approve and this page carries on by itself.</p>\
+             <details><summary>Use a pairing code instead</summary>"
+        )
+    } else {
+        String::new()
+    };
+    let close = if app.telegram.is_some() {
+        "</details>"
+    } else {
+        ""
+    };
     page(&format!(
         "<h1>Connect an app to Ferryman</h1>\
-         <p><b>{name}</b> wants to connect. After you enter the code, it is sent to <b>{host}</b>.</p>\
+         <p><b>{name}</b> wants to connect. Once you say yes, it is sent to <b>{host}</b>.</p>\
          <p>It will act as <code>{agent}</code> and see:</p><ul>{seats}</ul>\
          <p class=small>The app, and the company behind it, will receive everything it reads through this connection.</p>\
-         {error}\
+         {error}{phone}\
          <form method=post action=/authorize>{hidden}\
-         <label>Pairing code<input name=pairing_code autocomplete=off autofocus required></label>\
+         <label>Pairing code<input name=pairing_code autocomplete=off required></label>\
          <button>Connect</button></form>\
-         <p class=small>Get a code by running <code>ferry mcp pair</code> on this machine. It works once, for ten minutes.</p>",
+         <p class=small>{GET_A_CODE}</p>{close}",
         name = escape(&valid.client_name),
         host = escape(&host),
         agent = escape(&valid.agent),
@@ -684,7 +912,7 @@ fn consent(valid: &Valid, p: &HashMap<String, String>, error: Option<&str>) -> S
 async fn authorize_page(State(app): State<Arc<App>>, uri: Uri) -> Response {
     let params = form(uri.query().unwrap_or("").as_bytes());
     match validate(&app, &params).await {
-        Ok(valid) => html(StatusCode::OK, &consent(&valid, &params, None)),
+        Ok(valid) => html(StatusCode::OK, &consent(&app, &valid, &params, None)),
         Err(refused) => refused_response(refused),
     }
 }
@@ -695,6 +923,9 @@ async fn authorize_submit(State(app): State<Arc<App>>, body: Bytes) -> Response 
         Ok(valid) => valid,
         Err(refused) => return refused_response(refused),
     };
+    if params.get("via").map(String::as_str) == Some("telegram") {
+        return ask_on_telegram(&app, &valid, &params).await;
+    }
     let now = oauth::unix_now();
     {
         let mut failures = app.failures.lock().unwrap_or_else(PoisonError::into_inner);
@@ -702,26 +933,41 @@ async fn authorize_submit(State(app): State<Arc<App>>, body: Bytes) -> Response 
         if failures.len() >= oauth::LOCKOUT_FAILURES {
             return html(
                 StatusCode::TOO_MANY_REQUESTS,
-                &page(
-                    "<h1>Locked</h1><p>Too many wrong codes. Wait ten minutes, then run <code>ferry mcp pair</code> again.</p>",
-                ),
+                &page(&format!(
+                    "<h1>Locked</h1><p>Too many codes that did not work. Wait ten minutes and try again with a new code.</p><p class=small>{GET_A_CODE}</p>"
+                )),
             );
         }
     }
     let entered = params.get("pairing_code").map(String::as_str).unwrap_or("");
-    if !oauth::consume_pairing_code(&app.cfg.state_dir, entered, now) {
-        app.failures
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(now);
-        return html(
-            StatusCode::FORBIDDEN,
-            &consent(&valid, &params, Some("That code is wrong or has expired.")),
-        );
-    }
+    let dirs = ferryman_channel::mcp_pairing::known_server_dirs(Some(&app.cfg.state_dir));
+    let why = match ferryman_channel::mcp_pairing::spend_code(&dirs, entered, now) {
+        CodeCheck::Accepted(_) => return complete(&app, request_of(&valid), now).await,
+        CodeCheck::Expired => "That code has expired: codes last ten minutes. Get a new one.",
+        CodeCheck::AlreadyUsed => {
+            "That code was already used: each code works once. Get a new one."
+        }
+        CodeCheck::NotFound => {
+            "That code is not one this Ferryman made. Check it for typos; a code made on \
+             another machine, or for another Ferryman setup, does not work here."
+        }
+    };
+    app.failures
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push(now);
+    html(
+        StatusCode::FORBIDDEN,
+        &consent(&app, &valid, &params, Some(why)),
+    )
+}
+
+/// The human said yes (a code, or a tap): give the app its identity if it makes its own,
+/// issue the authorization code bound to the request's PKCE challenge, and send it back.
+async fn complete(app: &Arc<App>, request: approval::Request, now: i64) -> Response {
     let agent = if app.cfg.per_app() {
-        // The pairing code is the human's yes: only now is the app given its identity.
-        let (name, seated) = app.seat_app(valid.client_name.clone()).await;
+        // Only now, after the human's yes, is the app given its identity.
+        let (name, seated) = app.seat_app(request.client_name.clone()).await;
         if seated == 0 {
             return html(
                 StatusCode::BAD_REQUEST,
@@ -736,20 +982,199 @@ async fn authorize_submit(State(app): State<Arc<App>>, body: Bytes) -> Response 
     };
     let code = app.store().issue_code(
         &CodeRequest {
-            client_id: &valid.client_id,
-            redirect_uri: &valid.redirect_uri,
-            challenge: &valid.challenge,
+            client_id: &request.client_id,
+            redirect_uri: &request.redirect_uri,
+            challenge: &request.challenge,
             audience: &app.cfg.resource,
-            scope: &valid.scope,
+            scope: &request.scope,
             agent: &agent,
         },
         now,
     );
     let mut pairs = vec![("code", code.as_str())];
-    if let Some(state) = &valid.state {
+    if let Some(state) = &request.state {
         pairs.push(("state", state));
     }
-    redirect(&valid.redirect_uri, &pairs)
+    redirect(&request.redirect_uri, &pairs)
+}
+
+fn wait_cookie(app: &App, value: &str, max_age: i64) -> HeaderValue {
+    let secure = if app.cfg.origin.starts_with("https://") {
+        "; Secure"
+    } else {
+        ""
+    };
+    HeaderValue::from_str(&format!(
+        "{WAIT_COOKIE}={value}; Path=/authorize; Max-Age={max_age}; HttpOnly; SameSite=Lax{secure}"
+    ))
+    .unwrap_or_else(|_| HeaderValue::from_static("fm_wait=; Max-Age=0"))
+}
+
+fn with_cookie(mut response: Response, cookie: HeaderValue) -> Response {
+    response.headers_mut().append(header::SET_COOKIE, cookie);
+    response
+}
+
+/// "Send approval to my phone": open an approval for exactly this request and send it.
+async fn ask_on_telegram(
+    app: &Arc<App>,
+    valid: &Valid,
+    params: &HashMap<String, String>,
+) -> Response {
+    let Some(telegram) = app.telegram.clone() else {
+        return html(
+            StatusCode::BAD_REQUEST,
+            &consent(
+                app,
+                valid,
+                params,
+                Some("Phone approval is not set up on this Ferryman. Use a pairing code."),
+            ),
+        );
+    };
+    let now = oauth::unix_now();
+    let request = request_of(valid);
+    let text = request.message(approval::APPROVAL_SECS / 60);
+    let opened = match app.approvals().open(request, now) {
+        Ok(opened) => opened,
+        Err(approval::Refusal::AlreadyWaiting) => {
+            return html(
+                StatusCode::TOO_MANY_REQUESTS,
+                &consent(
+                    app,
+                    valid,
+                    params,
+                    Some(
+                        "A request from this app is already waiting on your phone. Answer it, or wait ten minutes.",
+                    ),
+                ),
+            );
+        }
+        Err(approval::Refusal::TooMany) => {
+            return html(
+                StatusCode::TOO_MANY_REQUESTS,
+                &consent(
+                    app,
+                    valid,
+                    params,
+                    Some(
+                        "Too many requests were sent to your phone. Wait a while, or use a pairing code.",
+                    ),
+                ),
+            );
+        }
+    };
+    let buttons = approval::buttons(&opened.tap).to_vec();
+    match telegram
+        .notifier
+        .send(telegram.settings.chat, text, buttons)
+        .await
+    {
+        Ok(message) => {
+            app.approvals()
+                .sent(&opened.tap, telegram.settings.chat, message);
+            eprintln!(
+                "ferry mcp: asked on Telegram whether {} may connect as {}",
+                valid.client_name, valid.agent
+            );
+            let mut response = StatusCode::SEE_OTHER.into_response();
+            response.headers_mut().insert(
+                header::LOCATION,
+                HeaderValue::from_static("/authorize/wait"),
+            );
+            with_cookie(
+                no_store(response),
+                wait_cookie(app, &opened.wait, approval::APPROVAL_SECS),
+            )
+        }
+        Err(error) => {
+            app.approvals().withdraw(&opened.wait);
+            eprintln!("ferry mcp: could not send the approval to Telegram: {error:#}");
+            html(
+                StatusCode::BAD_GATEWAY,
+                &consent(
+                    app,
+                    valid,
+                    params,
+                    Some(
+                        "The message to your phone could not be sent. Try again, or use a pairing code.",
+                    ),
+                ),
+            )
+        }
+    }
+}
+
+fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
+    headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(';'))
+        .filter_map(|pair| pair.trim().split_once('='))
+        .find(|(k, _)| *k == name)
+        .map(|(_, v)| v.to_string())
+}
+
+/// The page that waits for the tap. It reloads itself every two seconds (no script) and,
+/// once approved, sends the browser on with the code, once.
+async fn authorize_wait(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
+    let gone =
+        |status, body: &str| with_cookie(html(status, &page(body)), wait_cookie(&app, "", 0));
+    let Some(wait) = cookie_value(&headers, WAIT_COOKIE).filter(|w| !w.is_empty()) else {
+        return gone(
+            StatusCode::BAD_REQUEST,
+            "<h1>Nothing is waiting</h1><p>No login is waiting in this browser. Go back to the app and connect again.</p>",
+        );
+    };
+    app.housekeeping().await;
+    let now = oauth::unix_now();
+    let polled = app.approvals().poll(&wait, now);
+    match polled {
+        Poll::Waiting { seconds_left } => {
+            let mut response = html(
+                StatusCode::OK,
+                &page(&format!(
+                    "<h1>Check your phone</h1><p>We sent an Approve / Deny message to your Telegram. \
+                     Tap <b>Approve</b> and this page carries on by itself.</p>\
+                     <p class=small>This request expires in {} minute(s).</p>",
+                    (seconds_left + 59) / 60
+                )),
+            );
+            response
+                .headers_mut()
+                .insert(header::REFRESH, HeaderValue::from_static("2"));
+            response
+        }
+        Poll::Approved(request) => {
+            with_cookie(complete(&app, request, now).await, wait_cookie(&app, "", 0))
+        }
+        Poll::Denied(request) => {
+            let mut pairs = vec![
+                ("error", "access_denied"),
+                ("error_description", "denied on Telegram"),
+            ];
+            if let Some(state) = &request.state {
+                pairs.push(("state", state));
+            }
+            with_cookie(
+                redirect(&request.redirect_uri, &pairs),
+                wait_cookie(&app, "", 0),
+            )
+        }
+        Poll::Expired => gone(
+            StatusCode::GONE,
+            "<h1>This request expired</h1><p>Nobody answered within ten minutes, so nothing was connected. Go back to the app and connect again.</p>",
+        ),
+        Poll::AlreadyUsed => gone(
+            StatusCode::CONFLICT,
+            "<h1>Already used</h1><p>This approval was already turned into a login. Go back to the app; if it is not connected, connect again.</p>",
+        ),
+        Poll::Unknown => gone(
+            StatusCode::BAD_REQUEST,
+            "<h1>Nothing is waiting</h1><p>This request is not known here (it may have expired, or the server restarted). Go back to the app and connect again.</p>",
+        ),
+    }
 }
 
 // ---------------------------------------------------------------------------------------

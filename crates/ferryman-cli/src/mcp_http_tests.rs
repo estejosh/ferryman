@@ -338,7 +338,43 @@ struct Live {
     base: String,
     cfg: Config,
     http: reqwest::Client,
+    app: Arc<App>,
+    phone: Option<Arc<Phone>>,
 }
+
+/// A message sent: chat, text, buttons.
+type Sent = (i64, String, Vec<(String, String)>);
+
+/// A stand-in for Telegram: what was sent and edited.
+#[derive(Default)]
+struct Phone {
+    sent: std::sync::Mutex<Vec<Sent>>,
+    edited: std::sync::Mutex<Vec<(i64, i64, String)>>,
+}
+
+impl crate::mcp_telegram::Notifier for Phone {
+    fn send(
+        &self,
+        chat: i64,
+        text: String,
+        buttons: Vec<(String, String)>,
+    ) -> crate::mcp_telegram::BoxFut<'_, anyhow::Result<i64>> {
+        self.sent.lock().unwrap().push((chat, text, buttons));
+        Box::pin(async { Ok(77) })
+    }
+
+    fn edit(
+        &self,
+        chat: i64,
+        message: i64,
+        text: String,
+    ) -> crate::mcp_telegram::BoxFut<'_, anyhow::Result<()>> {
+        self.edited.lock().unwrap().push((chat, message, text));
+        Box::pin(async { Ok(()) })
+    }
+}
+
+const JOSH_TG: i64 = 5150;
 
 async fn start() -> Live {
     start_as(APP).await
@@ -346,19 +382,37 @@ async fn start() -> Live {
 
 /// `agent` empty is `ferry mcp serve --http` with no `--as`: every app makes its own identity.
 async fn start_as(agent: &str) -> Live {
+    start_with(agent, false).await
+}
+
+/// With one-tap approval on: the operator JOSH_TG approves in their private chat.
+async fn start_with_phone() -> Live {
+    start_with(APP, true).await
+}
+
+async fn start_with(agent: &str, phone: bool) -> Live {
     let fleet = fleet();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let state = fleet.dir.path().join("mcp-state");
     let cfg = Config::new(addr, None, agent, state).unwrap();
     let routes = fleet.routes.clone();
-    let app = App::with_source(
+    let phone = phone.then(|| Arc::new(Phone::default()));
+    let telegram = phone.clone().map(|p| Telegram {
+        notifier: p,
+        settings: crate::mcp_telegram::Settings {
+            approvers: vec![JOSH_TG],
+            chat: JOSH_TG,
+        },
+    });
+    let app = App::with_telegram(
         Server::with_all(all(&fleet, true), true),
         cfg.clone(),
         Arc::new(move || routes.clone()),
+        telegram,
     )
     .unwrap();
-    tokio::spawn(serve_listener(listener, app));
+    tokio::spawn(serve_listener(listener, app.clone()));
     let http = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
@@ -369,6 +423,8 @@ async fn start_as(agent: &str) -> Live {
         base: format!("http://{addr}"),
         cfg,
         http,
+        app,
+        phone,
     }
 }
 
@@ -918,4 +974,279 @@ async fn http_pairing_is_still_required_and_a_paired_app_gets_its_own_worker_ide
             access::APP_ROLE
         );
     }
+}
+
+// -- one-tap approval on Telegram ---------------------------------------------------------
+
+impl Live {
+    fn phone_pairs<'a>(&'a self, client: &'a str, challenge: &'a str) -> Vec<(&'a str, &'a str)> {
+        let mut pairs = self.authorize_pairs(client, challenge, &self.cfg.resource, "");
+        pairs.retain(|(k, _)| *k != "pairing_code");
+        pairs.push(("via", "telegram"));
+        pairs
+    }
+
+    /// Ask for approval on the phone; the wait cookie and the Approve / Deny callback data.
+    async fn ask_phone(&self, client: &str) -> (String, String, String) {
+        let challenge = oauth::s256(VERIFIER);
+        let asked = self
+            .form("/authorize", &self.phone_pairs(client, &challenge))
+            .await;
+        assert_eq!(asked.status(), 303);
+        assert_eq!(asked.headers()["location"], "/authorize/wait");
+        let cookie = asked.headers()["set-cookie"].to_str().unwrap().to_string();
+        assert!(cookie.contains("HttpOnly") && cookie.contains("Path=/authorize"));
+        let cookie = cookie.split(';').next().unwrap().to_string();
+        let sent = self.phone.as_ref().unwrap().sent.lock().unwrap().clone();
+        let (chat, text, buttons) = sent.last().unwrap().clone();
+        assert_eq!(chat, JOSH_TG);
+        assert!(
+            text.contains("wants to connect to Ferryman as claude-ai"),
+            "{text}"
+        );
+        assert!(text.contains("2 projects"), "{text}");
+        // Nothing secret in the message: no cookie value, no challenge.
+        let wait_value = cookie.split_once('=').unwrap().1;
+        assert!(!text.contains(wait_value) && !text.contains(&challenge));
+        (cookie, buttons[0].1.clone(), buttons[1].1.clone())
+    }
+
+    async fn wait(&self, cookie: &str) -> reqwest::Response {
+        self.http
+            .get(format!("{}/authorize/wait", self.base))
+            .header("cookie", cookie)
+            .send()
+            .await
+            .unwrap()
+    }
+}
+
+fn code_from(response: &reqwest::Response) -> std::collections::HashMap<String, String> {
+    let location = response.headers()["location"].to_str().unwrap();
+    assert!(location.starts_with(CLAUDE_CALLBACK), "{location}");
+    url::Url::parse(location)
+        .unwrap()
+        .query_pairs()
+        .into_owned()
+        .collect()
+}
+
+#[tokio::test]
+async fn one_tap_on_telegram_completes_the_login_once() {
+    let live = start_with_phone().await;
+    let client = live.register().await;
+    let challenge = oauth::s256(VERIFIER);
+    let page = live
+        .http
+        .get(format!(
+            "{}/authorize?{}",
+            live.base,
+            encode(&live.phone_pairs(&client, &challenge))
+        ))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(page.contains("Send approval to my phone"));
+    assert!(page.contains("Use a pairing code instead"));
+
+    let (cookie, approve, _) = live.ask_phone(&client).await;
+    // Waiting: the page reloads itself, and no code exists yet.
+    let waiting = live.wait(&cookie).await;
+    assert_eq!(waiting.status(), 200);
+    assert_eq!(waiting.headers()["refresh"], "2");
+    assert!(waiting.text().await.unwrap().contains("Check your phone"));
+
+    // Josh taps Approve in his chat; the message is edited to say so.
+    assert_eq!(
+        live.app.press(&approve, JOSH_TG, JOSH_TG).await.as_deref(),
+        Some("Approved")
+    );
+    let edited = live.phone.as_ref().unwrap().edited.lock().unwrap().clone();
+    assert_eq!(edited.len(), 1);
+    assert!(edited[0].2.starts_with("Approved"));
+
+    // The next poll carries the browser on with a code bound to the request's PKCE.
+    let done = live.wait(&cookie).await;
+    assert_eq!(done.status(), 302);
+    let query = code_from(&done);
+    assert_eq!(query["state"], "st4te");
+    let tokens = live.tokens(&client, &query["code"]).await;
+    assert!(tokens["access_token"].is_string());
+
+    // Replays: the same wait cookie gives no second code, a second tap changes nothing.
+    assert_eq!(live.wait(&cookie).await.status(), 409);
+    assert_eq!(
+        live.app.press(&approve, JOSH_TG, JOSH_TG).await.as_deref(),
+        Some("Already answered")
+    );
+    // No cookie at all: nothing is waiting.
+    assert_eq!(live.wait("other=1").await.status(), 400);
+}
+
+#[tokio::test]
+async fn deny_on_telegram_refuses_the_app() {
+    let live = start_with_phone().await;
+    let client = live.register().await;
+    let (cookie, _, deny) = live.ask_phone(&client).await;
+    assert_eq!(
+        live.app.press(&deny, JOSH_TG, JOSH_TG).await.as_deref(),
+        Some("Denied")
+    );
+    let refused = live.wait(&cookie).await;
+    assert_eq!(refused.status(), 302);
+    let query = code_from(&refused);
+    assert_eq!(query["error"], "access_denied");
+    assert_eq!(query["state"], "st4te");
+    assert!(!query.contains_key("code"));
+}
+
+#[tokio::test]
+async fn only_the_operator_in_their_chat_can_approve() {
+    let live = start_with_phone().await;
+    let client = live.register().await;
+    let (cookie, approve, _) = live.ask_phone(&client).await;
+    // Someone else, even in the right chat.
+    assert_eq!(
+        live.app.press(&approve, 666, JOSH_TG).await.as_deref(),
+        Some("You are not an approver for this Ferryman")
+    );
+    // Josh, but in another chat (a forwarded message, a group).
+    assert_eq!(
+        live.app.press(&approve, JOSH_TG, -100_123).await.as_deref(),
+        Some("Answer in the chat the request was sent to")
+    );
+    // Not a login button at all.
+    assert_eq!(live.app.press("p:alpha", JOSH_TG, JOSH_TG).await, None);
+    assert_eq!(live.wait(&cookie).await.status(), 200, "still waiting");
+    // A second request from the same app while one waits is refused.
+    let challenge = oauth::s256(VERIFIER);
+    let again = live
+        .form("/authorize", &live.phone_pairs(&client, &challenge))
+        .await;
+    assert_eq!(again.status(), 429);
+}
+
+#[tokio::test]
+async fn an_approved_code_needs_the_requests_own_pkce_verifier() {
+    let live = start_with_phone().await;
+    let client = live.register().await;
+    let (cookie, approve, _) = live.ask_phone(&client).await;
+    live.app.press(&approve, JOSH_TG, JOSH_TG).await;
+    let query = code_from(&live.wait(&cookie).await);
+    let stolen = live
+        .form(
+            "/token",
+            &[
+                ("grant_type", "authorization_code"),
+                ("code", &query["code"]),
+                ("client_id", &client),
+                ("redirect_uri", CLAUDE_CALLBACK),
+                (
+                    "code_verifier",
+                    "another-verifier-another-verifier-another-verif",
+                ),
+                ("resource", &live.cfg.resource),
+            ],
+        )
+        .await;
+    assert_eq!(stolen.status(), 400);
+    assert_eq!(
+        stolen.json::<Value>().await.unwrap()["error"],
+        "invalid_grant"
+    );
+}
+
+#[tokio::test]
+async fn a_press_the_telegram_bridge_hands_off_is_taken() {
+    let live = start_with_phone().await;
+    let client = live.register().await;
+    let (cookie, approve, _) = live.ask_phone(&client).await;
+    let (tap, yes) = crate::mcp_approval::parse_callback(&approve).unwrap();
+    assert!(yes);
+    // What `ferry telegram` writes when it, not the server, received the press.
+    ferryman_channel::mcp_pairing::write_private(
+        &live
+            .cfg
+            .state_dir
+            .join(crate::mcp_telegram::HANDOFF_DIR)
+            .join("x.json"),
+        &serde_json::to_vec(&crate::mcp_telegram::HandedOff {
+            tap: tap.to_string(),
+            approve: true,
+            from: JOSH_TG,
+            chat: JOSH_TG,
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    let done = live.wait(&cookie).await;
+    assert_eq!(done.status(), 302);
+    assert!(code_from(&done).contains_key("code"));
+}
+
+#[tokio::test]
+async fn without_telegram_the_page_offers_codes_only() {
+    let live = start().await;
+    let client = live.register().await;
+    let challenge = oauth::s256(VERIFIER);
+    let asked = live
+        .form("/authorize", &live.phone_pairs(&client, &challenge))
+        .await;
+    assert_eq!(asked.status(), 400);
+    let body = asked.text().await.unwrap();
+    assert!(body.contains("Phone approval is not set up"));
+    assert!(!body.contains("Send approval to my phone"));
+    assert!(body.contains("Show pairing code"));
+}
+
+// -- pairing codes: clear errors, and codes minted elsewhere ------------------------------
+
+#[tokio::test]
+async fn pairing_codes_say_why_they_fail_and_work_from_another_state_directory() {
+    let live = start().await;
+    let client = live.register().await;
+    let challenge = oauth::s256(VERIFIER);
+    let try_code = |code: String| {
+        let live = &live;
+        let client = client.clone();
+        let challenge = challenge.clone();
+        async move {
+            live.form(
+                "/authorize",
+                &live.authorize_pairs(&client, &challenge, &live.cfg.resource, &code),
+            )
+            .await
+        }
+    };
+
+    // Minted where `ferry pair` would put it from another environment: the machine state
+    // directory's mcp-http, not the directory this server was started with.
+    let elsewhere = ferryman_channel::licensing::machine_state_dir()
+        .unwrap()
+        .join(ferryman_channel::mcp_pairing::SUBDIR);
+    assert_ne!(elsewhere, live.cfg.state_dir);
+    let code = ferryman_channel::mcp_pairing::mint_code(&elsewhere, oauth::unix_now()).unwrap();
+    assert_eq!(try_code(code.clone()).await.status(), 302);
+
+    let used = try_code(code).await;
+    assert_eq!(used.status(), 403);
+    assert!(used.text().await.unwrap().contains("already used"));
+
+    let old = ferryman_channel::mcp_pairing::mint_code(
+        &live.cfg.state_dir,
+        oauth::unix_now() - ferryman_channel::mcp_pairing::PAIRING_SECS - 5,
+    )
+    .unwrap();
+    let expired = try_code(old).await;
+    assert_eq!(expired.status(), 403);
+    assert!(expired.text().await.unwrap().contains("expired"));
+
+    let unknown = try_code("ABCDE-FGHJK".into()).await;
+    assert_eq!(unknown.status(), 403);
+    let text = unknown.text().await.unwrap();
+    assert!(text.contains("not one this Ferryman made"));
+    assert!(text.contains("ferry pair") && text.contains("Show pairing code"));
 }
