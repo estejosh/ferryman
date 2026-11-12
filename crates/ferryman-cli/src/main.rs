@@ -5,9 +5,12 @@ mod fleethome;
 mod fleetsetup;
 mod focus;
 mod gitanchor;
+mod hive;
 mod lane;
+mod lanes;
 mod license;
 mod licensor;
+mod mail;
 mod mcp;
 mod mcp_agent;
 mod mcp_client;
@@ -337,6 +340,20 @@ enum Command {
     Lane {
         #[command(subcommand)]
         command: lane::LaneCommand,
+    },
+    /// Lanes: several agents, one repository. Each lane is its own worktree and branch
+    /// (`<repo>/.lanes/<lane>`, `lane/<lane>`) with paths it owns, a pre-commit hook that
+    /// refuses what another lane owns, and one serialized, rebasing way onto main.
+    /// (`ferry lane iroh` is the transport lane, a different thing.) See docs/LANES.md.
+    Lanes {
+        #[command(subcommand)]
+        command: lanes::LanesCommand,
+    },
+    /// Shared counters: decision numbers and asset ids that two agents never both take.
+    /// `ferry counter next <name>` prints the number. See docs/LANES.md.
+    Counter {
+        #[command(subcommand)]
+        command: lanes::CounterCommand,
     },
     /// Break-glass: a live terminal on one of your own machines, from anywhere, while a
     /// person on that machine keeps it open.
@@ -864,6 +881,23 @@ enum RootCommand {
     Swarm {
         #[command(subcommand)]
         command: fleetsetup::SwarmCommand,
+    },
+    /// Serve an identity to apps here (an MCP connector): put its key in every project this
+    /// machine serves, and in each new one as it arrives (ADR 0030).
+    ///
+    /// Adds the name to `[seat] agents` in the root's `ferry.toml` and seats it everywhere at
+    /// once. It uses the key this machine already holds for the name (in a project's
+    /// checkout or the machine's key store); it never makes one, never copies one to another
+    /// machine and never puts one in a channel. It gives a key file and a roster line, not
+    /// authority: the master still grants it (`ferry team approve <name> --all`). `--remove`
+    /// takes the name out of the list and leaves the keys where they are.
+    Seat {
+        /// The identity, for example `claude-ai-josh`.
+        #[arg(value_parser = agent_name)]
+        name: String,
+        /// Stop seating this name in new projects.
+        #[arg(long)]
+        remove: bool,
     },
     /// Move a layout-1 root (comms/ repos/ work/) to layout 2: one folder per project.
     ///
@@ -1889,6 +1923,49 @@ enum Channel {
         #[command(subcommand)]
         command: FilesCommand,
     },
+    /// Opt-in expiry for small, short-lived files under `handins/` and `outbox/` (ADR 0027).
+    ///
+    /// The project's master signs a rule into the channel; nothing expires without one, and
+    /// nothing outside `handins/` and `outbox/` ever can. Each machine removes what is old
+    /// by its own clock, into a local quarantine kept seven days; no deletion is ever sent.
+    /// Refused for a project Syncthing carries. See docs/TTL.md.
+    Ttl {
+        #[command(subcommand)]
+        command: TtlCommand,
+    },
+    /// Run the expiry pass for this project now (the worker runs it on its own).
+    Expire {
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        /// Say what would expire, and change nothing.
+        #[arg(long)]
+        dry_run: bool,
+    },
+}
+
+#[derive(Subcommand, Clone)]
+enum TtlCommand {
+    /// Master only: expire files under the given paths after N days (14 at least).
+    Set {
+        /// The project.
+        project: String,
+        /// Days after a file landed here (and after its modification time).
+        #[arg(long)]
+        days: u32,
+        /// Comma-separated; each `handins/` or `outbox/` or a folder below one.
+        #[arg(long, value_delimiter = ',', default_value = "handins/,outbox/")]
+        paths: Vec<String>,
+    },
+    /// What the project expires, and whether this machine honours it.
+    Show {
+        /// The project.
+        project: String,
+    },
+    /// Master only: switch expiry off (a signed rule; the file is never deleted).
+    Clear {
+        /// The project.
+        project: String,
+    },
 }
 
 #[derive(Subcommand, Clone)]
@@ -2202,9 +2279,22 @@ enum InviteAction {
         /// means "reader" (look, nothing else); "full" means every role on this project.
         #[arg(long)]
         roles: Option<String>,
-        /// How long the code stays valid, in days.
+        /// How long the CODE can be used to join, in days. This is not how long their
+        /// access lasts - that is --access.
         #[arg(long, default_value_t = 7)]
         expires_days: i64,
+        /// How long their ACCESS lasts once they have joined: a number of days, or
+        /// `forever` for access that does not end. There is no default; every invitation
+        /// says. Timed access ends on its date unless you answer the renewal question
+        /// (Renew / Let it end) that is asked a few days before.
+        #[arg(
+            long,
+            value_name = "DAYS|forever",
+            value_parser = access_length,
+            required_unless_present = "as_identity",
+            conflicts_with = "as_identity"
+        )]
+        access: Option<AccessLength>,
         /// Sign as this operator (the master). Defaults to this machine's agent.
         #[arg(long = "as", value_parser = agent_name)]
         signer: Option<String>,
@@ -2228,6 +2318,28 @@ enum InviteAction {
     },
 }
 
+/// How long an invitation's access lasts: chosen on every invitation, never defaulted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AccessLength {
+    Days(u32),
+    Forever,
+}
+
+/// `30`, or `forever` (`none` says the same).
+fn access_length(value: &str) -> Result<AccessLength, String> {
+    let value = value.trim();
+    if value.eq_ignore_ascii_case("forever") || value.eq_ignore_ascii_case("none") {
+        return Ok(AccessLength::Forever);
+    }
+    let max = ferryman_channel::invite::MAX_ACCESS_DAYS;
+    match value.parse::<u32>() {
+        Ok(days) if (1..=max).contains(&days) => Ok(AccessLength::Days(days)),
+        _ => Err(format!(
+            "'{value}' is not a length of access: give a number of days from 1 to {max}, or 'forever'"
+        )),
+    }
+}
+
 #[derive(Subcommand, Clone)]
 enum RescueAction {
     /// Run once on each machine you might connect FROM. Makes its rescue key and shares
@@ -2249,6 +2361,13 @@ enum RescueAction {
     /// Who this machine would let ask to join (its own saved copy), and which sessions
     /// are open.
     Status,
+    /// The Hive rescue channel (opt-in, ADR 0027): when the master is cut off from the relay
+    /// and every peer it posts one sealed record to Hive; a cut-off machine reads it to find
+    /// the master again. Needs a build with `--features hive-rescue`.
+    Hive {
+        #[command(subcommand)]
+        command: hive::HiveCommand,
+    },
 }
 
 #[derive(Subcommand, Clone)]
@@ -4494,10 +4613,12 @@ async fn run(cli: Cli) -> Result<()> {
                 }
             }
             let report = ferryman_ops::doctor::examine(&start);
+            let lane_findings = lanes::doctor_findings(&start);
             let (workers_ok, workers) = fleetsetup::workers_line();
             if json {
                 let mut value = serde_json::to_value(&report)?;
                 value["workers"] = json!({ "ok": workers_ok, "detail": workers });
+                value["lanes"] = serde_json::to_value(&lane_findings)?;
                 println!("{}", serde_json::to_string_pretty(&value)?);
             } else {
                 println!(
@@ -4506,6 +4627,9 @@ async fn run(cli: Cli) -> Result<()> {
                     "workers",
                     workers
                 );
+                for finding in &lane_findings {
+                    println!("  {:<4} {:<17} {}", finding.level, "lanes", finding.what);
+                }
                 for check in &report.checks {
                     // Informational checks are marked as such rather than as
                     // failures: a machine without Syncthing still works locally.
@@ -4656,6 +4780,7 @@ async fn run(cli: Cli) -> Result<()> {
                 RescueAction::Join { target } => {
                     ferryman_ops::rescue::join(&target, &machine)?;
                 }
+                RescueAction::Hive { command } => hive::run(command).await?,
                 RescueAction::Status => {
                     let dir = ferryman_ops::rescue::rescue_dir()?;
                     let keys = ferryman_ops::rescue::cache_keys(&machine)?;
@@ -4949,6 +5074,8 @@ async fn run(cli: Cli) -> Result<()> {
         Command::Improve { command } => improve_command(command).await?,
         Command::Focus { command } => focus::command(command)?,
         Command::Lane { command } => lane::command(command).await?,
+        Command::Lanes { command } => lanes::command(command)?,
+        Command::Counter { command } => lanes::counter_command(command)?,
         Command::Suggest { project, command } => suggest::suggest(project, command).await?,
         Command::Suggestions { project, command } => {
             suggest::suggestions(project, command).await?;
@@ -6656,6 +6783,81 @@ enum AccessCommand {
     },
 }
 
+fn print_expiry(report: &ferryman_channel::ttl::Report) {
+    let (verb, purge) = if report.dry_run {
+        ("would expire", "would delete from quarantine")
+    } else {
+        ("expired", "deleted from quarantine")
+    };
+    if let Some(note) = &report.note {
+        println!("{note}");
+    }
+    for file in &report.expired {
+        println!("{verb} {file}");
+    }
+    for batch in &report.purged {
+        println!("{purge} {batch}");
+    }
+    if report.note.is_none() {
+        println!(
+            "{verb} {} file(s); {} not old enough yet; {} link(s) left alone",
+            report.expired.len(),
+            report.waiting,
+            report.links_skipped
+        );
+    }
+}
+
+/// `ferry channel ttl`: the master's expiry rule for hand-ins and the outbox.
+fn ttl_command(command: TtlCommand) -> Result<()> {
+    use ferryman_channel::ttl;
+    match command {
+        TtlCommand::Show { project } => {
+            let route = access_route(&project)?;
+            let summary = ttl::summary(&route);
+            println!("{project}: {}", summary.line().1);
+            if let ttl::Rule::Active(rule) = &summary.rule {
+                println!(
+                    "  rule {} signed by {} at {}",
+                    rule.seq,
+                    rule.signed_by,
+                    rule.at.format("%Y-%m-%d %H:%M UTC")
+                );
+            }
+        }
+        TtlCommand::Set {
+            project,
+            days,
+            paths,
+        } => {
+            let route = access_route(&project)?;
+            let master = master_of(&route, &project)?;
+            let rule = ttl::set(&route, &signing_identity(&route, &master)?, days, &paths)?;
+            println!(
+                "{project}: files under {} expire after {} days (rule {}). Each machine \
+                 applies it itself; nothing is sent to delete anything.",
+                rule.paths.join(", "),
+                rule.days,
+                rule.seq
+            );
+        }
+        TtlCommand::Clear { project } => {
+            let route = access_route(&project)?;
+            let master = master_of(&route, &project)?;
+            let rule = ttl::clear(&route, &signing_identity(&route, &master)?)?;
+            println!("{project}: expiry switched off (rule {})", rule.seq);
+        }
+    }
+    Ok(())
+}
+
+fn master_of(route: &ferryman_channel::ProjectRoute, project: &str) -> Result<String> {
+    let Some(declaration) = ferryman_channel::master::read_master(route)? else {
+        bail!("{project} has no master yet; claim it with 'ferry root master'");
+    };
+    Ok(declaration.master)
+}
+
 fn access_route(project: &str) -> Result<ferryman_channel::ProjectRoute> {
     let root = ferryman_channel::ferry::find_root().context(
         "no ferry root here; run this in the project, or make a root with 'ferry root init'",
@@ -6897,6 +7099,7 @@ async fn team_command(command: TeamCommand) -> Result<()> {
                     agent,
                     roles,
                     expires_days,
+                    access,
                     signer,
                 },
         } => {
@@ -6959,12 +7162,21 @@ async fn team_command(command: TeamCommand) -> Result<()> {
                 .filter(|r| !r.is_empty())
                 .map(str::to_string)
                 .collect();
+            // clap requires --access here; the error is for a caller that skipped clap.
+            let Some(access) = access else {
+                bail!("say how long their access lasts: --access <DAYS|forever>");
+            };
+            let access_days = match access {
+                AccessLength::Days(days) => Some(days),
+                AccessLength::Forever => None,
+            };
             let (invite, code) = invite::create(
                 &route,
                 &identity,
                 name.as_deref(),
                 agent.as_deref(),
                 roles,
+                access_days,
                 chrono::Duration::days(expires_days.max(1)),
                 &device,
             )?;
@@ -6980,9 +7192,15 @@ async fn team_command(command: TeamCommand) -> Result<()> {
                 println!("  with agent {agent}");
             }
             println!(
-                "  expires {}",
+                "  code valid until {}",
                 invite.expires_at.format("%Y-%m-%d %H:%M UTC")
             );
+            match invite.access_days {
+                Some(days) => println!(
+                    "  access: {days} days once they join (you are asked about renewing a few days before it ends)"
+                ),
+                None => println!("  access: no expiry"),
+            }
             println!();
             println!("Send them this. It is not a secret, but it is one-use.");
             println!();
@@ -7300,8 +7518,16 @@ async fn team_command(command: TeamCommand) -> Result<()> {
                 println!("paired {device} for invite {id} and shared the folder");
             }
             for (_, accept) in &settled.ready_to_grant {
+                let fingerprint = ferryman_channel::read_agent_roster(&route.communications)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .find(|a| a.name.eq_ignore_ascii_case(&accept.operator))
+                    .and_then(|a| a.public_key)
+                    .map(|key| ferryman_channel::key_fingerprint(&key))
+                    .unwrap_or_else(|| "not synced yet".to_string());
                 println!(
-                    "{} has joined; open the dashboard as the master to sign their access",
+                    "{} has joined (key {fingerprint}); open the dashboard as the master to sign \
+                     their access",
                     accept.operator
                 );
             }
@@ -7367,6 +7593,58 @@ async fn team_command(command: TeamCommand) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Stop sharing the channel with the devices of people whose timed access has run out.
+///
+/// The iroh lane turns a lapsed person away by itself (the revocation check it already runs
+/// counts a lapse). Syncthing does not look: the device stays trusted and the folder shared
+/// until somebody unshares it. This is that somebody, and it needs no key - the end date is
+/// in the person's signed grant. It asks Syncthing which devices still have the folder
+/// first, so a device already unshared is not written again on every pass.
+fn unshare_lapsed_devices(route: &ferryman_channel::ProjectRoute, report: &impl Progress) {
+    let now = chrono::Utc::now();
+    let lapsed = ferryman_channel::invite::lapsed_devices(route, now);
+    if lapsed.is_empty() {
+        return;
+    }
+    let Ok(shared) = ferryman_channel::syncthing_folder_device_ids(route) else {
+        return;
+    };
+    let still: Vec<(String, String)> = lapsed
+        .into_iter()
+        .filter(|(_, device)| shared.contains(device))
+        .collect();
+    if still.is_empty() {
+        return;
+    }
+    let devices: Vec<String> = still.iter().map(|(_, device)| device.clone()).collect();
+    if let Err(error) = ferryman_channel::syncthing_unshare_folder(route, &devices) {
+        report.warn(&format!(
+            "{}: could not unshare the folder from {} lapsed device(s): {error:#}",
+            route.project_id,
+            devices.len()
+        ));
+        return;
+    }
+    // The roster as the channel has it now: the route's may be older than a grant.
+    let mut live = route.clone();
+    if let Ok(agents) = ferryman_channel::read_agent_roster(&route.communications) {
+        live.agents = agents;
+    }
+    let people: std::collections::BTreeSet<&str> =
+        still.iter().map(|(person, _)| person.as_str()).collect();
+    for person in people {
+        let count = still.iter().filter(|(who, _)| who == person).count();
+        let ended = ferryman_channel::master::access_end_of(&live, person).map_or_else(
+            || "its date".to_string(),
+            |at| at.format("%Y-%m-%d").to_string(),
+        );
+        report.info(&format!(
+            "{}: access for {person} ended on {ended}: folder unshared from {count} device(s)",
+            route.project_id
+        ));
+    }
 }
 
 /// Claiming a git account, checking a claim, and reporting where one stands.
@@ -8107,6 +8385,19 @@ async fn run_fleet(
     // The iroh lane, when this machine has it on: the channels as repaired above, served
     // and synced in the background beside Syncthing for as long as this worker runs.
     let mut live_lane = None;
+    let mut last_expiry_pass: Option<std::time::Instant> = None;
+    // The email lane, when `[email]` is set and this machine has its key: the fallback for
+    // peers the iroh lane cannot reach (ADR 0032). The all-projects worker only.
+    let mut mail_lane = match (
+        serving_everywhere,
+        ferryman_channel::ferry::find_root(),
+        &iroh,
+    ) {
+        (true, Some(root), Some(iroh)) => {
+            mail::MailLane::for_worker(&root, iroh.identity().name(), report)
+        }
+        _ => None,
+    };
     if let Some(iroh) = iroh {
         let mut routes: Vec<ferryman_channel::ProjectRoute> = fleet
             .served
@@ -8125,8 +8416,12 @@ async fn run_fleet(
     }
     // What was last said about each project that is not open to this worker, so a pass says
     // it again only when the reason changes.
-    let mut told: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+    let mut told = reevaluate
+        .as_ref()
+        .map(|reevaluate| told_at_startup(reevaluate, &fleet))
+        .unwrap_or_default();
     let mut home_pass = fleethome::WorkerPass::default();
+    let mut propagation = Propagation::default();
     loop {
         // The fleet folder (ADR 0026): publish this machine's entries, say what the fleet has
         // said, and act on what the master ordered. Best-effort: it never stops the work.
@@ -8222,6 +8517,7 @@ async fn run_fleet(
                 }
                 Err(err) => report.warn(&format!("{}: invites: {err:#}", route.project_id)),
             }
+            unshare_lapsed_devices(route, report);
         }
 
         // Who is on each roster and which projects are open to this worker are read again
@@ -8229,6 +8525,10 @@ async fn run_fleet(
         // worker now, not at its next restart.
         if let Some(reevaluate) = &reevaluate {
             ferryman_ops::fleet::refresh_rosters(&mut fleet.served);
+            // A project another machine of the fleet created arrives here as a channel, is
+            // cloned and attached, and is served by the re-plan just below, in this same
+            // pass or the next. No restart (ADR 0030).
+            propagation.run(reevaluate, report).await;
             take_newly_approved(
                 reevaluate,
                 &mut fleet,
@@ -8237,6 +8537,12 @@ async fn run_fleet(
                 live_lane.as_ref(),
                 report,
             );
+            // The fleet folder can appear after the lane started (it arrives by Syncthing, or
+            // the master makes it): it joins the lane on the pass that finds it, the way a
+            // project does.
+            if let Some(lane) = live_lane.as_ref() {
+                follow_fleet_home(reevaluate, lane, report);
+            }
         }
 
         anchor_maintenance(&fleet.served, report).await;
@@ -8246,6 +8552,14 @@ async fn run_fleet(
         if let Some(lane) = live_lane.as_ref() {
             lane.check_health(report);
         }
+        if let Some(mail) = mail_lane.as_mut() {
+            let routes: Vec<ferryman_channel::ProjectRoute> = fleet
+                .served
+                .iter()
+                .map(|(route, _)| route.clone())
+                .collect();
+            mail.pass(&routes, report).await;
+        }
 
         // The projects the fleet is focused on are looked at first, then the rest,
         // background and paused last, and an archived one after them all. Read afresh each
@@ -8254,6 +8568,11 @@ async fn run_fleet(
         // improvement order in a background or paused one).
         let focus = ferryman_channel::focus::current();
         ferryman_ops::fleet::in_focus_order(&mut fleet.served, &focus, chrono::Utc::now());
+        // Expiry (opt-in, ADR 0027) is looked at every ten minutes, not every pass.
+        let expiry_pass = last_expiry_pass.is_none_or(|at| at.elapsed() >= EXPIRY_EVERY);
+        if expiry_pass {
+            last_expiry_pass = Some(std::time::Instant::now());
+        }
         for (route, config) in &mut fleet.served {
             let closed = if serving_everywhere {
                 ferryman_ops::fleet::no_longer_served(route, config)
@@ -8267,6 +8586,7 @@ async fn run_fleet(
                 report.warn(&format!("{} not worked this pass: {why}", route.project_id));
                 continue;
             }
+            expire_when_due(route, expiry_pass, report);
             match agent::work_once(route, config, report).await {
                 Ok(0) => {}
                 Ok(count) => {
@@ -8316,6 +8636,143 @@ async fn run_fleet(
     Ok(())
 }
 
+/// What a running all-projects worker remembers about projects that arrive from the fleet
+/// (ADR 0030): which clones it tried and when, and which things it has already said.
+#[derive(Default)]
+struct Propagation {
+    state: ferryman_ops::propagate::SyncState,
+    told: std::collections::BTreeSet<String>,
+}
+
+/// At most this many projects are cloned in one pass, so a burst of new projects is taken a
+/// couple per pass and the worker's own work never waits on a long queue of clones.
+const CLONES_PER_PASS: usize = 2;
+
+impl Propagation {
+    /// One pass: make room for the other machines' workers on the rosters here, file what
+    /// the fleet advertised, and clone and attach what is filed with no checkout. The git
+    /// work is blocking, so it runs off the async runtime, each command on a clock.
+    async fn run(&mut self, reevaluate: &Reevaluate, report: &impl ferryman_ops::Progress) {
+        let (root, home, agent) = (
+            reevaluate.root.clone(),
+            reevaluate.home.clone(),
+            reevaluate.config.agent.clone(),
+        );
+        let state = std::mem::take(&mut self.state);
+        let done = tokio::task::spawn_blocking(move || {
+            let mut state = state;
+            let mut events = Vec::new();
+            let Ok(machine) = ferryman_ops::identity::machine_name() else {
+                return (state, events);
+            };
+            let Ok(Some(worker)) = ferryman_channel::AgentIdentity::load_existing(&agent, &home)
+            else {
+                return (state, events);
+            };
+            ferryman_ops::propagate::remember_worker(&root, &worker);
+            events.extend(ferryman_ops::propagate::make_room(&root, &machine));
+            events.extend(ferryman_ops::propagate::receive(&root, &machine, &worker));
+            events.extend(ferryman_ops::propagate::sync_arrivals(
+                &root,
+                &mut state,
+                CLONES_PER_PASS,
+                ferryman_ops::propagate::GIT_TIMEOUT,
+                std::time::Instant::now(),
+            ));
+            (state, events)
+        })
+        .await;
+        let Ok((state, events)) = done else {
+            report.warn("could not look for projects from the fleet: the check stopped");
+            return;
+        };
+        self.state = state;
+        for event in events {
+            if self.told.insert(event.key.clone()) {
+                if event.warn {
+                    report.warn(&event.line);
+                } else {
+                    report.info(&event.line);
+                }
+            }
+        }
+    }
+}
+
+/// Put the fleet folder in the lane when it has appeared since the lane started. The worker
+/// goes on the folder's roster first so its transports record can be written there.
+fn follow_fleet_home(
+    reevaluate: &Reevaluate,
+    lane: &lane::LiveLane,
+    report: &impl ferryman_ops::Progress,
+) {
+    use ferryman_channel::fleethome;
+    if lane.carries(fleethome::PROJECT) || !fleethome::exists(&reevaluate.root) {
+        return;
+    }
+    let Ok(Some(worker)) =
+        ferryman_channel::AgentIdentity::load_existing(&reevaluate.config.agent, &reevaluate.home)
+    else {
+        return;
+    };
+    self::fleethome::WorkerPass::enrol_worker(&reevaluate.root, &worker);
+    lane.add(&fleethome::route(&reevaluate.root), report);
+    report.info("iroh lane: serving the fleet folder, which appeared after this worker started");
+}
+
+/// What the worker's startup already said about each project it does not serve, in the form
+/// [`take_newly_approved`] compares with: so a pass says a reason only when it is new.
+fn told_at_startup(
+    reevaluate: &Reevaluate,
+    fleet: &agent::Fleet,
+) -> std::collections::BTreeMap<String, String> {
+    let already = fleet
+        .served
+        .iter()
+        .map(|(route, _)| route.project_id.clone())
+        .collect();
+    let mut told = std::collections::BTreeMap::new();
+    if let Ok((plan, _)) = ferryman_ops::fleet::plan_worker_except(
+        &reevaluate.root,
+        &reevaluate.home,
+        &reevaluate.config,
+        &already,
+    ) {
+        for row in plan.rows {
+            if let ferryman_ops::fleet::Standing::Skips(why) = row.standing {
+                told.insert(row.project, why);
+            }
+        }
+    }
+    told
+}
+
+const EXPIRY_EVERY: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// The worker's expiry pass for one project (ADR 0027), when this pass is one of the
+/// every-ten-minutes ones. A project without a master-signed `ttl.json` does nothing.
+fn expire_when_due(
+    route: &ferryman_channel::ProjectRoute,
+    due: bool,
+    report: &impl ferryman_ops::Progress,
+) {
+    if !due {
+        return;
+    }
+    match ferryman_channel::ttl::expire(route, chrono::Utc::now(), false) {
+        Ok(done) => {
+            if !done.expired.is_empty() {
+                report.info(&format!(
+                    "{}: expired {} file(s) into quarantine",
+                    route.project_id,
+                    done.expired.len()
+                ));
+            }
+        }
+        Err(error) => report.warn(&format!("{}: expiry: {error:#}", route.project_id)),
+    }
+}
+
 /// Start serving the projects that have become open to a running `--all-projects` worker.
 ///
 /// Each gets what a project gets at startup: the worker lock (one worker per identity per
@@ -8327,7 +8784,7 @@ fn take_newly_approved(
     locks: &mut Vec<agent::WorkerLock>,
     told: &mut std::collections::BTreeMap<String, String>,
     lane: Option<&lane::LiveLane>,
-    report: &ferryman_ops::runlog::Logged<ferryman_ops::Stdout>,
+    report: &impl ferryman_ops::Progress,
 ) {
     let found = match ferryman_ops::fleet::newly_served(
         &reevaluate.root,
@@ -8350,11 +8807,12 @@ fn take_newly_approved(
         };
         still_closed.insert(project.to_owned());
         if told.get(project).is_none_or(|said| said != reason) {
-            // The first pass repeats what startup already said about each; only a change
-            // is news after that.
-            if told.contains_key(project) {
-                report.info(&format!("  {project}: {reason}"));
-            }
+            // What startup already said about each project is in `told` (see
+            // `told_at_startup`), so this is news: a change of reason, or a project that
+            // appeared after the worker started and so was never said anything about. That
+            // one used to be recorded without a word, and a project the worker was not
+            // serving looked, from the log, like one it had not noticed.
+            report.info(&format!("  {project}: not serving yet - {reason}"));
             told.insert(project.to_owned(), reason.to_owned());
         }
     }
@@ -8496,9 +8954,15 @@ async fn agent_command(command: Agent) -> Result<()> {
             }
             fleetsetup::guard_worker_start(true, allow_second_worker)?;
             let report = worker_progress();
+            // The fleet folder's machine record names this worker, so its peers can put it on
+            // their rosters (ADR 0030). The public half only.
+            ferryman_ops::propagate::remember_worker(&root, &identity);
             let fleet = ferryman_ops::fleet::serve(plan, &identity, &config);
             for (path, why) in &fleet.skipped {
                 report.warn(&format!("  not watching {}: {why}", path.display()));
+            }
+            for note in &fleet.notes {
+                report.info(&format!("  {note}"));
             }
             if fleet.served.is_empty() {
                 bail!(
@@ -9711,6 +10175,10 @@ fn operator_command(command: Operator) -> anyhow::Result<()> {
             )?;
             println!("created operator '{}'", identity.name());
             println!("  public key  {}", identity.public_key_hex());
+            println!(
+                "  fingerprint {} (the master sees this beside your name when letting you in)",
+                identity.fingerprint()
+            );
             if this_project_only {
                 println!("  scope       this project only");
             } else {
@@ -10968,6 +11436,15 @@ fn channel(command: Channel) -> Result<()> {
             let route = here(workspace)?;
             files_command(&route, command)?;
         }
+        Channel::Ttl { command } => ttl_command(command)?,
+        Channel::Expire { workspace, dry_run } => {
+            let route = here(workspace)?;
+            print_expiry(&ferryman_channel::ttl::expire(
+                &route,
+                chrono::Utc::now(),
+                dry_run,
+            )?);
+        }
         Channel::Status { workspace } => {
             let route = here(workspace)?;
             let (outbox, acknowledgements, oldest, quarantined) =
@@ -11238,6 +11715,10 @@ fn channel(command: Channel) -> Result<()> {
             let path = ferryman_channel::register_agent_key(&route, &agent, &identity)?;
             println!("registered '{}' as {}", agent.name, path.display());
             println!("  public key  {}", identity.public_key_hex());
+            println!(
+                "  fingerprint {} (the master sees this beside your name when letting you in)",
+                identity.fingerprint()
+            );
             println!(
                 "  private key stays in {}",
                 route.attachment.join("keys").display()
@@ -13301,6 +13782,11 @@ fn root_command(command: RootCommand) -> Result<()> {
                     entry.project_id,
                     entry.channel.display()
                 );
+                let lane_lines = entry
+                    .attachment()
+                    .and_then(|a| ferryman_channel::load_route(&a).ok())
+                    .and_then(|r| ferryman_channel::lanes::summary(&r, false).ok())
+                    .unwrap_or_default();
                 match entry.repo {
                     // Said out loud, because it is the promise this layout makes: an
                     // adopted repository was never moved and never will be.
@@ -13313,6 +13799,19 @@ fn root_command(command: RootCommand) -> Result<()> {
                     }
                     Some(repo) => println!("  {:width$}  {}", "", repo.display()),
                     None => println!("  {:width$}  channel only on this machine", ""),
+                }
+                for lane in lane_lines {
+                    println!(
+                        "  {:width$}  lane {} ({}, {}) owns {}{}",
+                        "",
+                        lane.lane,
+                        lane.owner,
+                        lane.branch,
+                        lane.owns.join(","),
+                        lane.path
+                            .as_ref()
+                            .map_or_else(String::new, |p| format!("  {}", p.display()))
+                    );
                 }
             }
             // Named, not hidden. A listing that silently omits things is how this index
@@ -13408,6 +13907,10 @@ fn root_command(command: RootCommand) -> Result<()> {
 
         RootCommand::Swarm { command } => {
             return fleetsetup::swarm_command(command);
+        }
+
+        RootCommand::Seat { name, remove } => {
+            return fleetsetup::seat_command(&name, remove);
         }
 
         RootCommand::Archive { project, restore } => {
@@ -14106,6 +14609,9 @@ fn marvin_command(command: MarvinCommand) -> Result<()> {
 }
 
 #[cfg(test)]
+mod live_pickup_tests;
+
+#[cfg(test)]
 mod tests {
     use super::slug_of;
     use std::path::Path;
@@ -14120,6 +14626,49 @@ mod tests {
         );
         assert_eq!(slug_of(Path::new("/tmp/foo--bar--")), "foo-bar");
         assert_eq!(slug_of(Path::new("/")), "");
+    }
+
+    /// How long the access lasts is chosen on every invitation: no `--access`, no code, and
+    /// the value is a number of days or `forever`. A machine added under your own identity
+    /// has no term of its own, so it neither needs nor takes one.
+    #[test]
+    fn an_invitation_has_to_say_how_long_the_access_lasts() {
+        use clap::Parser;
+        let create = |words: &[&str]| {
+            let mut all = vec!["ferry", "team", "invite", "create"];
+            all.extend_from_slice(words);
+            super::Cli::try_parse_from(all)
+        };
+        let access = |words: &[&str]| match create(words).unwrap().command {
+            super::Command::Team {
+                command:
+                    super::TeamCommand::Invite {
+                        action: super::InviteAction::Create { access, .. },
+                    },
+            } => access,
+            _ => panic!("not an invitation"),
+        };
+        assert!(create(&["--name", "carol"]).is_err(), "no default");
+        assert_eq!(
+            access(&["--name", "carol", "--access", "30"]),
+            Some(super::AccessLength::Days(30))
+        );
+        for forever in ["forever", "FOREVER", "none"] {
+            assert_eq!(
+                access(&["--access", forever]),
+                Some(super::AccessLength::Forever)
+            );
+        }
+        for bad in ["0", "-3", "3651", "soon", ""] {
+            assert!(create(&["--access", bad]).is_err(), "{bad:?}");
+        }
+        // The CODE's validity is a different flag with its own default.
+        assert!(create(&["--access", "7", "--expires-days", "1"]).is_ok());
+        let machine = ["--as-identity", "josh", "--machine", "beastly"];
+        assert_eq!(access(&machine), None);
+        let mut with_access = machine.to_vec();
+        with_access.extend(["--access", "7"]);
+        assert!(create(&with_access).is_err(), "a machine inherits; no term");
     }
 
     /// `--file` repeats and takes `path[=name]`; `--seal-to` needs a file; the `files`

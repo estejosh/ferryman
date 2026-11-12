@@ -22,6 +22,7 @@ pub mod compaction;
 pub mod contract;
 pub mod conversation;
 pub mod cost;
+pub mod counters;
 pub mod credentials;
 pub mod delegation;
 pub mod discovery;
@@ -34,6 +35,7 @@ pub mod fleethome;
 pub mod focus;
 pub mod focus_suggest;
 pub mod gate;
+pub mod grades;
 pub mod handin;
 pub mod head;
 pub mod hold;
@@ -43,10 +45,12 @@ pub mod invite;
 pub mod keys;
 pub mod known;
 pub mod lanealerts;
+pub mod lanes;
 pub mod learning;
 pub mod lease;
 pub mod ledger;
 pub mod licensing;
+pub mod maillane;
 pub mod marvin;
 pub mod master;
 pub mod memory;
@@ -73,6 +77,7 @@ pub mod syncscope;
 pub mod tamper;
 pub mod trajectory;
 pub mod transports;
+pub mod ttl;
 pub mod work;
 pub mod worktree;
 
@@ -2448,6 +2453,12 @@ impl AgentIdentity {
         hex::encode(self.signing.verifying_key().to_bytes())
     }
 
+    /// This key's short fingerprint ([`key_fingerprint`]).
+    #[must_use]
+    pub fn fingerprint(&self) -> String {
+        key_fingerprint(&self.public_key_hex())
+    }
+
     /// Reconstruct an identity from a raw 32-byte signing seed.
     ///
     /// This is the import half of a password-sealed operator identity: the
@@ -2710,14 +2721,35 @@ fn check_signature(
     let Ok(signature_bytes): Result<[u8; 64], _> = signature_bytes.try_into() else {
         return SignatureCheck::Invalid;
     };
+    let digest = readcache::signature_digest(&key_bytes, &signature_bytes, payload.as_bytes());
+    if readcache::known_good(&digest) {
+        return SignatureCheck::Valid;
+    }
     if verifying
         .verify_strict(payload.as_bytes(), &Signature::from_bytes(&signature_bytes))
         .is_ok()
     {
+        readcache::remember_good(digest);
         SignatureCheck::Valid
     } else {
         SignatureCheck::Invalid
     }
+}
+
+/// A public key's short fingerprint, `7F3A-91C2`: the first four bytes of the SHA-256 of
+/// the key, in two groups. Shown where a key is introduced (`ferry channel join` on the new
+/// machine) and where it is let in (the dashboard's team pages, `ferry team pending`), so a
+/// person admitting a key can see it is the one the new machine holds before saying yes.
+/// Eight hex digits are for a person comparing two screens, not a security boundary: the
+/// signature check always uses the whole key. `?` for a key that is not hex.
+#[must_use]
+pub fn key_fingerprint(public_key_hex: &str) -> String {
+    let Ok(bytes) = hex::decode(public_key_hex.trim()) else {
+        return "?".to_string();
+    };
+    let digest = Sha256::digest(&bytes);
+    let hex = hex::encode_upper(&digest[..4]);
+    format!("{}-{}", &hex[..4], &hex[4..])
 }
 
 /// Who issued this order, checkably.
@@ -3938,11 +3970,62 @@ pub fn register_agent_key(
     agent: &AgentRoute,
     identity: &AgentIdentity,
 ) -> Result<PathBuf> {
+    let published = first_key_wins(route, agent, &identity.public_key_hex())?;
+    // Published to the fleet channel too, so identity is the same fact wherever it is
+    // asked about. Failure here is not fatal: a machine with no per-user directory must
+    // still be able to join a project.
+    if let Some(fleet) = licensing::fleet_dir() {
+        let _ = write_roster_entry(&fleet.join("agents"), &published);
+    }
+    register_agent(route, &published)
+}
+
+/// Put another machine's agent on a roster by its PUBLIC key, under the same first-key-wins
+/// rule as [`register_agent_key`]. Returns whether a file was written: an entry that already
+/// carries exactly this key is left alone.
+///
+/// For a key this machine does not hold and must not (ADR 0030): a peer worker named in a
+/// machine record the fleet's master admitted. Nothing private is involved, nothing is
+/// minted, and the machine-wide copy that [`register_agent_key`] keeps is not touched, so
+/// the name does not look enrolled in every channel on this machine.
+///
+/// # Errors
+/// The name or role is not path-safe, the key is not a public key, or the roster already
+/// holds a DIFFERENT key for the name (nothing is changed).
+pub fn register_peer_key(
+    route: &ProjectRoute,
+    agent: &AgentRoute,
+    public_key: &str,
+) -> Result<bool> {
+    let published = first_key_wins(route, agent, public_key)?;
+    let unchanged = read_agent_roster(&route.communications)?
+        .iter()
+        .any(|a| a.name == published.name && a.public_key == published.public_key);
+    if unchanged {
+        return Ok(false);
+    }
+    register_agent(route, &published)?;
+    Ok(true)
+}
+
+/// The roster entry to publish for `agent` under `public_key`, or why it must not be.
+fn first_key_wins(
+    route: &ProjectRoute,
+    agent: &AgentRoute,
+    public_key: &str,
+) -> Result<AgentRoute> {
+    if public_key.len() != 64
+        || !public_key
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        bail!("that is not a public key (64 lowercase hex characters)");
+    }
     let published = AgentRoute {
         name: canonical_agent_name(&agent.name),
         role: agent.role.clone(),
         capabilities: agent.capabilities.clone(),
-        public_key: Some(identity.public_key_hex()),
+        public_key: Some(public_key.to_owned()),
         encryption_key: agent.encryption_key.clone(),
     };
     if let Some(existing) = read_agent_roster(&route.communications)?
@@ -3971,13 +4054,7 @@ pub fn register_agent_key(
             published.name
         )
     }
-    // Published to the fleet channel too, so identity is the same fact wherever it is
-    // asked about. Failure here is not fatal: a machine with no per-user directory must
-    // still be able to join a project.
-    if let Some(fleet) = licensing::fleet_dir() {
-        let _ = write_roster_entry(&fleet.join("agents"), &published);
-    }
-    register_agent(route, &published)
+    Ok(published)
 }
 
 /// One roster entry, written atomically.
@@ -4258,6 +4335,38 @@ pub fn read_agent_roster(communications: &Path) -> Result<Vec<AgentRoute>> {
     // The attachment (`.ferryman`) is the operator-local, non-synced side of the
     // channel; `communications` is its `ferryman` subdirectory.
     let attachment = communications.parent().unwrap_or(communications);
+    let fleet = licensing::fleet_dir();
+    let mirror = fleet_pin_dir(attachment);
+    // Everything the read below looks at, so a remembered answer is only served while
+    // all of it is unchanged (readcache::roster).
+    let mut files = readcache::Fingerprint::default();
+    files.add_dir("agents/", &communications.join("agents"));
+    files.add_dir("pinned/", &attachment.join("agents-pinned"));
+    if let Some(mirror) = &mirror {
+        files.add_dir("mirror/", mirror);
+    }
+    if let Some(fleet) = &fleet {
+        files.add_dir("fleet/", &fleet.join("agents"));
+    }
+    let files = files.sorted();
+    let key = (
+        communications.to_path_buf(),
+        fleet.clone(),
+        mirror.is_some(),
+    );
+    if let Some(agents) = readcache::roster(&key, &files) {
+        return Ok(agents);
+    }
+    let agents = read_agent_roster_uncached(communications, attachment, fleet.as_deref())?;
+    readcache::remember_roster(key, files, &agents);
+    Ok(agents)
+}
+
+fn read_agent_roster_uncached(
+    communications: &Path,
+    attachment: &Path,
+    fleet: Option<&Path>,
+) -> Result<Vec<AgentRoute>> {
     // Folded before the pinning loop below, not after: pins are keyed by agent name, and
     // pinning `Fang` and `fang` separately would re-create the split in the one
     // store whose whole job is to notice when an agent's key changes.
@@ -4297,7 +4406,7 @@ pub fn read_agent_roster(communications: &Path) -> Result<Vec<AgentRoute>> {
     // An agent's public key should not depend on which repository you ask about. The
     // fleet channel is where identity belongs; the project copy stays authoritative for
     // anyone already in it, so an existing channel keeps verifying exactly as it did.
-    if let Some(fleet) = licensing::fleet_dir() {
+    if let Some(fleet) = fleet {
         for entry in fold_case_variants(read_roster_in(&fleet.join("agents"))?) {
             if !agents.iter().any(|known| known.name == entry.name) {
                 agents.push(entry);
@@ -9648,6 +9757,18 @@ mod serverless_tests {
 
 #[cfg(test)]
 mod identity_tests {
+    #[test]
+    fn a_fingerprint_is_short_stable_and_differs_between_keys() {
+        let one = super::AgentIdentity::from_seed("a", [1; 32]);
+        let two = super::AgentIdentity::from_seed("b", [2; 32]);
+        let print = one.fingerprint();
+        assert_eq!(print.len(), 9);
+        assert_eq!(&print[4..5], "-");
+        assert_eq!(print, super::key_fingerprint(&one.public_key_hex()));
+        assert_ne!(print, two.fingerprint());
+        assert_eq!(super::key_fingerprint("not hex"), "?");
+    }
+
     /// Keep this test binary's machine state out of the developer's home.
     ///
     /// `cfg(test)` is per crate, so a dependent crate's tests link ferryman-channel
@@ -9723,6 +9844,116 @@ mod identity_tests {
         assert_eq!(carried.trim(), real.public_key_hex());
         // The old file is left where it is rather than deleted.
         assert!(attachment.join("agents-pinned").join("fang.key").is_file());
+    }
+
+    /// Every file under `dir`, dated `secs` into the past: old enough for a read to be kept.
+    fn settled(dir: &Path, secs: u64) {
+        let when = std::time::SystemTime::now() - std::time::Duration::from_secs(secs);
+        for entry in walkdir_files(dir) {
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&entry)
+                .unwrap();
+            file.set_modified(when).unwrap();
+        }
+    }
+
+    fn walkdir_files(dir: &Path) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return out;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                out.extend(walkdir_files(&path));
+            } else {
+                out.push(path);
+            }
+        }
+        out
+    }
+
+    /// A remembered roster is served only while its files are unchanged, and a key
+    /// overwritten in the shared folder after that is still reverted to the pin.
+    #[test]
+    fn a_remembered_roster_is_read_again_when_a_file_changes_and_pins_still_win() {
+        hermetic_machine();
+        let dir = tempfile::tempdir().unwrap();
+        let attachment = dir.path().join(".ferryman");
+        let communications = attachment.join("ferryman");
+        let fang = AgentIdentity::from_seed("fang", [7u8; 32]);
+        let impostor = AgentIdentity::from_seed("mallory", [9u8; 32]);
+        published(
+            &communications.join("agents"),
+            "fang",
+            &fang.public_key_hex(),
+        );
+        // First sight pins fang; then everything is old enough to be remembered.
+        read_agent_roster(&communications).unwrap();
+        settled(&attachment, 60);
+        let first = read_agent_roster(&communications).unwrap();
+        assert_eq!(first, read_agent_roster(&communications).unwrap());
+
+        // A new agent appears: seen at once, though it was written a moment ago.
+        let wisp = AgentIdentity::from_seed("wisp", [3u8; 32]);
+        published(
+            &communications.join("agents"),
+            "wisp",
+            &wisp.public_key_hex(),
+        );
+        let roster = read_agent_roster(&communications).unwrap();
+        assert!(roster.iter().any(|a| a.name == "wisp"));
+
+        // A peer overwrites fang's key after the roster was remembered.
+        settled(&attachment, 60);
+        read_agent_roster(&communications).unwrap();
+        published(
+            &communications.join("agents"),
+            "fang",
+            &impostor.public_key_hex(),
+        );
+        let roster = read_agent_roster(&communications).unwrap();
+        let read = roster.iter().find(|a| a.name == "fang").unwrap();
+        assert_eq!(
+            read.public_key.as_deref(),
+            Some(fang.public_key_hex().as_str()),
+            "the pin must still override a forged entry written after the cache filled"
+        );
+    }
+
+    /// A signature remembered as good vouches for those exact bytes and nothing else.
+    #[test]
+    fn a_remembered_good_signature_does_not_cover_other_bytes_or_signers() {
+        let fang = AgentIdentity::from_seed("fang", [7u8; 32]);
+        let wisp = AgentIdentity::from_seed("wisp", [3u8; 32]);
+        let route = |identity: &AgentIdentity, name: &str| AgentRoute {
+            name: name.into(),
+            role: "worker".into(),
+            capabilities: Vec::new(),
+            public_key: Some(identity.public_key_hex()),
+            encryption_key: None,
+        };
+        let roster = vec![route(&fang, "fang")];
+        let payload = "an order to ship";
+        let signature = hex::encode(fang.signing.sign(payload.as_bytes()).to_bytes());
+        let by = "fang".to_string();
+        for _ in 0..2 {
+            assert_eq!(
+                check_signature(Some(&by), Some(&signature), payload, &roster),
+                SignatureCheck::Valid
+            );
+        }
+        assert_eq!(
+            check_signature(Some(&by), Some(&signature), "an order to delete", &roster),
+            SignatureCheck::Invalid
+        );
+        // The same name with another key on the roster: the remembered verdict is not it.
+        let forged_roster = vec![route(&wisp, "fang")];
+        assert_eq!(
+            check_signature(Some(&by), Some(&signature), payload, &forged_roster),
+            SignatureCheck::Invalid
+        );
     }
 
     /// A machine that has never seen this agent pins under the new name only.

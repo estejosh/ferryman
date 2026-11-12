@@ -108,6 +108,7 @@ fn fleet_host_pins(config: &IrohConfig) -> Vec<(String, [u8; 32])> {
     config
         .fleet_relays
         .iter()
+        .chain(config.rescue_relays.iter())
         .filter_map(|entry| {
             let pin = entry.pin?;
             let url: RelayUrl = entry.url.parse().ok()?;
@@ -149,7 +150,25 @@ pub async fn bind_with_map(
     config: &IrohConfig,
     key: iroh::SecretKey,
 ) -> Result<(Endpoint, Option<RelayMap>)> {
+    let (endpoint, keep, _) = bind_shared(config, key).await?;
+    Ok((endpoint, keep))
+}
+
+/// [`bind_with_map`], and also the relay map the endpoint shares whenever the plan is a
+/// custom one (not only with `fallback_public_relays`): the Hive rescue channel adds the
+/// relay a master-signed record names to it while the machine is cut off.
+///
+/// # Errors
+/// As [`bind`].
+pub async fn bind_shared(
+    config: &IrohConfig,
+    key: iroh::SecretKey,
+) -> Result<(Endpoint, Option<RelayMap>, Option<RelayMap>)> {
     let mode = relay_mode(config)?;
+    let shared = match &mode {
+        RelayMode::Custom(map) => Some(map.clone()),
+        _ => None,
+    };
     let keep = match (&mode, config.relay_plan()) {
         (
             RelayMode::Custom(map),
@@ -180,11 +199,16 @@ pub async fn bind_with_map(
             &fleet_host_pins(config),
             // A relay from the fleet's list with no certificate of its own must be one a
             // public CA signed for.
-            fallback || config.fleet_relays.iter().any(|entry| entry.pin.is_none()),
+            fallback
+                || config
+                    .fleet_relays
+                    .iter()
+                    .chain(config.rescue_relays.iter())
+                    .any(|entry| entry.pin.is_none()),
         ))
         .relay_mode(mode);
     let endpoint = builder.bind().await.context("bind the iroh endpoint")?;
-    Ok((endpoint, keep))
+    Ok((endpoint, keep, shared))
 }
 
 /// Whether the relay in `config` lets an endpoint in: `Ok` once one is connected to it,
@@ -534,38 +558,16 @@ impl Lane {
                 send: !access::machine_is_worker_only(channel, id, &local),
             }];
         }
-        let handins_elsewhere = !ferry::handins_dir_for(channel, id).starts_with(channel);
-        let mut channel_rules = fleet_scoped(Rules::for_channel(channel), id);
-        if handins_elsewhere {
-            // `handins/` in the channel is the old layout's; the project's hand-ins are
-            // exchanged as their own share, so an unmigrated peer cannot re-create it here.
-            channel_rules = channel_rules.excluding("handins/");
-        }
-        // A project's data is machine-local wherever it sits (ADR 0026): if it is inside the
-        // channel, it stays out of what is exchanged; if it IS the channel, nothing is.
-        let mut skip_channel = false;
-        match data_spot(channel, id) {
-            Some(DataSpot::Inside(pattern)) => channel_rules = channel_rules.excluding(&pattern),
-            Some(DataSpot::Whole) => skip_channel = true,
-            None => {}
-        }
-        let mut shares = vec![Share {
-            key: id.clone(),
-            dir: channel.clone(),
-            rules: channel_rules
-                .refusing_authors(access::refused_authors(channel, id))
-                .refusing_roster(access::unadmitted_names(channel, id))
-                // A peer whose agents are all Workers writes its hand-ins, never the channel.
-                .refusing_incoming(access::machine_is_worker_only(
-                    channel,
-                    id,
-                    &peer.agents.iter().cloned().collect::<Vec<_>>(),
-                )),
-            send: !access::machine_is_worker_only(channel, id, &local),
-        }];
-        if skip_channel {
-            shares.clear();
-        }
+        let peer_agents: Vec<String> = peer.agents.iter().cloned().collect();
+        let mut shares: Vec<Share> = channel_share(route, &local, &peer_agents)
+            .map(|(rules, send)| Share {
+                key: id.clone(),
+                dir: channel.clone(),
+                rules,
+                send,
+            })
+            .into_iter()
+            .collect();
         let handins = ferry::handins_dir_for(channel, id);
         if !handins.starts_with(channel) {
             // The folder is the project's own and a hand-in is written into it; making it
@@ -1038,6 +1040,41 @@ async fn receive_item(
     let mut bytes = vec![0_u8; usize::try_from(entry.size)?];
     recv.read_exact(&mut bytes).await?;
     Ok(manifest::write_received(channel, rules, &entry, &bytes).unwrap_or(false))
+}
+
+/// The rules a project's channel folder is exchanged under with a peer whose agents are
+/// `peer_agents`, and whether this machine sends from it at all (it does not when every agent
+/// here, `local`, is a Worker). `None` when the channel is the project's data folder and is
+/// never exchanged. The one place both lanes take them from: the iroh lane's exchanges and
+/// the email lane's bundles (ADR 0032) carry and let in exactly the same files.
+#[must_use]
+pub fn channel_share(
+    route: &ProjectRoute,
+    local: &[String],
+    peer_agents: &[String],
+) -> Option<(Rules, bool)> {
+    let channel = &route.communications;
+    let id = &route.project_id;
+    let handins_elsewhere = !ferry::handins_dir_for(channel, id).starts_with(channel);
+    let mut rules = fleet_scoped(Rules::for_channel(channel), id);
+    if handins_elsewhere {
+        // `handins/` in the channel is the old layout's; the project's hand-ins are
+        // exchanged as their own share, so an unmigrated peer cannot re-create it here.
+        rules = rules.excluding("handins/");
+    }
+    // A project's data is machine-local wherever it sits (ADR 0026): if it is inside the
+    // channel, it stays out of what is exchanged; if it IS the channel, nothing is.
+    match data_spot(channel, id) {
+        Some(DataSpot::Inside(pattern)) => rules = rules.excluding(&pattern),
+        Some(DataSpot::Whole) => return None,
+        None => {}
+    }
+    let rules = rules
+        .refusing_authors(access::refused_authors(channel, id))
+        .refusing_roster(access::unadmitted_names(channel, id))
+        // A peer whose agents are all Workers writes its hand-ins, never the channel.
+        .refusing_incoming(access::machine_is_worker_only(channel, id, peer_agents));
+    Some((rules, !access::machine_is_worker_only(channel, id, local)))
 }
 
 /// The fleet channel keeps its top-level `local/` (this machine's own part) to itself, even

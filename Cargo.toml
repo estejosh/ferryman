@@ -7,6 +7,7 @@ members = [
   "crates/ferryman-ops",
   "crates/ferryman-worker-sdk",
   "crates/ferryman-iroh",
+  "crates/ferryman-hive-rescue",
   # A sub-product rather than a part of Ferryman: `ferry-deadman` seals a repo to a
   # future drand beacon round, and works on any git repository with no Ferryman
   # anywhere. It is in this workspace so it is built, linted and tested with
@@ -22,7 +23,7 @@ exclude = ["crates/ferryman-tray"]
 resolver = "2"
 
 [workspace.package]
-version = "0.6.2"
+version = "0.6.3"
 edition = "2024"
 license = "LicenseRef-Ferryman-Source-Available"
 repository = "https://github.com/estejosh/ferryman"
@@ -94,7 +95,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 uuid = { version = "1.18", features = ["v4", "serde"] }
 wait-timeout = "0.2"
 x25519-dalek = { version = "3", features = ["static_secrets"] }
-zstd = "0.13"
+zstd = "0.14.3"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
