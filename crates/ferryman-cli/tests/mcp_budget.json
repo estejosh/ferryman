@@ -6,10 +6,10 @@
     "core_tools_list": 1800,
     "instructions": 650
   },
-  "catchup_busy": 784,
+  "catchup_busy": 817,
   "catchup_busy_untruncated": {
-    "fresh": 760,
-    "with_cursor": 844
+    "fresh": 794,
+    "with_cursor": 877
   },
   "core_tools_list": 1798,
   "instructions": 588,

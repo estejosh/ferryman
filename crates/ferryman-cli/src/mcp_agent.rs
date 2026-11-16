@@ -1794,6 +1794,18 @@ impl Agent {
         if unread > 0 {
             waiting.push(json!(format!("{unread} unread: ferry_talk read")));
         }
+        // The head's queue: results waiting for a verdict anywhere on this machine's ferry
+        // root, and how long the oldest has waited.
+        let (review_count, review_oldest) = if self.level().writes_channel() {
+            crate::review::waiting_everywhere(&route)
+        } else {
+            (0, 0)
+        };
+        if review_count > 0 {
+            waiting.push(json!(format!(
+                "{review_count} result(s) await a verdict, oldest {review_oldest}d: ferry review queue"
+            )));
+        }
 
         let mut brief_view = Value::Null;
         if let Some(b) = &brief {
@@ -1839,6 +1851,9 @@ impl Agent {
             }
             Ok(None) => {}
             Err(error) => data["path"] = json!({ "error": format!("{error:#}") }),
+        }
+        if review_count > 0 {
+            data["review_waiting"] = json!({ "count": review_count, "oldest_days": review_oldest });
         }
         if let Some(before) = ledger_before {
             let recent: Vec<Value> = ledger

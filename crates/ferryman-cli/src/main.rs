@@ -22,6 +22,7 @@ mod mcp_setup;
 mod notify;
 mod projectpath;
 mod restart;
+mod review;
 mod route;
 mod suggest;
 mod telegram;
@@ -524,6 +525,13 @@ enum Command {
     Focus {
         #[command(subcommand)]
         command: focus::FocusCommand,
+    },
+    /// The head's queue across every project: what waits for a verdict (`queue`), closing
+    /// the stale and the hopeless by rule (`sweep`), and a five-line read of one result
+    /// (`summarize`). See docs/REVIEW.md.
+    Review {
+        #[command(subcommand)]
+        command: review::ReviewCommand,
     },
     /// Send a project's owner a suggestion, as a person or as their agent. The owner opens a
     /// public GitHub inbox with `ferry suggestions open`; you join it with the invite from
@@ -1846,6 +1854,11 @@ enum Channel {
         /// reason is read from the note. Scores use it (see docs/SCORES.md).
         #[arg(long, value_parser = ["quality", "incomplete", "wrong-task", "process"])]
         reason: Option<String>,
+        /// Accept although the result's fields differ from the order's `--require` list.
+        /// Only the project's head or master may, and `--notes` must say why; the override
+        /// is written into the signed verdict.
+        #[arg(long, requires = "accept")]
+        override_contract: bool,
         id: String,
     },
     /// Every task and where it has got to.
@@ -5299,6 +5312,7 @@ async fn run(cli: Cli) -> Result<()> {
         Command::Engines { at, json, .. } => engines_command(&at, json)?,
         Command::Improve { command } => improve_command(command).await?,
         Command::Focus { command } => focus::command(command)?,
+        Command::Review { command } => review::command(command).await?,
         Command::Lane { command } => lane::command(command).await?,
         Command::Lanes { command } => lanes::command(command)?,
         Command::Counter { command } => lanes::counter_command(command)?,
@@ -13371,6 +13385,7 @@ fn channel(command: Channel) -> Result<()> {
             notes,
             notes_file,
             reason,
+            override_contract,
             id,
         } => {
             let reason = reason
@@ -13401,14 +13416,24 @@ fn channel(command: Channel) -> Result<()> {
                 .context("there is no result to review yet")?;
             // A contract violation must be fixed before acceptance: this is the
             // mechanical rejection a result schema exists to provide.
+            let mut notes = notes;
             if accept
                 && let Some(missing) = task.contract_violations_in(&route)
                 && !missing.is_empty()
             {
-                bail!(
-                    "result for {id} does not satisfy the order's contract: {}",
-                    missing.join("; ")
-                );
+                if !override_contract {
+                    bail!(
+                        "result for {id} does not satisfy the order's contract: {} \
+                         (the head or master may accept it anyway with --override-contract --notes \"why\")",
+                        missing.join("; ")
+                    );
+                }
+                notes = Some(review::contract_override_note(
+                    &route,
+                    &reviewer,
+                    notes.as_deref(),
+                    &missing,
+                )?);
             }
             let mut verdict = ferryman_channel::Review {
                 order_id: id.clone(),

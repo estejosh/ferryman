@@ -1513,7 +1513,7 @@ fn tasks_root(route: &ProjectRoute) -> PathBuf {
     route.communications.join("tasks")
 }
 
-pub(crate) fn task_dir(route: &ProjectRoute, order_id: &str) -> PathBuf {
+pub fn task_dir(route: &ProjectRoute, order_id: &str) -> PathBuf {
     tasks_root(route).join(order_id)
 }
 
