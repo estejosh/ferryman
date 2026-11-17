@@ -4063,19 +4063,23 @@ async fn prove_cli_engine(
 ) -> crate::engines::CliProbe {
     let started = Instant::now();
     let mut probe_config = config.with_engine(spec);
-    probe_config.timeout = crate::engines::CLI_PROVE_DEADLINE;
-    probe_config.stall = crate::engines::CLI_PROVE_DEADLINE;
+    let deadline = spec
+        .probe_secs
+        .map(Duration::from_secs)
+        .unwrap_or(crate::engines::CLI_PROVE_DEADLINE);
+    probe_config.timeout = deadline;
+    probe_config.stall = deadline;
     let outcome = async {
-        let (credentials, key) =
-            engine_credentials(route, &probe_config).map_err(|error| format!("{error:#}"))?;
+        let (credentials, key) = engine_credentials(route, &probe_config)
+            .map_err(|error| (false, format!("{error:#}")))?;
         let dir = std::env::temp_dir().join(format!(
             "ferryman-prove-{}-{}",
             std::process::id(),
             ferryman_channel::new_run_id()
         ));
-        fs::create_dir_all(&dir).map_err(|error| format!("{error:#}"))?;
+        fs::create_dir_all(&dir).map_err(|error| (false, format!("{error:#}")))?;
         let run = tokio::time::timeout(
-            crate::engines::CLI_PROVE_DEADLINE + Duration::from_secs(5),
+            deadline + Duration::from_secs(5),
             run_engine(
                 &probe_config,
                 &dir,
@@ -4088,15 +4092,25 @@ async fn prove_cli_engine(
         .await;
         let _ = fs::remove_dir_all(&dir);
         match run {
-            Err(_) => Err("no answer to a tiny prompt before its deadline".to_string()),
-            Ok(Err(error)) => Err(format!("{error:#}")),
-            Ok(Ok(run)) if run.timed_out => {
-                Err("no answer to a tiny prompt before its deadline".to_string())
+            Err(_) => Err((
+                true,
+                "no answer to a tiny prompt before its deadline".to_string(),
+            )),
+            Ok(Err(error)) => {
+                let timed_out = error.downcast_ref::<RunFault>().is_some_and(|fault| {
+                    matches!(fault.kind, FaultKind::TimedOut | FaultKind::Stalled)
+                });
+                Err((timed_out, format!("{error:#}")))
             }
-            Ok(Ok(run)) if !run.ok => Err(engine_failure_detail(&run)),
-            Ok(Ok(run)) if run.stdout.trim().is_empty() => {
-                Err("it ran, and printed nothing: no tokens came back".to_string())
-            }
+            Ok(Ok(run)) if run.timed_out => Err((
+                true,
+                "no answer to a tiny prompt before its deadline".to_string(),
+            )),
+            Ok(Ok(run)) if !run.ok => Err((false, engine_failure_detail(&run))),
+            Ok(Ok(run)) if run.stdout.trim().is_empty() => Err((
+                false,
+                "it ran, and printed nothing: no tokens came back".to_string(),
+            )),
             Ok(Ok(_)) => Ok(()),
         }
     }
@@ -4105,8 +4119,14 @@ async fn prove_cli_engine(
     crate::engines::CliProbe {
         at: chrono::Utc::now(),
         ok: outcome.is_ok(),
+        timed_out: outcome
+            .as_ref()
+            .err()
+            .is_some_and(|(timed_out, _)| *timed_out),
         ms: Some(ms),
-        reason: outcome.err().map(|why| crate::engines::clip_reason(&why)),
+        reason: outcome
+            .err()
+            .map(|(_, why)| crate::engines::clip_reason(&why)),
     }
 }
 
@@ -7611,6 +7631,24 @@ mod tests {
         ))
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_probe_deadline_is_configurable_and_defaults_to_120s() {
+        let dir = tempfile::tempdir().unwrap();
+        let route = project_route(dir.path());
+        let config = AgentConfig::parse("agent = \"worker\"\ncommand = \"sh\"\nengines = [\"slow\"]\nengine.slow.command = \"sh\"\nengine.slow.args = [\"-c\",\"sleep 2; echo ok\"]\nengine.slow.base_url = \"https://example.invalid\"\nengine.slow.probe_secs = \"5\"\n").unwrap();
+        let mut spec = config.engines[0].clone();
+        assert_eq!(spec.probe_secs, Some(5));
+        assert!(prove_cli_engine(&route, &config, &spec).await.ok);
+        spec.probe_secs = Some(1);
+        let stopped = prove_cli_engine(&route, &config, &spec).await;
+        assert!(!stopped.ok && stopped.timed_out, "{stopped:?}");
+        assert!(stopped.reason.unwrap().contains("killed as frozen"));
+        let default = AgentConfig::parse("agent = \"worker\"\ncommand = \"sh\"\nengines = [\"slow\"]\nengine.slow.command = \"sh\"\n").unwrap();
+        assert_eq!(default.engines[0].probe_secs, None);
+        assert_eq!(crate::engines::CLI_PROVE_DEADLINE, Duration::from_secs(120));
+    }
+
     fn project_route(workspace: &Path) -> ProjectRoute {
         ProjectRoute {
             project_id: "test".to_string(),
@@ -8778,6 +8816,7 @@ mod tests {
             key: None,
             env: Vec::new(),
             probe_chat: false,
+            probe_secs: None,
             weekly_requests: None,
             weekly_usd: None,
             daily_usd: None,

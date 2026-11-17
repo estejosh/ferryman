@@ -1801,6 +1801,7 @@ mod tests {
             key: None,
             env: Vec::new(),
             probe_chat: false,
+            probe_secs: None,
             weekly_requests: None,
             weekly_usd: None,
             daily_usd: None,

@@ -58,7 +58,7 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 /// it timed out (grouchly, 2026-10-12).
 pub const PROVE_DEADLINE: Duration = Duration::from_secs(20);
 /// How long a CLI engine that wraps an API is given to answer a tiny prompt.
-pub const CLI_PROVE_DEADLINE: Duration = Duration::from_secs(45);
+pub const CLI_PROVE_DEADLINE: Duration = Duration::from_secs(120);
 /// The least time between two tiny-prompt probes of one CLI engine. A real prompt is a
 /// real request, so it is cached and rationed; a failed run asks for a fresh one at once.
 pub const CLI_PROBE_EVERY_SECS: i64 = 15 * 60;
@@ -196,6 +196,8 @@ pub struct EngineSpec {
     /// Probe with a one-token request instead of listing models. For providers whose
     /// model list names models that then answer 404.
     pub probe_chat: bool,
+    /// Maximum seconds for a CLI completion probe.
+    pub probe_secs: Option<u64>,
     pub weekly_requests: Option<u64>,
     pub weekly_usd: Option<f64>,
     /// The most it may spend in one UTC day (`engine.<name>.daily_usd = "1"`). For a
@@ -238,6 +240,7 @@ impl EngineSpec {
             key: None,
             env: Vec::new(),
             probe_chat: false,
+            probe_secs: None,
             weekly_requests: None,
             weekly_usd: None,
             daily_usd: None,
@@ -609,6 +612,10 @@ pub fn parse_engines(
             key,
             env,
             probe_chat,
+            probe_secs: match number("probe_secs")? {
+                Some(0) => bail!("engine.{name}.probe_secs must be greater than zero"),
+                value => value,
+            },
             weekly_requests: number("weekly_requests")?,
             weekly_usd,
             daily_usd,
@@ -819,6 +826,8 @@ impl Proof {
 pub struct CliProbe {
     pub at: DateTime<Utc>,
     pub ok: bool,
+    #[serde(default)]
+    pub timed_out: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1347,6 +1356,12 @@ pub fn availability(spec: &EngineSpec, state: &EngineState, now: DateTime<Utc>) 
     if proved_by_cli(spec)
         && let Some(probe) = state.cli_probe.as_ref().filter(|probe| !probe.ok)
     {
+        if probe.timed_out {
+            return Availability::Unproven(format!(
+                "not proven: {}",
+                probe.reason.as_deref().unwrap_or("probe timed out")
+            ));
+        }
         return Availability::Down(
             probe
                 .reason
@@ -3079,6 +3094,7 @@ mod tests {
             key: None,
             env: Vec::new(),
             probe_chat: false,
+            probe_secs: None,
             weekly_requests: None,
             weekly_usd: None,
             daily_usd: None,
@@ -4262,6 +4278,7 @@ engine.local.tier = "chore"
         state.cli_probe = Some(CliProbe {
             at: now,
             ok: true,
+            timed_out: false,
             ms: Some(900),
             reason: None,
         });
@@ -4297,18 +4314,45 @@ engine.local.tier = "chore"
             Proof::Reachable,
             "a failure withdraws the proof"
         );
-        // A tiny prompt that got nothing is down, whatever the endpoint says.
+        // An explicit authentication failure is down, whatever the endpoint says.
         let mut dead = state;
         dead.cli_probe = Some(CliProbe {
             at: now,
             ok: false,
+            timed_out: false,
             ms: None,
-            reason: Some("no answer to a tiny prompt before its deadline".into()),
+            reason: Some("authentication failed".into()),
         });
         assert!(matches!(
             availability(&shim, &dead, now),
-            Availability::Down(_)
+            Availability::Down(why) if why == "authentication failed"
         ));
+    }
+
+    #[test]
+    fn a_probe_that_timed_out_leaves_the_engine_unproven() {
+        let now = Utc::now();
+        let spec = a_cli_engine("slow", Some("fake://ok:fine"));
+        let agent = "timeout-probe-test";
+        record_cli_probe(
+            agent,
+            "slow",
+            CliProbe {
+                at: now,
+                ok: false,
+                timed_out: true,
+                ms: Some(120_000),
+                reason: Some("probe deadline reached".into()),
+            },
+        );
+        let ledger = Ledger::load(agent);
+        assert!(matches!(
+            availability(&spec, &ledger.state("slow"), now),
+            Availability::Unproven(_)
+        ));
+        let report = &reports(&[spec], &ledger, now)[0];
+        assert_eq!(report.state, "unknown");
+        assert!(report.reason.as_deref().unwrap().contains("not proven"));
     }
 
     #[test]

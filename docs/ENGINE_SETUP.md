@@ -155,6 +155,8 @@ engine.nvidia.key = "secret:NVIDIA_API_KEY"
 engine.nvidia.tier = "build"
 engine.nvidia.paid = "free-tier"
 engine.nvidia.probe = "chat"
+# Optional CLI tiny-prompt deadline and silence limit, in seconds (default 120).
+engine.nvidia.probe_secs = "120"
 engine.nvidia.weekly_requests = "400"
 
 # The runner as it is set up today (DeepSeek). With base_url and key the probe also
