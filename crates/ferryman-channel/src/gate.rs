@@ -752,6 +752,10 @@ mod tests {
 
     /// An improvement order, done by wisp with evidence that it committed.
     fn improvement(route: &ProjectRoute, id: &str, output: &str) {
+        improvement_touching(route, id, output, &[]);
+    }
+
+    fn improvement_touching(route: &ProjectRoute, id: &str, output: &str, touched: &[&str]) {
         let mut order = Order {
             id: id.into(),
             project_id: "demo".into(),
@@ -785,7 +789,7 @@ mod tests {
             } else {
                 json!({
                     "output": output,
-                    "evidence": { "recorded_by": "worker", "git": true, "commits": ["abc1234 better"], "diff_stat": "1 file changed, 3 insertions(+)" },
+                    "evidence": { "recorded_by": "worker", "git": true, "commits": ["abc1234 better"], "diff_stat": "1 file changed, 3 insertions(+)", "head_before": "aaa", "head_after": "bbb", "touched_files": touched },
                 })
             },
             signed_by: None,
@@ -1109,6 +1113,19 @@ mod tests {
         let task = task(&route, "improve-1");
         assert!(master_key(&route, &task, 1).is_err());
         assert!(!approved_for_live(&route, &task));
+    }
+
+    #[test]
+    fn minor_check_refuses_src_and_accepts_docs_end_to_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let route = route(dir.path());
+        improvement_touching(&route, "a", "done", &["crates/x/src/lib.rs"]);
+        let err = minor_check(&route, &task(&route, "a"), 1).unwrap_err();
+        assert!(err.contains("src/lib.rs"), "{err}");
+        improvement_touching(&route, "b", "done", &["docs/X.md", "tests/t.rs"]);
+        assert!(minor_check(&route, &task(&route, "b"), 1).is_ok());
+        improvement_touching(&route, "c", "done", &[]);
+        assert!(minor_check(&route, &task(&route, "c"), 1).is_err());
     }
 }
 
