@@ -412,6 +412,7 @@ textarea.notes:focus{border-color:var(--accent-dim)}
       <button data-page="ledger">Ledger</button>
       <button data-page="learnings">Learnings</button>
       <button data-page="focus">Focus</button>
+      <button data-page="charon">Charon</button>
       <button data-page="suggestions">Suggestions <span class="pill num" id="count-suggestions">0</span></button>
 <button data-page="engines">Engines</button>
       <button data-page="fleet">Fleet</button>
@@ -2678,6 +2679,29 @@ pages.focus = async () => {
     ${f.may_set && marked.length ? `<div style="margin-top:10px"><button class="btn primary" id="focus-use-all">Sign all ${marked.length} suggested change${marked.length === 1 ? "" : "s"} (30 days)</button></div>` : ""}` : ""}`;
 };
 
+pages.charon = async () => {
+  let c;
+  try { c = await api("/api/charon"); }
+  catch (err) {
+    return `<div class="head"><div><h1>Charon</h1></div></div><div class="empty">Could not read Charon: ${esc(err.message || err)}</div>`;
+  }
+  const btn = (a, label) => c.may_act ? `<button class="btn" data-charon="${a}">${label}</button> ` : "";
+  return `<div class="head"><div><h1>Charon</h1><p>The orchestrator that wakes on grouchly. These buttons move the same files as the Telegram ones.</p></div></div>
+    <div class="notice"><div>${c.lines.map((l) => `<div>${esc(l)}</div>`).join("")}
+      <div style="margin-top:10px">${c.stopped ? btn("start", "Start Charon") : btn("stop", "Stop Charon")}
+        ${btn("raise_day", "Raise today +$1")}${btn("raise_month", "Raise month +$10")}
+        <span class="s" id="charon-msg" style="color:var(--dim)">${c.may_act ? "" : "Only the master can change these."}</span></div></div></div>`;
+};
+function wireCharon() {
+  for (const b of $$("[data-charon]")) {
+    b.addEventListener("click", async () => {
+      try {
+        await api("/api/charon", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ action: b.dataset.charon }) });
+        await render();
+      } catch (err) { const m = $("#charon-msg"); if (m) m.textContent = String(err.message || err).slice(0, 300); }
+    });
+  }
+}
 function wireFocus() {
   const msg = (text) => { const m = $("#focus-msg"); if (m) m.textContent = String(text).slice(0, 300); };
   const post = async (path, body) => {
@@ -3581,6 +3605,7 @@ async function render() {
   wireAgents();
   wireContracts();
   wireFocus();
+  wireCharon();
   wireSuggestions();
   wireVault();
   wireConnect();
