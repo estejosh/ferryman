@@ -18,6 +18,7 @@ pub mod anchor;
 pub mod ask;
 pub mod automerge;
 pub mod capability;
+pub mod charon;
 pub mod compaction;
 pub mod contract;
 pub mod conversation;

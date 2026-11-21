@@ -155,26 +155,36 @@ impl Chat {
         Ok(reply["result"].clone())
     }
 
-    async fn send(&self, text: &str) -> Result<i64> {
-        let result = self
-            .call(
-                "sendMessage",
-                &json!({ "chat_id": self.chat, "text": text, "disable_web_page_preview": true }),
-            )
-            .await?;
+    async fn send(&self, text: &str, keyboard: Option<Value>) -> Result<i64> {
+        let mut body = json!({ "chat_id": self.chat, "text": text, "disable_web_page_preview": true });
+        if let Some(keyboard) = keyboard {
+            body["reply_markup"] = keyboard;
+        }
+        let result = self.call("sendMessage", &body).await?;
         result["message_id"]
             .as_i64()
             .context("telegram sendMessage: no message id")
     }
 
-    async fn update(&self, message: i64, text: &str) -> Result<()> {
-        self.call(
-            "editMessageText",
-            &json!({ "chat_id": self.chat, "message_id": message, "text": text }),
-        )
-        .await
-        .map(|_| ())
+    async fn update(&self, message: i64, text: &str, keyboard: Option<Value>) -> Result<()> {
+        let mut body = json!({ "chat_id": self.chat, "message_id": message, "text": text });
+        if let Some(keyboard) = keyboard {
+            body["reply_markup"] = keyboard;
+        }
+        self.call("editMessageText", &body).await.map(|_| ())
     }
+}
+
+/// Charon's limit notice carries the buttons that answer it; the Telegram bridge handles
+/// the presses (see `tgv2`'s Charon view).
+fn buttons_for(notice: &Notice) -> Option<Value> {
+    (notice.source == "charon" && notice.subject == "limit").then(|| {
+        json!({ "inline_keyboard": [
+            [{ "text": "Raise today +$1", "callback_data": "craised" },
+             { "text": "Raise month +$10", "callback_data": "craisem" }],
+            [{ "text": "Stop Charon", "callback_data": "cstop" }],
+        ]})
+    })
 }
 
 /// `name` from the environment, else a `NAME=value` line in `env_file`.
@@ -254,12 +264,12 @@ impl NoticesPass {
                     }
                     continue;
                 }
-                (Action::Send { text }, Some(chat)) => chat.send(text).await.map(Some),
+                (Action::Send { text }, Some(chat)) => chat.send(text, buttons_for(&notice)).await.map(Some),
                 (Action::Update { message, text }, Some(chat)) => {
-                    match chat.update(*message, text).await {
+                    match chat.update(*message, text, buttons_for(&notice)).await {
                         Ok(()) => Ok(None),
                         // Too old to edit, or deleted: say it fresh.
-                        Err(_) => chat.send(text).await.map(Some),
+                        Err(_) => chat.send(text, buttons_for(&notice)).await.map(Some),
                     }
                 }
             };
@@ -309,6 +319,22 @@ mod tests {
         );
         assert_eq!(Ledger::load(dir.path()).sources["renders"].received, 1);
         assert!(notices::take_inbox(dir.path()).0.is_empty());
+    }
+
+    #[test]
+    fn only_charons_limit_notice_gets_buttons() {
+        let mut notice = Notice {
+            source: "charon".into(),
+            subject: "limit".into(),
+            state: "day".into(),
+            level: Level::Act,
+            text: "x".into(),
+            at: Utc::now(),
+        };
+        let data = |n: &Notice| buttons_for(n).unwrap().to_string();
+        assert!(data(&notice).contains("craised") && data(&notice).contains("cstop"));
+        notice.subject = "wake".into();
+        assert!(buttons_for(&notice).is_none());
     }
 
     #[test]
