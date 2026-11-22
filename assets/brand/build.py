@@ -1,182 +1,152 @@
-#!/usr/bin/env python3
-"""Build the shipping asset set from the geometry in gen.py.
+"""Ferryman brand set: the ferryman poling his punt, lantern at the bow.
 
-Two drawings, not three. The full wheel below 32px produced an unreadable F no
-matter how the numbers were tuned - 16x16 is 256 pixels and a ring, six handles
-and a letterform cannot all have some. So the small mark drops the handles,
-which is *less detail of the same shape* rather than a different shape, and the
-crossover is measured rather than guessed: see preview/crossover.png.
+Everything in svg/, png/ and icons/ is generated from the numbers in this file:
+
+    python3 build.py
+
+Needs fontTools and Pillow (pip) and rsvg-convert (librsvg) on PATH. The wordmark is
+Poppins SemiBold (font/, SIL OFL), converted to outlines, so nothing needs installing
+to render the SVGs.
 """
-import io
-import math
+import os
 import struct
-from pathlib import Path
-
-import cairosvg
-from PIL import Image
-from fontTools.pens.svgPathPen import SVGPathPen
+import subprocess
 from fontTools.ttLib import TTFont
+from fontTools.pens.svgPathPen import SVGPathPen
+from fontTools.pens.transformPen import TransformPen
 
-from gen import NAVY, WHITE, f_path, wheel_masked, FF, BASE, ring_only
-
-HERE = Path(__file__).parent
-SVG, PNG, ICO = HERE / "svg", HERE / "png", HERE / "icons"
-for d in (SVG, PNG, ICO):
-    d.mkdir(exist_ok=True)
-
-CROSSOVER = 32  # below this, the small mark. Measured, not chosen.
-
-INTER_BOLD = "/usr/share/fonts/opentype/inter/Inter-SemiBold.otf"
-INTER_REG = "/usr/share/fonts/opentype/inter/Inter-Regular.otf"
+NAVY, TEAL, CREAM, GOLD, WHITE = "#10203A", "#20808C", "#F0E8D6", "#E8B048", "#FFFFFF"
+HERE = os.path.dirname(os.path.abspath(__file__))
+os.chdir(HERE)
+for d in ("svg", "png", "icons", "preview"):
+    os.makedirs(d, exist_ok=True)
 
 
-# ------------------------------------------------------------------ the marks
-
-def mark_full(fill=NAVY):
-    """32px and up. Wheel, six node-handles, F. No interior chords: the handles
-    already are the endpoints and the ring already is what joins them."""
-    return wheel_masked(**BASE, chords=None, fill=fill, f=f_path(**FF), uid="f")
-
-
-def mark_small(fill=NAVY):
-    """16-24px. The same object with the handles removed."""
-    return ring_only(
-        16, r=6.4, w=1.7, fill=fill,
-        f=f_path(x0=5.6, y0=4.3, h=7.4, stem=1.7, w_top=4.8, w_mid=3.7, mid_at=0.40),
+def scene(fig, water, lamp, post=None, small=False):
+    """The ferryman on his punt, in a 512 box. fig = figure/boat colour."""
+    post = post or fig
+    w = 22 if small else 16
+    waves = (f'<path d="M112 404 q36 -18 72 0 t72 0 t72 0 t72 0" fill="none" stroke="{water}" '
+             f'stroke-width="{w}" stroke-linecap="round"/>')
+    if not small:
+        waves += (f'<path d="M140 438 q29 -14 58 0 t58 0 t58 0 t58 0" fill="none" stroke="{water}" '
+                  f'stroke-width="{w}" stroke-linecap="round"/>')
+    hull = f'<path d="M92 318 L420 318 L394 370 Q390 378 380 378 L136 378 Q126 378 121 370 Z" fill="{fig}"/>'
+    # the lantern: a post at the bow, an arm, one solid lantern (no bars)
+    lantern = (f'<path d="M392 320 V226 H426" fill="none" stroke="{post}" stroke-width="12" '
+               f'stroke-linecap="round" stroke-linejoin="round"/>'
+               f'<rect x="410" y="236" width="34" height="44" rx="9" fill="{lamp}"/>'
+               f'<rect x="418" y="228" width="18" height="10" rx="3" fill="{lamp}"/>')
+    if small:
+        pole = f'<line x1="214" y1="150" x2="126" y2="444" stroke="{fig}" stroke-width="22" stroke-linecap="round"/>'
+        return waves + pole + hull + lantern.replace('stroke-width="12"', 'stroke-width="18"')
+    # pole: held at his left, driven down behind the stern into the water, clear of his body
+    pole = f'<line x1="196" y1="104" x2="102" y2="444" stroke="{fig}" stroke-width="14" stroke-linecap="round"/>'
+    # figure: bare head, plain coat, both arms reaching back to the pole
+    figure = (
+        f'<circle cx="234" cy="150" r="22" fill="{fig}"/>'
+        f'<path d="M208 186 Q234 174 260 186 L268 258 Q268 266 260 266 L252 266 L250 318 L234 318 '
+        f'L232 276 L230 318 L214 318 L212 266 L206 266 Q198 266 198 258 Z" fill="{fig}"/>'
+        f'<path d="M214 196 L180 190" stroke="{fig}" stroke-width="15" stroke-linecap="round"/>'
+        f'<path d="M216 224 L172 232" stroke="{fig}" stroke-width="15" stroke-linecap="round"/>'
     )
+    return waves + pole + figure + hull + lantern
 
 
-def mark_logo(fill=NAVY):
-    """The logo mark: the wheel with its interior connections drawn.
-
-    Chords are deliberately absent from every icon size - they turn to mush below
-    128px and crowd the F. The logo is the one place with room for them, and it is
-    where the mark has to say *network* rather than just *wheel*, because it is
-    seen once at the top of a page instead of a hundred times in a tray.
-
-    Every pair of nodes is joined except the adjacent ones, whose chords would
-    only trace the ring they already sit on. The F is drawn last and solid, so it
-    reads over the web rather than through it."""
-    n = BASE["n_nodes"]
-    chords = [(i, j) for i in range(n) for j in range(i + 1, n)
-              if min(j - i, n - (j - i)) > 1]
-    return wheel_masked(**BASE, chords=chords, chord_w=0.95, knockout=0.0,
-                        fill=fill, f=f_path(**FF), uid="lg")
+def tile(inner, bg=NAVY):
+    return f'<rect x="0" y="0" width="512" height="512" rx="112" fill="{bg}"/>' + inner
 
 
-def for_size(px, fill=NAVY):
-    return mark_small(fill) if px < CROSSOVER else mark_full(fill)
+def svg(body, w=512, h=512, vb=None):
+    vb = vb or f"0 0 {w} {h}"
+    return (f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="{vb}" width="{w}" height="{h}">'
+            f'{body}</svg>\n')
 
 
-# ------------------------------------------------------------------ wordmark
-
-def text_path(text, font_path, size, x, y, tracking=0.0):
-    """Glyph outlines, not a <text> element. A logo that needs a font installed
-    is a logo that renders as Times New Roman on someone else's machine."""
-    font = TTFont(font_path)
-    upem = font["head"].unitsPerEm
-    glyphs = font.getGlyphSet()
-    cmap = font.getBestCmap()
-    scale = size / upem
-    out, pen_x = [], 0.0
+def wordmark(text="ferryman", size=230, fill=NAVY):
+    f = TTFont("font/poppins-latin-600-normal.woff")
+    gs, cmap, hmtx = f.getGlyphSet(), f.getBestCmap(), f["hmtx"]
+    s = size / f["head"].unitsPerEm
+    x, paths = 0, []
     for ch in text:
-        name = cmap.get(ord(ch))
-        if name is None:
-            continue
-        pen = SVGPathPen(glyphs)
-        glyphs[name].draw(pen)
-        d = pen.getCommands()
-        if d:
-            out.append(
-                f'<g transform="translate({x + pen_x * scale:.3f},{y:.3f}) '
-                f'scale({scale:.6f},{-scale:.6f})"><path d="{d}"/></g>'
-            )
-        pen_x += glyphs[name].width + tracking * upem
-    width = pen_x * scale
-    return "\n".join(out), width
+        g = cmap[ord(ch)]
+        pen = SVGPathPen(gs)
+        gs[g].draw(TransformPen(pen, (s, 0, 0, -s, x, 0)))
+        paths.append(pen.getCommands())
+        x += hmtx[g][0] * s
+    return f'<path d="{" ".join(paths)}" fill="{fill}"/>', x
 
 
-def lockup(fill=NAVY):
-    """Horizontal logo. The mark spans the full text block rather than sitting at
-    cap height - undersizing it was one of the things wrong with round 3."""
-    mh, gap = 72, 22
-    word_size, tag_size = 46, 15.5
-    tx, H = mh + gap, 80
-    word_base, tag_base = 46.0, 70.0
-
-    # Measured once to size the viewBox, then emitted at the real coordinates.
-    # Positioning glyphs by string-substitution after the fact only ever moves
-    # the one that happened to land on the origin.
-    _, ww = text_path("Ferryman", INTER_BOLD, word_size, 0, 0)
-    _, tw = text_path("private coordination for AI agents", INTER_REG, tag_size, 0, 0)
-    word, _ = text_path("Ferryman", INTER_BOLD, word_size, tx, word_base)
-    tag, _ = text_path("private coordination for AI agents", INTER_REG,
-                       tag_size, tx + 1.5, tag_base)
-
-    inner = mark_logo(fill).split("\n", 1)[1].rsplit("</svg>", 1)[0]
-    W = tx + max(ww, tw) + 6
-
-    return "\n".join([
-        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {W:.1f} {H:.1f}" '
-        f'width="{W:.1f}" height="{H:.1f}" fill="none">',
-        f'<g transform="translate(0,{(H-mh)/2:.2f}) scale({mh/64:.5f})">{inner}</g>',
-        f'<g fill="{fill}">', word, "</g>",
-        f'<g fill="{fill}" opacity="0.85">', tag, "</g>",
-        "</svg>",
-    ])
+def write(name, data):
+    with open(f"svg/{name}.svg", "w") as f:
+        f.write(data)
 
 
-# ------------------------------------------------------------------ raster
-
-def png_bytes(svg_text, px):
-    return cairosvg.svg2png(bytestring=svg_text.encode(), output_width=px, output_height=px)
-
-
-def write_ico(path, sizes, fill=NAVY):
-    """Hand-rolled so each size embeds the art drawn FOR that size. Pillow's ICO
-    writer resamples one image to every size, which is exactly the mistake this
-    whole exercise exists to avoid."""
-    blobs = [png_bytes(for_size(s, fill), s) for s in sizes]
-    n = len(sizes)
-    header = struct.pack("<HHH", 0, 1, n)
-    offset = 6 + 16 * n
-    entries, body = b"", b""
-    for s, b in zip(sizes, blobs):
-        entries += struct.pack(
-            "<BBBBHHII", s if s < 256 else 0, s if s < 256 else 0, 0, 0, 1, 32,
-            len(b), offset)
-        offset += len(b)
-        body += b
-    path.write_bytes(header + entries + body)
-    return path
+def lockup(fig, water, lamp, text_fill):
+    text, tw = wordmark(fill=text_fill)
+    gap = 56
+    w = int(512 + gap + tw + 24)
+    body = f'<g>{scene(fig, water, lamp)}</g><g transform="translate({512 + gap},330)">{text}</g>'
+    return svg(body, w // 2, 256, vb=f"0 0 {w} 512")
 
 
-ICNS_TYPES = [(b"ic11", 32), (b"ic12", 64), (b"ic07", 128), (b"ic08", 256), (b"ic09", 512)]
+# The mark: one tile, full colour. The tile carries its own background, so the same art
+# works on light and dark; the -dark names are kept so nothing that points at them breaks.
+FULL = svg(tile(scene(CREAM, TEAL, GOLD)))
+SMALL = svg(tile(scene(CREAM, TEAL, GOLD, small=True)))  # 16-24 px: no figure, thicker lines
+for name in ("ferryman-mark", "ferryman-mark-dark", "ferryman-mark-logo", "ferryman-mark-logo-dark"):
+    write(name, FULL)
+for name in ("ferryman-mark-small", "ferryman-mark-small-dark"):
+    write(name, SMALL)
+# One colour, no tile, for print and platforms that flatten icons.
+write("ferryman-mono-white", svg(scene(WHITE, WHITE, WHITE)))
+write("ferryman-mono-navy", svg(scene(NAVY, NAVY, NAVY)))
+# Logo (README header, site): mark + wordmark. Light: navy figure. Dark: cream figure, white text.
+write("ferryman-logo", lockup(NAVY, TEAL, GOLD, NAVY))
+write("ferryman-logo-dark", lockup(CREAM, TEAL, GOLD, WHITE))
 
 
-def write_icns(path, fill=NAVY):
-    chunks = b""
-    for tag, s in ICNS_TYPES:
-        data = png_bytes(for_size(s, fill), s)
-        chunks += tag + struct.pack(">I", len(data) + 8) + data
-    path.write_bytes(b"icns" + struct.pack(">I", len(chunks) + 8) + chunks)
-    return path
+def render(src, size, out):
+    subprocess.run(["rsvg-convert", "-w", str(size), "-h", str(size), src, "-o", out], check=True)
 
 
-if __name__ == "__main__":
-    for name, fn in (("ferryman-mark", mark_full), ("ferryman-mark-small", mark_small),
-                     ("ferryman-mark-logo", mark_logo), ("ferryman-logo", lockup)):
-        (SVG / f"{name}.svg").write_text(fn(NAVY))
-        (SVG / f"{name}-dark.svg").write_text(fn(WHITE))
+SIZES = (16, 20, 24, 32, 48, 64, 128, 256, 512, 1024)
+for n in SIZES:
+    src = "svg/ferryman-mark-small.svg" if n < 32 else "svg/ferryman-mark.svg"
+    for suffix in ("", "-dark"):
+        render(src, n, f"png/ferryman-{n}{suffix}.png")
 
-    sizes = [16, 20, 24, 32, 48, 64, 128, 256, 512, 1024]
-    for s in sizes:
-        for suffix, fill in (("", NAVY), ("-dark", WHITE)):
-            (PNG / f"ferryman-{s}{suffix}.png").write_bytes(png_bytes(for_size(s, fill), s))
 
-    write_ico(ICO / "ferryman.ico", [16, 20, 24, 32, 48, 64, 128, 256], NAVY)
-    write_ico(ICO / "ferryman-dark.ico", [16, 20, 24, 32, 48, 64, 128, 256], WHITE)
-    write_icns(ICO / "ferryman.icns", NAVY)
+def ico(out, suffix=""):
+    """Each size embeds art drawn for it (small art below 32 px), not one image resampled."""
+    sizes = [16, 20, 24, 32, 48, 64, 128, 256]
+    blobs = [open(f"png/ferryman-{n}{suffix}.png", "rb").read() for n in sizes]
+    head, off, entries = struct.pack("<HHH", 0, 1, len(sizes)), 6 + 16 * len(sizes), b""
+    for n, b in zip(sizes, blobs):
+        entries += struct.pack("<BBBBHHII", n % 256, n % 256, 0, 0, 1, 32, len(b), off)
+        off += len(b)
+    with open(out, "wb") as f:
+        f.write(head + entries + b"".join(blobs))
 
-    print(f"svg: {len(list(SVG.glob('ferryman*')))}  png: {len(list(PNG.glob('*.png')))}  "
-          f"icons: {[p.name for p in sorted(ICO.iterdir())]}")
+
+ico("icons/ferryman.ico")
+ico("icons/ferryman-dark.ico", "-dark")
+
+from PIL import Image  # noqa: E402
+
+Image.open("png/ferryman-1024.png").save("icons/ferryman.icns")
+
+# Contact sheet for review.
+row = [Image.open(f"png/ferryman-{n}.png").convert("RGBA") for n in (16, 24, 32, 48, 128, 256)]
+lock = "preview/_logo.png"
+subprocess.run(["rsvg-convert", "-h", "256", "svg/ferryman-logo.svg", "-o", lock], check=True)
+lk = Image.open(lock).convert("RGBA")
+sheet = Image.new("RGBA", (max(sum(i.width for i in row) + 20 * len(row), lk.width) + 40, 600), (236, 236, 236, 255))
+x = 20
+for i in row:
+    sheet.paste(i, (x, 20 + 256 - i.height), i)
+    x += i.width + 20
+sheet.paste(lk, (20, 320), lk)
+sheet.save("preview/sheet.png")
+os.remove(lock)
+print("ok")

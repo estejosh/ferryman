@@ -202,13 +202,12 @@ impl ApplicationHandler for Tray {
 
 /// The tray glyph.
 ///
-/// The 32px mark, because that is the size the brand's own rules say the full wheel
-/// survives at; below it the handles come off and a different file is used. Embedded in
+/// The 32px mark, because that is the smallest size the brand draws the full ferryman at;
+/// below it the figure comes off and a different file is used. Embedded in
 /// the binary rather than read from disk, so the tray cannot start up without its icon.
 fn icon() -> Result<tray_icon::Icon> {
-    // The off-white mark, not the navy one. A tray sits on the taskbar, taskbars are
-    // dark far more often than not, and #0D132B on a dark taskbar is a dark smudge on a
-    // dark background. The brand ships both for exactly this reason.
+    // The mark carries its own navy tile, so it reads on dark and light taskbars alike;
+    // below 32 px the brand draws a small version without the figure (assets/brand).
     const PNG: &[u8] = include_bytes!("../../../assets/brand/png/ferryman-32-dark.png");
     let image = image::load_from_memory(PNG)
         .context("decode the embedded tray icon")?
