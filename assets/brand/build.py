@@ -1,124 +1,93 @@
-"""Ferryman brand set: the ferryman poling his punt, lantern at the bow.
+"""Ferryman brand set, built from Josh's logo sheet (source/ferryman-logo-sheet.png).
 
-Everything in svg/, png/ and icons/ is generated from the numbers in this file:
+The sheet holds three pieces side by side: the app icon on its navy tile, the logo
+(mark + "ferryman"), and the white version on the tile. This script cuts each piece out,
+traces it to SVG, and renders every size and format from the SVGs:
 
-    python3 build.py
+    python3 build.py      # needs Pillow, numpy, vtracer (pip) and rsvg-convert
 
-Needs fontTools and Pillow (pip) and rsvg-convert (librsvg) on PATH. The wordmark is
-Poppins SemiBold (font/, SIL OFL), converted to outlines, so nothing needs installing
-to render the SVGs.
+To change the logo, replace the sheet and re-run. Do not hand-edit svg/, png/ or icons/.
 """
 import os
+import re
 import struct
 import subprocess
-from fontTools.ttLib import TTFont
-from fontTools.pens.svgPathPen import SVGPathPen
-from fontTools.pens.transformPen import TransformPen
 
-NAVY, TEAL, CREAM, GOLD, WHITE = "#10203A", "#20808C", "#F0E8D6", "#E8B048", "#FFFFFF"
+import numpy as np
+import vtracer
+from PIL import Image, ImageDraw
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 os.chdir(HERE)
-for d in ("svg", "png", "icons", "preview"):
+for d in ("svg", "png", "icons", "preview", "work"):
     os.makedirs(d, exist_ok=True)
+SHEET = Image.open("source/ferryman-logo-sheet.png").convert("RGBA")
+# Where each piece sits on the sheet (left, top, right, bottom), with a little margin.
+ICON, LOGO, WHITE = (44, 107, 543, 627), (590, 240, 1580, 512), (1629, 109, 2129, 629)
+TRACE = dict(colormode="color", hierarchical="stacked", mode="spline", corner_threshold=60,
+             length_threshold=4.0, splice_threshold=45, path_precision=3)
 
 
-def scene(fig, water, lamp, post=None, small=False):
-    """The ferryman on his punt, in a 512 box. fig = figure/boat colour."""
-    post = post or fig
-    w = 22 if small else 16
-    waves = (f'<path d="M112 404 q36 -18 72 0 t72 0 t72 0 t72 0" fill="none" stroke="{water}" '
-             f'stroke-width="{w}" stroke-linecap="round"/>')
-    if not small:
-        waves += (f'<path d="M140 438 q29 -14 58 0 t58 0 t58 0 t58 0" fill="none" stroke="{water}" '
-                  f'stroke-width="{w}" stroke-linecap="round"/>')
-    hull = f'<path d="M92 318 L420 318 L394 370 Q390 378 380 378 L136 378 Q126 378 121 370 Z" fill="{fig}"/>'
-    # the lantern: a post at the bow, an arm, one solid lantern (no bars)
-    lantern = (f'<path d="M392 320 V226 H426" fill="none" stroke="{post}" stroke-width="12" '
-               f'stroke-linecap="round" stroke-linejoin="round"/>'
-               f'<rect x="410" y="236" width="34" height="44" rx="9" fill="{lamp}"/>'
-               f'<rect x="418" y="228" width="18" height="10" rx="3" fill="{lamp}"/>')
-    if small:
-        pole = f'<line x1="214" y1="150" x2="126" y2="444" stroke="{fig}" stroke-width="22" stroke-linecap="round"/>'
-        return waves + pole + hull + lantern.replace('stroke-width="12"', 'stroke-width="18"')
-    # pole: held at his left, driven down behind the stern into the water, clear of his body
-    pole = f'<line x1="196" y1="104" x2="102" y2="444" stroke="{fig}" stroke-width="14" stroke-linecap="round"/>'
-    # figure: bare head, plain coat, both arms reaching back to the pole
-    figure = (
-        f'<circle cx="234" cy="150" r="22" fill="{fig}"/>'
-        f'<path d="M208 186 Q234 174 260 186 L268 258 Q268 266 260 266 L252 266 L250 318 L234 318 '
-        f'L232 276 L230 318 L214 318 L212 266 L206 266 Q198 266 198 258 Z" fill="{fig}"/>'
-        f'<path d="M214 196 L180 190" stroke="{fig}" stroke-width="15" stroke-linecap="round"/>'
-        f'<path d="M216 224 L172 232" stroke="{fig}" stroke-width="15" stroke-linecap="round"/>'
-    )
-    return waves + pole + figure + hull + lantern
+def lum(hexcolour):
+    r, g, b = (int(hexcolour[i:i + 2], 16) for i in (1, 3, 5))
+    return 0.3 * r + 0.59 * g + 0.11 * b
 
 
-def tile(inner, bg=NAVY):
-    return f'<rect x="0" y="0" width="512" height="512" rx="112" fill="{bg}"/>' + inner
+def tile(box, out):
+    """A piece on its rounded tile: the white sheet around the corners becomes transparent."""
+    im = SHEET.crop(box)
+    for xy in ((0, 0), (im.width - 1, 0), (0, im.height - 1), (im.width - 1, im.height - 1)):
+        ImageDraw.floodfill(im, xy, (255, 0, 255, 255), thresh=40)
+    a = np.asarray(im).copy()
+    a[(a[..., 0] == 255) & (a[..., 1] == 0) & (a[..., 2] == 255)] = (0, 0, 0, 0)
+    Image.fromarray(a).save(f"work/{out}.png")
+    vtracer.convert_image_to_svg_py(f"work/{out}.png", f"svg/{out}.svg", filter_speckle=6,
+                                    color_precision=6, layer_difference=24, **TRACE)
 
 
-def svg(body, w=512, h=512, vb=None):
-    vb = vb or f"0 0 {w} {h}"
-    return (f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="{vb}" width="{w}" height="{h}">'
-            f'{body}</svg>\n')
+def logo():
+    """The logo on a transparent background: trace on white, then drop the white shapes."""
+    SHEET.crop(LOGO).convert("RGB").save("work/logo.png")
+    vtracer.convert_image_to_svg_py("work/logo.png", "work/logo.svg", filter_speckle=8,
+                                    color_precision=6, layer_difference=24, **TRACE)
+    s = open("work/logo.svg").read()
+    paths = [p for p in re.findall(r"<path[^>]*/>", s)
+             if lum(re.search(r'fill="(#[0-9A-Fa-f]{6})"', p).group(1)) < 225]
+    light = s[:s.index("<path")] + "\n".join(paths) + "\n</svg>\n"
+    open("svg/ferryman-logo.svg", "w").write(light)
+    # For dark backgrounds: the navy figure, boat and word turn cream; water and lantern stay.
+    dark = re.sub(r'fill="(#[0-9A-Fa-f]{6})"',
+                  lambda m: 'fill="#F5F1E6"' if lum(m.group(1)) < 90 else m.group(0), light)
+    open("svg/ferryman-logo-dark.svg", "w").write(dark)
 
 
-def wordmark(text="ferryman", size=230, fill=NAVY):
-    f = TTFont("font/poppins-latin-600-normal.woff")
-    gs, cmap, hmtx = f.getGlyphSet(), f.getBestCmap(), f["hmtx"]
-    s = size / f["head"].unitsPerEm
-    x, paths = 0, []
-    for ch in text:
-        g = cmap[ord(ch)]
-        pen = SVGPathPen(gs)
-        gs[g].draw(TransformPen(pen, (s, 0, 0, -s, x, 0)))
-        paths.append(pen.getCommands())
-        x += hmtx[g][0] * s
-    return f'<path d="{" ".join(paths)}" fill="{fill}"/>', x
+tile(ICON, "ferryman-mark")
+tile(WHITE, "ferryman-mark-white")
+logo()
+# The tile carries its own background, so it is the same art on light and dark. The old
+# names are kept as copies so nothing that already points at them breaks.
+mark = open("svg/ferryman-mark.svg").read()
+for name in ("ferryman-mark-dark", "ferryman-mark-logo", "ferryman-mark-logo-dark",
+             "ferryman-mark-small", "ferryman-mark-small-dark"):
+    open(f"svg/{name}.svg", "w").write(mark)
 
 
-def write(name, data):
-    with open(f"svg/{name}.svg", "w") as f:
-        f.write(data)
-
-
-def lockup(fig, water, lamp, text_fill):
-    text, tw = wordmark(fill=text_fill)
-    gap = 56
-    w = int(512 + gap + tw + 24)
-    body = f'<g>{scene(fig, water, lamp)}</g><g transform="translate({512 + gap},330)">{text}</g>'
-    return svg(body, w // 2, 256, vb=f"0 0 {w} 512")
-
-
-# The mark: one tile, full colour. The tile carries its own background, so the same art
-# works on light and dark; the -dark names are kept so nothing that points at them breaks.
-FULL = svg(tile(scene(CREAM, TEAL, GOLD)))
-SMALL = svg(tile(scene(CREAM, TEAL, GOLD, small=True)))  # 16-24 px: no figure, thicker lines
-for name in ("ferryman-mark", "ferryman-mark-dark", "ferryman-mark-logo", "ferryman-mark-logo-dark"):
-    write(name, FULL)
-for name in ("ferryman-mark-small", "ferryman-mark-small-dark"):
-    write(name, SMALL)
-# One colour, no tile, for print and platforms that flatten icons.
-write("ferryman-mono-white", svg(scene(WHITE, WHITE, WHITE)))
-write("ferryman-mono-navy", svg(scene(NAVY, NAVY, NAVY)))
-# Logo (README header, site): mark + wordmark. Light: navy figure. Dark: cream figure, white text.
-write("ferryman-logo", lockup(NAVY, TEAL, GOLD, NAVY))
-write("ferryman-logo-dark", lockup(CREAM, TEAL, GOLD, WHITE))
-
-
-def render(src, size, out):
-    subprocess.run(["rsvg-convert", "-w", str(size), "-h", str(size), src, "-o", out], check=True)
+def render(src, n, out):
+    """Square n x n PNG: the tile, height-fitted and centred (the tile is a touch taller than wide)."""
+    subprocess.run(["rsvg-convert", "-h", str(n), src, "-o", "work/_r.png"], check=True)
+    im = Image.open("work/_r.png").convert("RGBA")
+    canvas = Image.new("RGBA", (n, n), (0, 0, 0, 0))
+    canvas.paste(im, ((n - im.width) // 2, 0), im)
+    canvas.save(out)
 
 
 SIZES = (16, 20, 24, 32, 48, 64, 128, 256, 512, 1024)
 for n in SIZES:
-    src = "svg/ferryman-mark-small.svg" if n < 32 else "svg/ferryman-mark.svg"
     for suffix in ("", "-dark"):
-        render(src, n, f"png/ferryman-{n}{suffix}.png")
+        render("svg/ferryman-mark.svg", n, f"png/ferryman-{n}{suffix}.png")
 
 
 def ico(out, suffix=""):
-    """Each size embeds art drawn for it (small art below 32 px), not one image resampled."""
     sizes = [16, 20, 24, 32, 48, 64, 128, 256]
     blobs = [open(f"png/ferryman-{n}{suffix}.png", "rb").read() for n in sizes]
     head, off, entries = struct.pack("<HHH", 0, 1, len(sizes)), 6 + 16 * len(sizes), b""
@@ -131,22 +100,21 @@ def ico(out, suffix=""):
 
 ico("icons/ferryman.ico")
 ico("icons/ferryman-dark.ico", "-dark")
-
-from PIL import Image  # noqa: E402
-
 Image.open("png/ferryman-1024.png").save("icons/ferryman.icns")
 
-# Contact sheet for review.
-row = [Image.open(f"png/ferryman-{n}.png").convert("RGBA") for n in (16, 24, 32, 48, 128, 256)]
-lock = "preview/_logo.png"
-subprocess.run(["rsvg-convert", "-h", "256", "svg/ferryman-logo.svg", "-o", lock], check=True)
-lk = Image.open(lock).convert("RGBA")
-sheet = Image.new("RGBA", (max(sum(i.width for i in row) + 20 * len(row), lk.width) + 40, 600), (236, 236, 236, 255))
+# Contact sheet: the icon at every size, then the logo on light and on dark.
+row = [Image.open(f"png/ferryman-{n}.png") for n in (16, 24, 32, 48, 128, 256)]
+subprocess.run(["rsvg-convert", "-h", "200", "svg/ferryman-logo.svg", "-o", "work/l.png"], check=True)
+subprocess.run(["rsvg-convert", "-h", "200", "svg/ferryman-logo-dark.svg", "-o", "work/d.png"], check=True)
+lt, dk = Image.open("work/l.png"), Image.open("work/d.png")
+w = max(sum(i.width + 20 for i in row), lt.width) + 40
+sheet = Image.new("RGBA", (w, 760), (236, 236, 236, 255))
 x = 20
 for i in row:
-    sheet.paste(i, (x, 20 + 256 - i.height), i)
+    sheet.paste(i, (x, 276 - i.height), i)
     x += i.width + 20
-sheet.paste(lk, (20, 320), lk)
+sheet.paste(lt, (20, 300), lt)
+sheet.paste(Image.new("RGBA", (w, 240), (16, 32, 58, 255)), (0, 520))
+sheet.paste(dk, (20, 540), dk)
 sheet.save("preview/sheet.png")
-os.remove(lock)
 print("ok")
