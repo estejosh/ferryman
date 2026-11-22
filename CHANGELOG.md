@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## v0.6.4 - 2026-11-22
+
+Ferryman has Josh's logo: a ferryman poling a flat boat with a gold lantern at the bow, on a navy tile. Josh's sheet is the master copy (`assets/brand/source`); `assets/brand/build.py` cuts, traces and renders every SVG, PNG, ICO and ICNS from it under the old file names, so the tray, README and docs pick it up unchanged. The dashboard has a favicon.
 
 Self-improve waits for reviews, and only real code changes reach Josh. A project with more than `improve.max_waiting` (default 5) hand-ins awaiting review gets no new improvements, and the report says why. The head may give the second key for docs, tests, lock files and version-only manifest changes, under the new `improve:minor` delegation (`ferry improve approve --as`); anything else still needs Josh. The Telegram notice for an improvement that needs his key carries what it changes, edits itself to the outcome, and clears six hours later (docs/IMPROVE_GATE.md).
 
