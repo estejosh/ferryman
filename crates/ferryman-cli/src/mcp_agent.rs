@@ -1357,7 +1357,12 @@ impl Agent {
                 let age = age_s(p.seen_at);
                 (
                     age,
-                    json!({ "name": p.agent, "doing": doing, "age_s": age }),
+                    json!({
+                        "name": p.agent,
+                        "label": ferryman_channel::names::display(&p.agent),
+                        "doing": doing,
+                        "age_s": age
+                    }),
                 )
             })
             .collect();

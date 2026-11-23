@@ -1327,7 +1327,11 @@ async fn handle(
                     let where_from = message.chat.as_ref().map_or(chat.chat_id, |c| c.id);
                     origins.remember(id.clone(), where_from, message.message_thread_id);
                     remember_turn(route, &desk.name, &asked_by, &task, issuer);
-                    format!("asked {} about {} - {id}", seat.agent, desk.name)
+                    format!(
+                        "asked {} about {} - {id}",
+                        ferryman_channel::names::display(&seat.agent),
+                        desk.name
+                    )
                 }
                 Err(error) => format!("could not ask that: {error}"),
             }
@@ -1598,7 +1602,8 @@ fn status_text(route: &ferryman_channel::ProjectRoute) -> String {
         lines.push(format!(
             "{}  {}  {:?}",
             task.order.id,
-            task.holder().unwrap_or("-"),
+            task.holder()
+                .map_or_else(|| "-".to_string(), ferryman_channel::names::display),
             task.state()
         ));
     }
@@ -1752,7 +1757,7 @@ async fn announce(
                     "{} r{} by {} ({signature:?})\n{verdict}\n{}",
                     task.order.id,
                     result.revision,
-                    result.agent,
+                    ferryman_channel::names::display(&result.agent),
                     excerpt(&output, EXCERPT_CHARS)
                 ),
             ));

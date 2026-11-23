@@ -159,6 +159,13 @@ impl Agent {
     }
 }
 
+/// `Alias (system.name)` for people to read; the identity when there is no names file or no
+/// entry. Addressing and JSON keep the identity.
+#[must_use]
+pub fn display(identity: &str) -> String {
+    Names::here().map_or_else(|| identity.to_string(), |n| n.label(identity))
+}
+
 fn fleet_file(name: &str) -> Option<PathBuf> {
     Some(crate::ferry::find_root()?.path.join("fleet").join(name))
 }
