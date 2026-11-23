@@ -71,6 +71,18 @@ impl Names {
         path.is_file().then(|| Self::load(&path).ok()).flatten()
     }
 
+    /// The `fleet/names.toml` of the ferry root that holds `path` (a channel or workspace
+    /// of a route); never the machine's own root, so a test fixture is judged by its own
+    /// fleet folder and nothing else.
+    #[must_use]
+    pub fn near(path: &Path) -> Option<Self> {
+        let file = crate::ferry::find_root_from(path)?
+            .path
+            .join("fleet")
+            .join("names.toml");
+        file.is_file().then(|| Self::load(&file).ok()).flatten()
+    }
+
     /// Every agent that lists `identity`.
     pub fn agents_for<'a>(&'a self, identity: &str) -> impl Iterator<Item = &'a Agent> + use<'a> {
         let identity = identity.to_string();
@@ -171,12 +183,16 @@ fn fleet_file(name: &str) -> Option<PathBuf> {
 }
 
 /// Refuse to claim as a retired, or not yet approved, identity.
-pub fn check_may_claim(agent: &str) -> Result<()> {
-    let Some(names) = Names::here() else {
+pub fn check_may_claim(channel: &Path, agent: &str) -> Result<()> {
+    let Some(names) = Names::near(channel) else {
         return Ok(());
     };
-    let pending = fleet_file("pending")
-        .map(|d| d.join(format!("{}.toml", crate::canonical_agent_name(agent))));
+    let pending = crate::ferry::find_root_from(channel).map(|r| {
+        r.path
+            .join("fleet")
+            .join("pending")
+            .join(format!("{}.toml", crate::canonical_agent_name(agent)))
+    });
     may_claim(&names, pending.as_deref(), agent)
 }
 

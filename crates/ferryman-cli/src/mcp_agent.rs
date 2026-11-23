@@ -1931,7 +1931,7 @@ impl Agent {
                     .iter()
                     .any(|a| ferryman_channel::addressed_to(who, &a.name))
                     // A retired identity takes no orders.
-                    && !ferryman_channel::names::Names::here()
+                    && !ferryman_channel::names::Names::near(&self.route().communications)
                         .is_some_and(|n| n.is_retired(who));
                 if !known {
                     return Err(bad(format!(
