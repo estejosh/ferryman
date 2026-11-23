@@ -167,7 +167,7 @@ struct ProjectParam {
 fn find_project_route(current: &ProjectRoute, id: &str) -> Option<ProjectRoute> {
     // The index knows where projects actually are; the scan below only knows what sits
     // next to this one.
-    if let Some(root) = ferryman_channel::ferry::find_root()
+    if let Some(root) = picker_root()
         && let Some(entry) = root
             .projects()
             .into_iter()
@@ -4857,16 +4857,36 @@ pub fn discover_projects_in(root: PathBuf) {
     let _ = COMMS_ROOT.set(root);
 }
 
+/// The ferry root whose manifest lists the projects. Found from the working directory like
+/// everywhere else; failing that, from the `--comms` folder, which sits inside the root. A
+/// dashboard started from a checkout outside the root (`ferry dashboard --workspace ...
+/// --comms ...`) found no projects at all before this.
+fn picker_root() -> Option<ferryman_channel::ferry::Root> {
+    ferryman_channel::ferry::find_root().or_else(|| {
+        COMMS_ROOT
+            .get()
+            .map(PathBuf::as_path)
+            .and_then(ferryman_channel::ferry::find_root_from)
+    })
+}
+
 /// Every project whose channel directory sits beside this workspace, or inside the
 /// `--comms` folder when one was given. A directory is a project exactly when it has a
 /// channel on disk; there is no registry to keep in sync, so a project appears the moment
 /// its channel is there.
 fn discover_projects(route: &ProjectRoute) -> anyhow::Result<Vec<Value>> {
-    let Some(parent) = COMMS_ROOT
-        .get()
-        .map(PathBuf::as_path)
-        .or_else(|| route.workspace.parent())
-    else {
+    let comms = COMMS_ROOT.get().map(PathBuf::as_path);
+    discover_projects_from(route, comms, picker_root())
+}
+
+/// [`discover_projects`] with the folder and the root given, so a test can point it at its
+/// own tree.
+fn discover_projects_from(
+    route: &ProjectRoute,
+    comms: Option<&std::path::Path>,
+    root: Option<ferryman_channel::ferry::Root>,
+) -> anyhow::Result<Vec<Value>> {
+    let Some(parent) = comms.or_else(|| route.workspace.parent()) else {
         return Ok(Vec::new());
     };
     let mut projects: Vec<(String, String, usize, usize, usize)> = Vec::new();
@@ -4874,7 +4894,7 @@ fn discover_projects(route: &ProjectRoute) -> anyhow::Result<Vec<Value>> {
 
     // The manifest first: what a person deliberately filed, which is the most reliable
     // answer there is.
-    if let Some(root) = ferryman_channel::ferry::find_root() {
+    if let Some(root) = root {
         for entry in root.projects() {
             let start = entry.repo.clone().unwrap_or_else(|| entry.channel.clone());
             let Ok(child) = ferryman_channel::route_for(&start) else {
@@ -5792,6 +5812,68 @@ fn state_value(state: &TaskState) -> Value {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_picker_lists_every_channel_in_the_comms_folder() {
+        // A ferry root with two projects: the manifest names each one's repo and channel,
+        // and the channels sit in one comms folder, as a real fleet keeps them.
+        let dir = tempfile::tempdir().unwrap();
+        ferryman_channel::licensing::use_machine_state_dir_per_thread(
+            dir.path().join("machine-state"),
+        );
+        let ferry = dir.path().join("ferry");
+        let comms = ferry.join("comms");
+        let manifest_projects: Vec<_> = ["alpha", "beta"]
+            .iter()
+            .map(|id| {
+                let repo = ferry.join("repos").join(id);
+                let attachment = repo.join(".ferryman");
+                let channel = comms.join(format!("{id}-ferryman"));
+                std::fs::create_dir_all(attachment.join("ferryman")).unwrap();
+                std::fs::create_dir_all(&channel).unwrap();
+                std::fs::write(
+                    attachment.join("bridge.toml"),
+                    format!(
+                        "project = \"{id}\"
+workspace = \"{}\"
+attachment = \"{}\"
+communications = \"{}\"
+",
+                        repo.display(),
+                        attachment.display(),
+                        attachment.join("ferryman").display(),
+                    ),
+                )
+                .unwrap();
+                json!({ "project_id": id, "repo": repo, "channel": channel })
+            })
+            .collect();
+        std::fs::write(
+            ferry.join(".ferry"),
+            json!({ "version": 2, "projects": manifest_projects }).to_string(),
+        )
+        .unwrap();
+        // The dashboard runs from a checkout outside the root: only the comms folder
+        // leads back to it.
+        let route = ProjectRoute {
+            project_id: "alpha".into(),
+            workspace: ferry.join("repos").join("alpha"),
+            attachment: ferry.join("repos").join("alpha").join(".ferryman"),
+            communications: ferry.join("repos").join("alpha").join(".ferryman").join("ferryman"),
+            shared_remote: String::new(),
+            git_remote: String::new(),
+            git_visibility: String::new(),
+            agents: Vec::new(),
+        };
+        let root = ferryman_channel::ferry::find_root_from(&comms);
+        assert!(root.is_some(), "the comms folder must lead back to the root");
+        let listed = super::discover_projects_from(&route, Some(&comms), root).unwrap();
+        let ids: Vec<&str> = listed
+            .iter()
+            .filter_map(|p| p["project_id"].as_str())
+            .collect();
+        assert!(ids.contains(&"alpha") && ids.contains(&"beta"), "listed: {ids:?}");
+    }
+
     #[test]
     fn the_status_json_carries_the_lanes_alerts_and_is_empty_without_any() {
         let none = super::lane_alerts_value(None);
