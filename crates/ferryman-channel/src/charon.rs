@@ -104,7 +104,11 @@ pub fn summary(root: &Path, status: Option<&Value>) -> Vec<String> {
     let mut lines = vec![
         format!(
             "Charon is {}.",
-            if is_stopped(root) { "STOPPED" } else { "running" }
+            if is_stopped(root) {
+                "STOPPED"
+            } else {
+                "running"
+            }
         ),
         format!(
             "Today: {} of {}",
@@ -160,7 +164,10 @@ mod tests {
         let r = root();
         assert_eq!(raise(r.path(), "per_day_usd", RAISE_DAY_USD).unwrap(), 3.0);
         assert_eq!(raise(r.path(), "per_day_usd", RAISE_DAY_USD).unwrap(), 4.0);
-        assert_eq!(raise(r.path(), "per_month_usd", RAISE_MONTH_USD).unwrap(), 60.0);
+        assert_eq!(
+            raise(r.path(), "per_month_usd", RAISE_MONTH_USD).unwrap(),
+            60.0
+        );
         assert_eq!(limit(r.path(), "per_day_usd"), Some(4.0));
         assert!(raise(r.path(), "per_year_usd", 1.0).is_err());
     }

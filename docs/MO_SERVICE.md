@@ -25,9 +25,9 @@ System, then **Charon**: the same numbers and buttons. Only the project's master
 
 ## The bridge as a user service on grouchly
 
-One bot can have only one `getUpdates` reader. Iris has its own bot (made 22 Nov), so the bridge does not share a bot with the steward (Cerberus). Its token is sealed in the channel vault as `TELEGRAM_BOT_TOKEN_IRIS`; read it with `ferry channel secret get`, never print it, and write it into `telegram.env` as `TELEGRAM_BOT_TOKEN`. If the bridge ever shares a bot again, do not start a second reader: compare the bot ids only (the number before the colon in each token), never print the tokens.
+One bot can have only one `getUpdates` reader. Iris has its own bot (made 22 Nov), so the bridge does not share a bot with the steward (Cerberus). Its token is sealed in the channel vault as `TELEGRAM_BOT_TOKEN_IRIS`; read it with `ferry channel secret get`, never print it, and write it into `iris.env` as `TELEGRAM_BOT_TOKEN`. If the bridge ever shares a bot again, do not start a second reader: compare the bot ids only (the number before the colon in each token), never print the tokens.
 
-Live on grouchly since 22 Nov as `ferry-iris.service` (bot @eyeofirisbot, own binary `~/.local/bin/ferry-iris` so the shared `ferry` is not replaced). The unit, `~/.config/systemd/user/ferry-iris.service`:
+Running on grouchly as `ferry-iris.service` (bot @eyeofirisbot, own binary `~/.local/bin/ferry-iris` so the shared `ferry` is not replaced). Redeployed 23 Nov from this branch: before that it ran a build from before the Charon buttons and before the fix that keeps the token out of the journal. Build it on grouchly (`cargo build --release -p ferryman-cli`) and copy the binary to `~/.local/bin/ferry-iris`; the target dir there is the shared `/mnt/nvme-storage/cargo-target/ferry-shared`. The unit, `~/.config/systemd/user/ferry-iris.service`:
 
 ```ini
 [Unit]

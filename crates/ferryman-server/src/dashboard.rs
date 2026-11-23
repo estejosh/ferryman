@@ -3060,11 +3060,7 @@ async fn focus_set(
 
 /// Charon's card: spend against limits, the switch and the last wake. `may_act` is the
 /// master only, like the focus; the same files the Telegram buttons move.
-async fn charon_card(
-    state: &DashboardState,
-    headers: &HeaderMap,
-    root: &std::path::Path,
-) -> Value {
+async fn charon_card(state: &DashboardState, headers: &HeaderMap, root: &std::path::Path) -> Value {
     let status: Option<Value> = async {
         reqwest::Client::new()
             .get(ferryman_channel::charon::STATUS_URL)
@@ -3099,10 +3095,15 @@ async fn charon_get(
     headers: HeaderMap,
 ) -> Result<Json<Value>, DashboardError> {
     if state.sessions.resolve(session_token(&headers)).is_none() {
-        return Err((StatusCode::UNAUTHORIZED, "no active session; sign in again".into()));
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            "no active session; sign in again".into(),
+        ));
     }
-    let root = ferryman_channel::ferry::find_root()
-        .ok_or((StatusCode::NOT_FOUND, "no ferry root on this machine".to_string()))?;
+    let root = ferryman_channel::ferry::find_root().ok_or((
+        StatusCode::NOT_FOUND,
+        "no ferry root on this machine".to_string(),
+    ))?;
     Ok(Json(charon_card(&state, &headers, &root.path).await))
 }
 
@@ -3121,10 +3122,15 @@ async fn charon_act(
     use ferryman_channel::charon as c;
     session_identity(&state, &headers)?;
     if !charon_may_act(&state, &headers) {
-        return Err((StatusCode::FORBIDDEN, "only the master drives Charon".into()));
+        return Err((
+            StatusCode::FORBIDDEN,
+            "only the master drives Charon".into(),
+        ));
     }
-    let root = ferryman_channel::ferry::find_root()
-        .ok_or((StatusCode::NOT_FOUND, "no ferry root on this machine".to_string()))?;
+    let root = ferryman_channel::ferry::find_root().ok_or((
+        StatusCode::NOT_FOUND,
+        "no ferry root on this machine".to_string(),
+    ))?;
     let done = match body.action.as_str() {
         "stop" => c::set_stopped(&root.path, true).map(|_| ()),
         "start" => c::set_stopped(&root.path, false).map(|_| ()),

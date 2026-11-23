@@ -3013,12 +3013,20 @@ per_month_usd = 50.0
         let (mut bridge, _, _) = bridge(dir.path());
         let now = Utc::now();
         let menu = bridge.handle(text(JOSH_TG, GROUP, 1, "/menu"), now);
-        assert!(!buttons(&menu).iter().any(|(l, _)| l == "Charon"), "no root, no button");
+        assert!(
+            !buttons(&menu).iter().any(|(l, _)| l == "Charon"),
+            "no root, no button"
+        );
         bridge.charon_root = Some(root.clone());
-        bridge.charon_status = Some(json!({"today_usd": 0.4, "month_usd": 9.0, "last_wake": "10:00"}));
+        bridge.charon_status =
+            Some(json!({"today_usd": 0.4, "month_usd": 9.0, "last_wake": "10:00"}));
         let menu = bridge.handle(text(JOSH_TG, GROUP, 2, "/menu"), now);
         let view = press_labelled(&mut bridge, &menu, "Charon", 3);
-        assert!(texts(&view)[0].contains("Today: $0.40 of $2.00"), "{:?}", texts(&view));
+        assert!(
+            texts(&view)[0].contains("Today: $0.40 of $2.00"),
+            "{:?}",
+            texts(&view)
+        );
 
         let view = press_labelled(&mut bridge, &view, "Stop Charon", 4);
         assert!(ferryman_channel::charon::is_stopped(&root));
@@ -3027,8 +3035,14 @@ per_month_usd = 50.0
         assert!(!ferryman_channel::charon::is_stopped(&root));
         let view = press_labelled(&mut bridge, &view, "Raise today +$1", 6);
         press_labelled(&mut bridge, &view, "Raise month +$10", 7);
-        assert_eq!(ferryman_channel::charon::limit(&root, "per_day_usd"), Some(3.0));
-        assert_eq!(ferryman_channel::charon::limit(&root, "per_month_usd"), Some(60.0));
+        assert_eq!(
+            ferryman_channel::charon::limit(&root, "per_day_usd"),
+            Some(3.0)
+        );
+        assert_eq!(
+            ferryman_channel::charon::limit(&root, "per_month_usd"),
+            Some(60.0)
+        );
 
         // A stranger's tap, even on a real button, changes nothing.
         bridge.handle(press(999, GROUP, 8, "cstop"), now);

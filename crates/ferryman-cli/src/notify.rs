@@ -156,7 +156,8 @@ impl Chat {
     }
 
     async fn send(&self, text: &str, keyboard: Option<Value>) -> Result<i64> {
-        let mut body = json!({ "chat_id": self.chat, "text": text, "disable_web_page_preview": true });
+        let mut body =
+            json!({ "chat_id": self.chat, "text": text, "disable_web_page_preview": true });
         if let Some(keyboard) = keyboard {
             body["reply_markup"] = keyboard;
         }
@@ -264,7 +265,9 @@ impl NoticesPass {
                     }
                     continue;
                 }
-                (Action::Send { text }, Some(chat)) => chat.send(text, buttons_for(&notice)).await.map(Some),
+                (Action::Send { text }, Some(chat)) => {
+                    chat.send(text, buttons_for(&notice)).await.map(Some)
+                }
                 (Action::Update { message, text }, Some(chat)) => {
                     match chat.update(*message, text, buttons_for(&notice)).await {
                         Ok(()) => Ok(None),
