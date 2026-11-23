@@ -29,9 +29,11 @@ every worker prompt; `ferry agent charter`; the deterministic worker refusal (`a
 kind `plan`) before any claim, with `refused: <id>` issued to the `ferryman` project; enrolment
 with alias and role checks; and `ferry agent approve`.
 
-Not yet wired:
-- Names in the Telegram notices, the dashboard (`ferry dashboard`, ferryman-server) and the MCP
-  output (the join list still shows identities). `ferry engines` now shows names.
+Names are also in the Telegram notices, the MCP join list (`label`), `ferry engines` and
+`ferry work list`.
+
+Not yet wired (follow-up order):
+- Names on the dashboard (`ferry dashboard`, ferryman-server).
 - Approving an enrolment from Telegram (Approve/Deny buttons) or the dashboard. Today only
   `ferry agent approve <identity>` does it, from the command line.
 - A test of the `refused: <id>` order end to end: it needs a ferry root with a `ferryman`
