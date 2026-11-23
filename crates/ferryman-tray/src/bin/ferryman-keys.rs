@@ -24,6 +24,9 @@ struct App {
     value: String,
     recipients: Vec<(String, bool)>,
     saved: Vec<String>,
+    saved_names: Vec<String>,
+    /// A name the operator was warned already exists; a second Save replaces it.
+    confirm_replace: Option<String>,
     message: Option<(bool, String)>,
 }
 
@@ -58,10 +61,12 @@ impl App {
         let mut app = Self {
             projects,
             selected,
-            name: "ANTHROPIC_API_KEY_MO".to_string(),
+            name: String::new(),
             value: String::new(),
             recipients: Vec::new(),
             saved: Vec::new(),
+            saved_names: Vec::new(),
+            confirm_replace: None,
             message: None,
         };
         app.reload();
@@ -72,6 +77,7 @@ impl App {
     fn reload(&mut self) {
         self.recipients.clear();
         self.saved.clear();
+        self.saved_names.clear();
         let Some(project) = self.projects.get(self.selected) else { return };
         if let Ok(roster) = ferryman_channel::read_agent_roster(&project.route.communications) {
             for agent in roster.iter().filter(|a| a.encryption_key.is_some()) {
@@ -82,6 +88,7 @@ impl App {
         }
         if let Ok(list) = ferryman_channel::secrets::list_secrets(&project.route) {
             for s in list {
+                self.saved_names.push(s.name.clone());
                 self.saved.push(format!("{}   (for {})   {}", s.name, s.recipients.join(", "), s.created_at));
             }
         }
@@ -94,7 +101,7 @@ impl App {
         };
         let name = self.name.trim().to_string();
         if !name_ok(&name) {
-            self.message = Some((false, "The name must be a label like ANTHROPIC_API_KEY_MO (capitals, digits, _). Put the key itself in the box below, not here.".into()));
+            self.message = Some((false, "The name must be a label like DEEPSEEK_API_KEY (capitals, digits, _). Put the key itself in the box below, not here.".into()));
             return;
         }
         let value = self.value.trim().to_string();
@@ -107,6 +114,16 @@ impl App {
             self.message = Some((false, "Tick at least one machine that may use this key.".into()));
             return;
         }
+        // Never replace a key without saying so: a name that already exists is only replaced on a second Save.
+        if self.saved_names.iter().any(|n| n == &name) && self.confirm_replace.as_deref() != Some(name.as_str()) {
+            self.confirm_replace = Some(name.clone());
+            self.message = Some((false, format!(
+                "{name} already exists in {}. Saving replaces it, and whatever uses it gets the new key. Click Save again to replace it, or change the name.",
+                project.id
+            )));
+            return;
+        }
+        self.confirm_replace = None;
         let route = &project.route;
         let result = ferryman_ops::identity::resolve(None, &route.attachment)
             .and_then(|me| {
@@ -154,7 +171,7 @@ impl eframe::App for App {
             }
             ui.add_space(6.0);
             ui.label("Name (a label, not the key)");
-            ui.add(egui::TextEdit::singleline(&mut self.name).desired_width(f32::INFINITY));
+            ui.add(egui::TextEdit::singleline(&mut self.name).hint_text("for example DEEPSEEK_API_KEY").desired_width(f32::INFINITY));
             ui.add_space(6.0);
             ui.label("Key");
             ui.add(egui::TextEdit::singleline(&mut self.value).password(true).hint_text("paste the key here").desired_width(f32::INFINITY));
