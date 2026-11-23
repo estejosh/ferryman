@@ -74,6 +74,36 @@ lock, so the worker and any number of `ferry gpu` commands see one line. There i
 daemon. Whoever touches the lane turns it; the all-projects worker also turns it once per
 pass, which is what stops an idle tenant when nobody is asking.
 
+## The old doors
+
+Three doors reach the card on beastly today: `gpu_lease.py run` (`X:\ferry\tools\gpu-lease`),
+NATV's arbiter with `comfy_start_gated.py` (`C:\NATV-ops`), and `ferry gpu run`. The first
+two become thin clients of the lane. Status: planned, not built. Nothing has been switched.
+
+**Priority.** The lane gives the card to the higher number first. `gpu_lease.py --prio N`
+gives it to the lower number first. Map a door's `N` to lane priority `-N`, so comfy 40
+becomes -40 and background 90 becomes -90. The order is the same at every moment.
+
+**Aging.** The arbiter adds one point per 10 minutes waited. The lane adds one point per
+`age_secs` (60 by default). To match, set `age_secs = 600` under `[gpu]`. That changes the
+order for everyone on the lane, so it needs approval first.
+
+**Blockers before cutover:**
+- Two deciders are live now. `ferry gpu status` shows holder `idle-ish-cutscene-62320-0`.
+  The arbiter's owner is `idle-ish-cutscene` (pid 64436), and it is pausing for `brave.exe`
+  using 10.5 GB of VRAM. Both think they hold the card.
+- Games are outside the line (Josh's rule), but the lane lists `idle-ish-cutscene` and
+  `idleish-art`. Confirm whether these are game work before anything else queues behind them.
+- Arbiter features with no lane equivalent yet: the automatic hold for non-pipeline processes
+  over 3 GB for 60 s, the manual `gpu take`/`gpu give` hold file, the yield for cooperative
+  tenants (`chatterbox`, `.gpu.yielded`), the pause file, the llama-server stop/start,
+  the ComfyUI and Ollama freeing, and the run-continuous lock. Each needs a lane counterpart
+  or a line in the hand-in saying it is dropped.
+- `[gpu.tenants]` in `ferry.toml` is empty, so no tenant server has a start or stop command.
+- `gpu_lease.py` and the arbiter are outside this repo. The fleet plan moves `C:\NATV-ops`
+  into the repo; that move, and any edit there, needs Josh's or Ash's go.
+- Cutover happens between jobs. A running job keeps its grant until it ends. Nothing is killed.
+
 ## Not in this slice
 
 The dashboard panel, `ferry doctor` rows, stopping unmanaged holders after a grace period
