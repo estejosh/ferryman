@@ -27,21 +27,23 @@ System, then **Charon**: the same numbers and buttons. Only the project's master
 
 One bot can have only one `getUpdates` reader. Iris has its own bot (made 22 Nov), so the bridge does not share a bot with the steward (Cerberus). Its token is sealed in the channel vault as `TELEGRAM_BOT_TOKEN_IRIS`; read it with `ferry channel secret get`, never print it, and write it into `telegram.env` as `TELEGRAM_BOT_TOKEN`. If the bridge ever shares a bot again, do not start a second reader: compare the bot ids only (the number before the colon in each token), never print the tokens.
 
-A user unit, `~/.config/systemd/user/ferry-telegram.service`:
+Live on grouchly since 22 Nov as `ferry-iris.service` (bot @eyeofirisbot, own binary `~/.local/bin/ferry-iris` so the shared `ferry` is not replaced). The unit, `~/.config/systemd/user/ferry-iris.service`:
 
 ```ini
 [Unit]
-Description=Ferryman Telegram bridge (Iris)
+Description=Iris: Ferryman Telegram bridge (@eyeofirisbot), with Charon buttons
 After=network-online.target
 
 [Service]
-EnvironmentFile=%h/.config/ferryman/telegram.env
-ExecStart=%h/.cargo/bin/ferry telegram
-Restart=on-failure
-RestartSec=10
+WorkingDirectory=/mnt/nvme-storage/repos/ferry/repos/ferryman
+Environment=FERRYMAN_ROOT=/mnt/nvme-storage/repos/ferry
+EnvironmentFile=%h/.config/ferryman/iris.env
+ExecStart=%h/.local/bin/ferry-iris telegram
+Restart=always
+RestartSec=5
 
 [Install]
 WantedBy=default.target
 ```
 
-`telegram.env` (mode 600) holds `TELEGRAM_BOT_TOKEN`, `TELEGRAM_APPROVERS` and `FERRYMAN_ROOT`. Then `systemctl --user enable --now ferry-telegram` (and `loginctl enable-linger` so it survives logout).
+`iris.env` (mode 600) holds `TELEGRAM_BOT_TOKEN` and `TELEGRAM_APPROVER_ID`. `FERRYMAN_ROOT` must be the root Charon reads (`/mnt/nvme-storage/repos/ferry`), not `~/ferry`, or the buttons would touch a different `fleet/charon`. The working directory is a project repo because root discovery from the root itself finds no projects on this machine. The master still has to run `ferry team delegate telegram-grouchly` before the bridge can act on orders; the Charon buttons are file edits and do not need it. Notices (`ferry notify send`) must use the same bot (`TELEGRAM_BOT_TOKEN_IRIS`) for the Raise/Stop buttons on limit notices to reach this bridge.
