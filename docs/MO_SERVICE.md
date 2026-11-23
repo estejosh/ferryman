@@ -25,7 +25,7 @@ System, then **Charon**: the same numbers and buttons. Only the project's master
 
 ## The bridge as a user service on grouchly
 
-One bot can have only one `getUpdates` reader. Before starting the bridge on grouchly, check which bot the steward (Cerberus) polls and which bot the bridge's `TELEGRAM_BOT_TOKEN` is. If they are the same bot, do not start a second reader: run the bridge in place of the steward's polling, or give the bridge its own bot. Compare the bot ids only (the number before the colon in each token), never print the tokens.
+One bot can have only one `getUpdates` reader. Iris has its own bot (made 22 Nov), so the bridge does not share a bot with the steward (Cerberus). Its token is sealed in the channel vault as `TELEGRAM_BOT_TOKEN_IRIS`; read it with `ferry channel secret get`, never print it, and write it into `telegram.env` as `TELEGRAM_BOT_TOKEN`. If the bridge ever shares a bot again, do not start a second reader: compare the bot ids only (the number before the colon in each token), never print the tokens.
 
 A user unit, `~/.config/systemd/user/ferry-telegram.service`:
 
