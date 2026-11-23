@@ -35,7 +35,7 @@
 //! The loop at the bottom performs them over HTTP. The tests drive the same `Bridge` with
 //! a fake that assigns message ids, so nothing here needs the network to be tested.
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use chrono::{DateTime, Utc};
 use ferryman_channel::policy::{self, Policy};
 use ferryman_channel::{AgentIdentity, ProjectRoute, TaskState, delegation, questions};
@@ -2479,10 +2479,11 @@ impl Http {
             .timeout(Duration::from_secs(LONG_POLL_SECS + 20))
             .send()
             .await
-            .with_context(|| format!("call Telegram's {method}"))?
+            // The URL carries the bot token; never let it reach the journal.
+            .map_err(|e| anyhow!("call Telegram's {method}: {}", e.without_url()))?
             .json()
             .await
-            .with_context(|| format!("read Telegram's reply to {method}"))?;
+            .map_err(|e| anyhow!("read Telegram's reply to {method}: {}", e.without_url()))?;
         if !response.ok {
             bail!(
                 "telegram {method}: {}",
