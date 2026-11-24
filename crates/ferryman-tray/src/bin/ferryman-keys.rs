@@ -99,7 +99,9 @@ impl App {
             self.message = Some((false, "No project found on this machine.".into()));
             return;
         };
-        let name = self.name.trim().to_string();
+        // Forgiving: any case, spaces or dashes become the stored form (DEEPSEEK_API_KEY).
+        let name: String = self.name.trim().to_uppercase().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
+        self.name = name.clone();
         if !name_ok(&name) {
             self.message = Some((false, "The name must be a label like DEEPSEEK_API_KEY (capitals, digits, _). Put the key itself in the box below, not here.".into()));
             return;
@@ -194,13 +196,20 @@ impl eframe::App for App {
             }
             ui.add_space(14.0);
             ui.separator();
-            ui.label("Keys already in this project (names only)");
+            ui.label("Keys already in this project (names only; click one to replace it)");
             egui::ScrollArea::vertical().max_height(160.0).show(ui, |ui| {
                 if self.saved.is_empty() {
                     ui.label("none yet");
                 }
-                for line in &self.saved {
-                    ui.label(line);
+                // Click a key to fill its name in, for replacing it.
+                let mut pick = None;
+                for (i, line) in self.saved.iter().enumerate() {
+                    if ui.selectable_label(false, line).on_hover_text("click to use this name").clicked() {
+                        pick = self.saved_names.get(i).cloned();
+                    }
+                }
+                if let Some(n) = pick {
+                    self.name = n;
                 }
             });
         });
