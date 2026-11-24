@@ -907,16 +907,41 @@ pub fn claimed_hashes(answer: &str) -> Vec<String> {
         return Vec::new();
     }
     let mut found: Vec<String> = Vec::new();
-    for token in answer.split(|c: char| !c.is_ascii_alphanumeric()) {
+    let bytes = answer.as_bytes();
+    let mut start = 0;
+    while start < bytes.len() {
+        if !bytes[start].is_ascii_alphanumeric() {
+            start += 1;
+            continue;
+        }
+        let mut end = start;
+        while end < bytes.len() && bytes[end].is_ascii_alphanumeric() {
+            end += 1;
+        }
+        let token = &answer[start..end];
+        // Joined to a file name, version or path: `x.bak-20261123b`, `v1.2-abc1234`.
+        // A dot only joins when a letter or digit sits on the other side of it.
+        let joins = |i: Option<usize>, dir: isize| {
+            i.and_then(|i| bytes.get(i)).is_some_and(|b| match b {
+                b'-' | b'_' | b'/' | b'\\' => true,
+                b'.' => {
+                    let n = if dir < 0 { start.checked_sub(2) } else { Some(end + 1) };
+                    n.and_then(|n| bytes.get(n)).is_some_and(u8::is_ascii_alphanumeric)
+                }
+                _ => false,
+            })
+        };
+        let alone = !joins(start.checked_sub(1), -1) && !joins(Some(end), 1);
         let hex = token.chars().all(|c| c.is_ascii_hexdigit());
         let digit = token.chars().any(|c| c.is_ascii_digit());
         let letter = token.chars().any(|c| c.is_ascii_alphabetic());
-        if hex && digit && letter && (7..=40).contains(&token.len()) {
+        if alone && hex && digit && letter && (7..=40).contains(&token.len()) {
             let hash = token.to_ascii_lowercase();
             if !found.contains(&hash) {
                 found.push(hash);
             }
         }
+        start = end;
     }
     found.truncate(20);
     found
@@ -1622,6 +1647,13 @@ mod tests {
             "words made of hex letters are not hashes"
         );
         assert!(claimed_hashes("abc1234 with no mention").is_empty());
+        assert!(
+            claimed_hashes("commit made; backup shim.py.bak-20261123b, v1.2.3-abc1234def, src/abc1234def/x.rs, a_1234abcd")
+                .is_empty(),
+            "names, versions and paths are not hashes"
+        );
+        assert_eq!(claimed_hashes("Fixed in commit 4f2a9c1e."), ["4f2a9c1e"]);
+        assert_eq!(claimed_hashes("commit (4f2a9c1e), then `0deadbee7`"), ["4f2a9c1e", "0deadbee7"]);
     }
 
     /// The real result that started this: ichabod on grouchly, 12 seconds after the

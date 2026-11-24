@@ -8731,7 +8731,7 @@ async fn run_fleet(
                 continue;
             }
             expire_when_due(route, expiry_pass, report);
-            match agent::work_once(route, config, report).await {
+            match agent::work_once_watched(route, config, report).await {
                 Ok(0) => {}
                 Ok(count) => {
                     report.info(&format!("did {count} task(s) on {}", route.project_id));
@@ -9308,7 +9308,7 @@ async fn agent_command(command: Agent) -> Result<()> {
             }
             prepare_work_folders([&route], &report);
             loop {
-                match agent::work_once(&route, &config, &report).await {
+                match agent::work_once_watched(&route, &config, &report).await {
                     Ok(0) => {}
                     Ok(count) => report.info(&format!("did {count} task(s)")),
                     Err(error) => report.warn(&format!("pass failed, will retry: {error:#}")),

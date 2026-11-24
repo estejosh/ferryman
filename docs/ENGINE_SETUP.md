@@ -270,6 +270,12 @@ behind it, is released with a signed note (`released as stale: ...`). Only its o
 claims, only with no result yet; nothing is deleted, so the history still reads
 claimed, released, claimed again.
 
+The same check also runs while a pass is busy, every `watchdog_secs` (default 60; `0`
+turns it off). Without it a run that died or hung inside a pass kept its claim, and
+every other order waited, until the worker was restarted. `claim_grace_secs` is how long
+a heartbeat may go unrefreshed (past `timeout`) before the run is read as dead even if
+a process still answers to its pid.
+
 ## The weekly improvement loop
 
 Off for every project until its master switches it on: `ferry improve on [project]`

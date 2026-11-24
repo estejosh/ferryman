@@ -293,6 +293,9 @@ pub struct AgentConfig {
     /// How far past `timeout` a claimed run may go on before its claim is read as stale
     /// and released with a note.
     pub claim_grace: Duration,
+    /// How often, while a pass is busy running orders, the worker looks at its own held
+    /// claims for a run that has died. Zero turns the look off.
+    pub watchdog: Duration,
 }
 
 /// The most orders one worker may run at once, whatever `max_parallel` says.
@@ -607,6 +610,7 @@ impl AgentConfig {
                 ),
             },
             claim_grace: Duration::from_secs(number("claim_grace_secs", 120)?),
+            watchdog: Duration::from_secs(number("watchdog_secs", 60)?),
             claim_window: match fields.get("claim_window").map(String::as_str) {
                 None | Some("") => None,
                 Some(value) => Some(crate::governor::Window::parse(value)?),
@@ -3023,6 +3027,46 @@ pub fn plan(route: &ProjectRoute, config: &AgentConfig) -> Result<Plan> {
         },
         would_do,
     })
+}
+
+/// [`work_once`], with a watchdog beside it. `work_once` only looks at its own claims at
+/// the top of a pass, so a run that dies (or hangs) inside the pass left the claim held
+/// and every other order unclaimed until the worker was restarted. While the pass runs,
+/// every `watchdog` this releases the claims no live run is behind.
+pub async fn work_once_watched(
+    route: &ProjectRoute,
+    config: &AgentConfig,
+    report: &dyn Progress,
+) -> Result<usize> {
+    let identity = AgentIdentity::load_or_create(&config.agent, &route.attachment)?;
+    with_watchdog(work_once(route, config, report), config.watchdog, || {
+        if let Ok(all) = ferryman_channel::list_tasks(route) {
+            release_stale_runs(route, config, &identity, &all, report);
+        }
+    })
+    .await
+}
+
+/// Drive `work`, calling `look` every `every` until it finishes. `look` is synchronous
+/// and short; `work` is never cancelled.
+async fn with_watchdog<T>(
+    work: impl std::future::Future<Output = T>,
+    every: Duration,
+    mut look: impl FnMut(),
+) -> T {
+    if every.is_zero() {
+        return work.await;
+    }
+    tokio::pin!(work);
+    let mut tick = tokio::time::interval(every);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    tick.tick().await; // the first tick is immediate; work_once has just looked itself
+    loop {
+        tokio::select! {
+            out = &mut work => return out,
+            _ = tick.tick() => look(),
+        }
+    }
 }
 
 #[tracing::instrument(name = "work_once", skip(route, config, report), fields(agent = %config.agent, project = %route.project_id))]
@@ -10015,6 +10059,55 @@ engine.coder.model = "big-coder"
             stale_reason(&task, "wisp", limit, later, |_| true)
                 .is_some_and(|why| why.contains("timeout plus grace"))
         );
+    }
+
+    #[tokio::test]
+    async fn the_watchdog_looks_while_work_is_stuck_and_never_cancels_it() {
+        let looks = std::cell::Cell::new(0);
+        let out = with_watchdog(
+            async {
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                7
+            },
+            Duration::from_millis(20),
+            || looks.set(looks.get() + 1),
+        )
+        .await;
+        assert_eq!(out, 7);
+        assert!(looks.get() >= 2, "looked {} times", looks.get());
+    }
+
+    #[tokio::test]
+    async fn a_run_that_died_mid_pass_is_released_by_the_watchdog() {
+        hermetic_machine();
+        let comms = tempfile::tempdir().unwrap();
+        let (route, config) = channel_with_order_for_wisp(comms.path(), "t-dead", NO_ENGINE);
+        ferryman_channel::claim_order(&route, "t-dead", "wisp").unwrap();
+        // A heartbeat naming a process that is not there: the run is gone.
+        ferryman_channel::write_heartbeat(
+            &route,
+            &ferryman_channel::Heartbeat {
+                order_id: "t-dead".into(),
+                agent: "wisp".into(),
+                run: "r1".into(),
+                pid: u32::MAX - 1,
+                at: chrono::Utc::now(),
+            },
+        )
+        .unwrap();
+        let wisp = AgentIdentity::from_seed("wisp", [7; 32]);
+        // A pass that never ends on its own (the stuck worker).
+        let stuck = std::future::pending::<()>();
+        let _ = tokio::time::timeout(
+            Duration::from_millis(150),
+            with_watchdog(stuck, Duration::from_millis(20), || {
+                let all = ferryman_channel::list_tasks(&route).unwrap();
+                release_stale_runs(&route, &config, &wisp, &all, &crate::Silent);
+            }),
+        )
+        .await;
+        let task = ferryman_channel::read_task(&route, "t-dead").unwrap();
+        assert!(task.released("wisp"));
     }
 
     #[test]
