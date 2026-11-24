@@ -2648,10 +2648,13 @@ fn release_stale_runs(
         let Some(why) = stale_reason(task, &config.agent, limit, now, process_alive) else {
             continue;
         };
+        // A pid can be recycled: a live pid is only killed when it is plausibly this
+        // engine, the same test the startup path applies. Otherwise it is left alone.
         if let Some(beat) = ferryman_channel::read_heartbeat(route, id, &config.agent)
             .ok()
             .flatten()
             && process_alive(beat.pid)
+            && may_kill_orphan(beat.pid, &config.command)
         {
             kill_pid(beat.pid);
         }
@@ -3038,34 +3041,50 @@ pub async fn work_once_watched(
     config: &AgentConfig,
     report: &dyn Progress,
 ) -> Result<usize> {
+    if config.watchdog.is_zero() {
+        return work_once(route, config, report).await;
+    }
     let identity = AgentIdentity::load_or_create(&config.agent, &route.attachment)?;
-    with_watchdog(work_once(route, config, report), config.watchdog, || {
-        if let Ok(all) = ferryman_channel::list_tasks(route) {
-            release_stale_runs(route, config, &identity, &all, report);
-        }
-    })
-    .await
+    let watch = tokio::spawn(watch_dead_runs(
+        route.clone(),
+        config.clone(),
+        identity,
+        config.watchdog,
+    ));
+    let out = work_once(route, config, report).await;
+    watch.abort();
+    out
 }
 
-/// Drive `work`, calling `look` every `every` until it finishes. `look` is synchronous
-/// and short; `work` is never cancelled.
-async fn with_watchdog<T>(
-    work: impl std::future::Future<Output = T>,
+/// The watchdog, as a task of its own. It must not share a future with the pass: a pass
+/// that blocks its thread, or waits on something that never returns, would stop a watchdog
+/// polled from inside it. Spawned, it runs on another thread and keeps looking. It is
+/// aborted when the pass finishes, and never cancels the pass itself.
+async fn watch_dead_runs(
+    route: ProjectRoute,
+    config: AgentConfig,
+    identity: AgentIdentity,
     every: Duration,
-    mut look: impl FnMut(),
-) -> T {
-    if every.is_zero() {
-        return work.await;
-    }
-    tokio::pin!(work);
+) {
     let mut tick = tokio::time::interval(every);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    tick.tick().await; // the first tick is immediate; work_once has just looked itself
     loop {
-        tokio::select! {
-            out = &mut work => return out,
-            _ = tick.tick() => look(),
+        tick.tick().await;
+        if let Ok(all) = ferryman_channel::list_tasks(&route) {
+            release_stale_runs(&route, &config, &identity, &all, &TracingProgress);
         }
+    }
+}
+
+/// Reports to the log: the watchdog runs beside the pass, not inside its output.
+struct TracingProgress;
+
+impl Progress for TracingProgress {
+    fn info(&self, message: &str) {
+        tracing::info!("{message}");
+    }
+    fn warn(&self, message: &str) {
+        tracing::warn!("{message}");
     }
 }
 
@@ -10061,33 +10080,13 @@ engine.coder.model = "big-coder"
         );
     }
 
-    #[tokio::test]
-    async fn the_watchdog_looks_while_work_is_stuck_and_never_cancels_it() {
-        let looks = std::cell::Cell::new(0);
-        let out = with_watchdog(
-            async {
-                tokio::time::sleep(Duration::from_millis(120)).await;
-                7
-            },
-            Duration::from_millis(20),
-            || looks.set(looks.get() + 1),
-        )
-        .await;
-        assert_eq!(out, 7);
-        assert!(looks.get() >= 2, "looked {} times", looks.get());
-    }
-
-    #[tokio::test]
-    async fn a_run_that_died_mid_pass_is_released_by_the_watchdog() {
-        hermetic_machine();
-        let comms = tempfile::tempdir().unwrap();
-        let (route, config) = channel_with_order_for_wisp(comms.path(), "t-dead", NO_ENGINE);
-        ferryman_channel::claim_order(&route, "t-dead", "wisp").unwrap();
-        // A heartbeat naming a process that is not there: the run is gone.
+    /// A heartbeat naming a process that is not there, on a claim `wisp` holds.
+    fn dead_run_for_wisp(route: &ProjectRoute, order: &str) {
+        ferryman_channel::claim_order(route, order, "wisp").unwrap();
         ferryman_channel::write_heartbeat(
-            &route,
+            route,
             &ferryman_channel::Heartbeat {
-                order_id: "t-dead".into(),
+                order_id: order.into(),
                 agent: "wisp".into(),
                 run: "r1".into(),
                 pid: u32::MAX - 1,
@@ -10095,18 +10094,75 @@ engine.coder.model = "big-coder"
             },
         )
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_run_that_died_mid_pass_is_released_by_the_watchdog() {
+        hermetic_machine();
+        let comms = tempfile::tempdir().unwrap();
+        let (route, config) = channel_with_order_for_wisp(comms.path(), "t-dead", NO_ENGINE);
+        dead_run_for_wisp(&route, "t-dead");
         let wisp = AgentIdentity::from_seed("wisp", [7; 32]);
-        // A pass that never ends on its own (the stuck worker).
-        let stuck = std::future::pending::<()>();
+        // A pass that never ends on its own: the watchdog must still look.
         let _ = tokio::time::timeout(
             Duration::from_millis(150),
-            with_watchdog(stuck, Duration::from_millis(20), || {
-                let all = ferryman_channel::list_tasks(&route).unwrap();
-                release_stale_runs(&route, &config, &wisp, &all, &crate::Silent);
-            }),
+            watch_dead_runs(route.clone(), config, wisp, Duration::from_millis(20)),
         )
         .await;
         let task = ferryman_channel::read_task(&route, "t-dead").unwrap();
+        assert!(task.released("wisp"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_watchdog_still_looks_when_the_pass_blocks_its_thread() {
+        hermetic_machine();
+        let comms = tempfile::tempdir().unwrap();
+        let (route, config) = channel_with_order_for_wisp(comms.path(), "t-block", NO_ENGINE);
+        dead_run_for_wisp(&route, "t-block");
+        let wisp = AgentIdentity::from_seed("wisp", [7; 32]);
+        let dog = tokio::spawn(watch_dead_runs(
+            route.clone(),
+            config,
+            wisp,
+            Duration::from_millis(20),
+        ));
+        // The pass holds its thread and never yields, as a synchronous hang would.
+        std::thread::sleep(Duration::from_millis(250));
+        dog.abort();
+        let task = ferryman_channel::read_task(&route, "t-block").unwrap();
+        assert!(task.released("wisp"));
+    }
+
+    #[test]
+    fn a_stale_heartbeat_on_a_live_unrelated_pid_releases_the_claim_and_kills_nothing() {
+        hermetic_machine();
+        let comms = tempfile::tempdir().unwrap();
+        let (route, mut config) =
+            channel_with_order_for_wisp(comms.path(), "t-recycled", NO_ENGINE);
+        ferryman_channel::claim_order(&route, "t-recycled", "wisp").unwrap();
+        // Our own pid is alive and is not the engine: a recycled pid looks like this.
+        // If the identity check were missing, this test would kill its own process.
+        ferryman_channel::write_heartbeat(
+            &route,
+            &ferryman_channel::Heartbeat {
+                order_id: "t-recycled".into(),
+                agent: "wisp".into(),
+                run: "r1".into(),
+                pid: std::process::id(),
+                at: chrono::Utc::now() - chrono::Duration::hours(1),
+            },
+        )
+        .unwrap();
+        config.timeout = Duration::from_millis(5);
+        config.claim_grace = Duration::ZERO;
+        let wisp = AgentIdentity::from_seed("wisp", [7; 32]);
+        let tasks = ferryman_channel::list_tasks(&route).unwrap();
+
+        assert_eq!(
+            release_stale_runs(&route, &config, &wisp, &tasks, &crate::Silent),
+            1
+        );
+        let task = ferryman_channel::read_task(&route, "t-recycled").unwrap();
         assert!(task.released("wisp"));
     }
 
