@@ -4098,7 +4098,24 @@ pub fn discover_attachment(start: &Path) -> Option<PathBuf> {
         }
         current = directory.parent();
     }
-    None
+    // A git worktree sits outside its repository's folder, so the walk above never meets
+    // the repository's `.ferryman`. Ask git for the shared `.git` directory and look beside
+    // its main checkout instead. `git -C start` makes a relative answer relative to `start`.
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(start)
+        .args(["rev-parse", "--git-common-dir"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let common = start.join(String::from_utf8_lossy(&output.stdout).trim());
+    let candidate = common.parent()?.join(".ferryman");
+    candidate
+        .join("bridge.toml")
+        .is_file()
+        .then_some(candidate)
 }
 
 /// Read the route an attachment describes.
@@ -9551,6 +9568,30 @@ mod serverless_tests {
         fs::create_dir_all(&deep).unwrap();
         let found = discover_attachment(&deep).expect("walk upwards like git does");
         assert_eq!(found, workspace.join(".ferryman"));
+    }
+
+    #[test]
+    fn a_worktree_outside_the_repo_finds_the_repos_channel() {
+        let (temp, workspace) = attached();
+        let git = |dir: &Path, args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        };
+        git(&workspace, &["init", "-q"]);
+        git(&workspace, &["commit", "-q", "--allow-empty", "-m", "base"]);
+        let worktree = temp.path().join("wt-kit-plan");
+        git(&workspace, &["worktree", "add", "-q", "-b", "kit", worktree.to_str().unwrap()]);
+        assert_eq!(
+            discover_attachment(&worktree).expect("the repo's channel, via git"),
+            workspace.join(".ferryman")
+        );
+        assert_eq!(route_for(&worktree).unwrap().project_id, "demo");
     }
 
     #[test]
