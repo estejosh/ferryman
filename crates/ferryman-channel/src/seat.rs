@@ -215,17 +215,17 @@ mod tests {
             },
         )
         .unwrap();
-        let seat = create(&route, "fructly-chat", "Reports for fructly.", false).unwrap();
+        let seat = create(&route, "reports-chat", "Reports for the chat session.", false).unwrap();
         let roster = crate::read_agent_roster(&route.communications).unwrap();
         route.agents = roster.clone();
-        assert!(roster.iter().any(|a| a.name == "fructly-chat" && a.role == SEAT_ROLE));
-        assert_eq!(charter(&route, "fructly-chat").unwrap().text, "Reports for fructly.");
+        assert!(roster.iter().any(|a| a.name == "reports-chat" && a.role == SEAT_ROLE));
+        assert_eq!(charter(&route, "reports-chat").unwrap().text, "Reports for the chat session.");
         assert!(charter(&route, "worker-a").is_none(), "a worker has no seat charter");
 
         let mut order = Order {
             id: "o-report".into(),
             project_id: "alpha".into(),
-            issued_by: "fructly-chat".into(),
+            issued_by: "reports-chat".into(),
             assigned_to: None,
             created_at: Utc::now(),
             payload: serde_json::json!({ "task": "report: the thing broke" }),
@@ -246,24 +246,24 @@ mod tests {
 
         // The worker never sees it, and neither does a worker named for the machine segment.
         assert!(crate::work_for(&route, "worker-a").unwrap().is_empty());
-        assert!(crate::work_for(&route, "ichabod-fructly-chat").unwrap().is_empty());
+        assert!(crate::work_for(&route, "other-worker").unwrap().is_empty());
         // An order addressed to the seat is the seat's too.
         let mut addressed = order.clone();
         addressed.id = "o-to-seat".into();
         addressed.issued_by = "worker-a".into();
-        addressed.assigned_to = Some("fructly-chat".into());
+        addressed.assigned_to = Some("reports-chat".into());
         addressed.signature = None;
         worker.sign_order(&mut addressed);
         crate::issue_order(&route, &addressed).unwrap();
         assert!(crate::work_for(&route, "worker-a").unwrap().is_empty());
 
         // The seat sees both, claims its report and submits it.
-        let mine = crate::work_for(&route, "fructly-chat").unwrap();
+        let mine = crate::work_for(&route, "reports-chat").unwrap();
         assert_eq!(mine.len(), 2);
-        crate::claim_order(&route, "o-report", "fructly-chat").unwrap();
+        crate::claim_order(&route, "o-report", "reports-chat").unwrap();
         let mut result = TaskResult {
             order_id: "o-report".into(),
-            agent: "fructly-chat".into(),
+            agent: "reports-chat".into(),
             revision: 1,
             submitted_at: Utc::now(),
             payload: serde_json::json!({ "text": "done" }),

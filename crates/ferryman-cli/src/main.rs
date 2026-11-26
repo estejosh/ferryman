@@ -6946,7 +6946,7 @@ fn access_route(project: &str) -> Result<ferryman_channel::ProjectRoute> {
 enum SeatCommand {
     /// Make a seat for a chat session. Until the master approves it, it is a Worker.
     Create {
-        /// The seat's name, e.g. fructly-chat.
+        /// The seat's name, e.g. reports-chat.
         #[arg(value_parser = agent_name)]
         alias: String,
         /// The project id filed in the ferry root.
