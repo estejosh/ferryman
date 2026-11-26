@@ -214,6 +214,17 @@ fn join_lists_a_26th_project_too_and_never_cuts_silently() {
 }
 
 #[test]
+fn a_trimmed_list_reply_says_how_many_it_left_out() {
+    let items: Vec<Value> = (0..25).map(|i| json!({ "id": i })).collect();
+    let reply = mcp_agent::Reply::new("many".to_string(), json!({ "orders": items }));
+    let out = mcp_agent::finish(reply, "ferry_orders");
+    let data = &out["structuredContent"];
+    assert_eq!(data["orders"].as_array().unwrap().len(), mcp_agent::MAX_ITEMS);
+    assert_eq!(data["truncated"], true);
+    assert_eq!(data["left_out"], 25 - mcp_agent::MAX_ITEMS);
+}
+
+#[test]
 fn the_zero_config_agent_runs_the_whole_loop_to_awaiting_review() {
     let root = root(25);
     let route = &root.routes[3];
