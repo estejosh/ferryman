@@ -161,13 +161,14 @@ fn order_ids(list: &Value) -> Vec<String> {
 }
 
 #[test]
-fn a_fresh_machine_starts_with_no_flags_and_is_seated_as_a_worker_in_25_projects_paged() {
+fn a_fresh_machine_starts_with_no_flags_and_is_seated_as_a_worker_in_every_project() {
     let root = root(25);
     let mut server = root.server();
     let init = initialize(&mut server, "codex");
     assert_eq!(init["result"]["instructions"], mcp_agent::INSTRUCTIONS);
     let me = mcp_agent::app_name(Some("codex"));
 
+    // The join list names every project on one page, and says so when it cannot.
     let first = tool(&mut server, "ferry_join", json!({}));
     let page1 = ok(&first).clone();
     assert_eq!(page1["granted"], true);
@@ -176,24 +177,14 @@ fn a_fresh_machine_starts_with_no_flags_and_is_seated_as_a_worker_in_25_projects
     assert_eq!(page1["total"], 25);
     assert!(page1["can"]["worker"].as_str().unwrap().contains("claim"));
     assert_eq!(page1["guide"], mcp_agent::INSTRUCTIONS);
-    // Paged, never silent: what is not here is counted and has a cursor.
-    let shown = page1["shown"].as_u64().unwrap() as usize;
-    assert_eq!(ids(&page1).len(), shown);
-    assert!((1..25).contains(&shown));
-    assert_eq!(page1["hidden"], 25 - shown as u64);
+    assert_eq!(ids(&page1).len(), 25, "all 25 projects are listed");
+    assert_eq!(page1["shown"], 25);
+    assert!(page1.get("hidden").is_none() || page1["hidden"] == 0);
+    assert!(page1.get("left_out").is_none(), "nothing was cut");
     let mut seen = ids(&page1);
-    let mut next = page1["next"].as_str().unwrap().to_string();
-    assert!(next.starts_with('o'));
-    while next.starts_with('o') {
-        let page = tool(&mut server, "ferry_join", json!({ "since": next }));
-        let page = ok(&page).clone();
-        assert!(page.get("guide").is_none(), "the guide goes out once");
-        seen.extend(ids(&page));
-        next = page["next"].as_str().unwrap().to_string();
-    }
     seen.sort();
     seen.dedup();
-    assert_eq!(seen.len(), 25, "every project is on some page");
+    assert_eq!(seen.len(), 25);
 
     // The roster says what it is, and the level follows from it, in every project.
     for route in &root.routes {
@@ -209,6 +200,17 @@ fn a_fresh_machine_starts_with_no_flags_and_is_seated_as_a_worker_in_25_projects
     let help = tool(&mut server, "ferry_help", json!({}));
     assert_eq!(ok(&help)["guide"], mcp_agent::INSTRUCTIONS);
     assert_eq!(ok(&help)["levels"]["worker"], 25);
+}
+
+#[test]
+fn join_lists_a_26th_project_too_and_never_cuts_silently() {
+    let root = root(26);
+    let mut server = root.server();
+    initialize(&mut server, "codex");
+    let joined = tool(&mut server, "ferry_join", json!({}));
+    assert_eq!(ok(&joined)["total"], 26);
+    assert_eq!(ids(ok(&joined)).len(), 26);
+    assert!(ok(&joined).get("left_out").is_none());
 }
 
 #[test]

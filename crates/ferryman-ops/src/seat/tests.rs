@@ -364,3 +364,33 @@ fn seat_config_is_read_validated_and_edited_without_touching_the_rest() {
     assert!(!rootconfig::set_seat(&root, "wisp", false).unwrap());
     assert!(rootconfig::set_seat(&root, "../x", true).is_err());
 }
+
+#[test]
+fn a_project_attached_later_gets_the_served_identity_and_status_shows_the_gap() {
+    let (dir, root) = setup();
+    project(dir.path(), &root, "alpha");
+    rootconfig::set_seat(&root, "claude-ai-josh", true).unwrap();
+    connector().seat_in(&store()).unwrap();
+    // Served but never seated: the status names it.
+    assert_eq!(
+        unseated(&root),
+        vec![("alpha".to_owned(), "claude-ai-josh".to_owned())]
+    );
+    let line = seat_served(&root).unwrap();
+    assert!(line.contains("seated 'claude-ai-josh' in alpha"), "{line}");
+    assert!(unseated(&root).is_empty());
+    // A project attached after that is seated (and only it is new), and status is clean again.
+    project(dir.path(), &root, "beta");
+    assert_eq!(
+        unseated(&root),
+        vec![("beta".to_owned(), "claude-ai-josh".to_owned())]
+    );
+    let line = seat_served(&root).unwrap();
+    assert!(
+        line.contains("in beta") && !line.contains("in alpha"),
+        "{line}"
+    );
+    assert!(unseated(&root).is_empty());
+    // Nothing new the next time, so nothing is said.
+    assert!(seat_served(&root).is_none());
+}

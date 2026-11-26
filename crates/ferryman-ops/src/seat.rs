@@ -267,3 +267,61 @@ pub fn seat_configured(root: &Root, routes: &[&ProjectRoute]) -> Vec<Seat> {
 
 #[cfg(test)]
 mod tests;
+
+/// Seat the served identities (`[seat] agents`, the ones MCP apps use on this machine) in
+/// every attached project the root files, as a project is attached, adopted or enabled here.
+/// Returns one line for the person who ran the command, or `None` when nothing was seated.
+#[must_use]
+pub fn seat_served(root: &Root) -> Option<String> {
+    let routes: Vec<ProjectRoute> = root
+        .read()
+        .projects
+        .iter()
+        .filter(|entry| !entry.is_archived())
+        .filter_map(|entry| entry.route(root).ok())
+        .filter(|(_, attached)| *attached)
+        .map(|(route, _)| route)
+        .collect();
+    let refs: Vec<&ProjectRoute> = routes.iter().collect();
+    let lines: Vec<String> = seat_configured(root, &refs)
+        .iter()
+        .filter_map(Seat::line)
+        .collect();
+    (!lines.is_empty()).then(|| format!("served MCP identities: {}", lines.join("; ")))
+}
+
+/// `(project, name)` for each project this machine serves where a name in `[seat] agents`
+/// it holds a key for is not seated yet (`ferry mcp status`). Names with no key here are not
+/// listed: they belong to another machine.
+#[must_use]
+pub fn unseated(root: &Root) -> Vec<(String, String)> {
+    let names = RootConfig::load(root).seat_agents;
+    let mut out = Vec::new();
+    for entry in root.read().projects.iter().filter(|e| !e.is_archived()) {
+        let Ok((route, _)) = entry.route(root) else {
+            continue;
+        };
+        for name in &names {
+            let Ok(Some(identity)) = held(root, name) else {
+                continue;
+            };
+            if !seated_in(&route, &identity) {
+                out.push((route.project_id.clone(), name.clone()));
+            }
+        }
+    }
+    out
+}
+
+/// Held here and on the project's roster under the same key.
+fn seated_in(route: &ProjectRoute, identity: &AgentIdentity) -> bool {
+    let key = identity.public_key_hex();
+    let held_here = AgentIdentity::load_existing(identity.name(), &route.attachment)
+        .ok()
+        .flatten()
+        .is_some_and(|held| held.public_key_hex() == key);
+    let on_roster = listed_here(route, identity.name())
+        .and_then(|agent| agent.public_key)
+        .is_some_and(|listed| listed == key);
+    held_here && on_roster
+}
