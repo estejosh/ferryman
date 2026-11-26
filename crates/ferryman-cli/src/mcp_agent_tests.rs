@@ -1333,6 +1333,72 @@ fn join_says_who_you_are_and_who_is_primary_and_never_seats_a_stranger() {
     // And it learns nothing about the channel.
     assert!(ok(&joined).get("primary").is_none());
 }
+#[test]
+fn a_review_of_my_order_comes_back_first_on_my_next_join() {
+    let w = world();
+    take_as(&w, OLD_PRIMARY);
+    issue(&w, "o-w", "something");
+    let worker = agent(&w, WORKER);
+    let member = agent(&w, MEMBER);
+    // The first look only sets the baseline: nothing is old yet.
+    assert!(
+        ok(&call(&worker, "ferry_join", json!({})))
+            .get("digest")
+            .is_none()
+    );
+    ok(&call(
+        &worker,
+        "ferry_orders",
+        json!({ "action": "claim", "id": "o-w" }),
+    ));
+    ok(&call(
+        &worker,
+        "ferry_orders",
+        json!({ "action": "submit", "id": "o-w", "ref": "abc123", "note": "done" }),
+    ));
+    std::thread::sleep(std::time::Duration::from_millis(10));
+    ok(&call(
+        &member,
+        "ferry_orders",
+        json!({ "action": "review", "id": "o-w", "verdict": "changes", "notes": "add the test" }),
+    ));
+
+    let joined = call(&worker, "ferry_join", json!({}));
+    let data = ok(&joined);
+    assert_eq!(data["digest"]["reviews"][0]["order"], "o-w", "{joined}");
+    assert_eq!(data["digest"]["reviews"][0]["notes"], "add the test");
+    assert!(
+        joined["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("Since you last looked (reviews 1)"),
+        "{joined}"
+    );
+    // Shown once: the next join has nothing new.
+    assert!(
+        ok(&call(&worker, "ferry_join", json!({})))
+            .get("digest")
+            .is_none()
+    );
+}
+
+#[test]
+fn directive_sections_read_the_operator_file_newest_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("DIRECTIVES.md");
+    std::fs::write(
+        &path,
+        "# x\n## What changed\n### Version 21 (2026-11-26)\n- a\n### Version 20 (2026-11-25)\n- b\n",
+    )
+    .unwrap();
+    let versions: Vec<u64> = directive_sections(Some(&path))
+        .into_iter()
+        .map(|(n, _)| n)
+        .collect();
+    assert_eq!(versions, vec![21, 20]);
+    assert!(directive_sections(None).is_empty());
+}
+
 // -- the server ------------------------------------------------------------------------------------
 
 fn rpc(server: &mut Server, line: &Value) -> Value {
