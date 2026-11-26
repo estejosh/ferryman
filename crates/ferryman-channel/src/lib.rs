@@ -70,6 +70,7 @@ pub mod receipts;
 pub mod release;
 pub mod router;
 pub mod secrets;
+pub mod seat;
 pub mod seed;
 pub mod skills;
 pub mod source;
@@ -2115,6 +2116,8 @@ pub fn work_for(route: &ProjectRoute, agent: &str) -> Result<Vec<Task>> {
 /// directory twice to answer both would double the cost of a pass for nothing.
 pub fn work_among(route: &ProjectRoute, agent: &str, tasks: Vec<Task>) -> Result<Vec<Task>> {
     let mut out = Vec::new();
+    let seats = seat::names(route);
+    let me = canonical_agent_name(agent);
     for task in tasks {
         // The same trust boundary the loop enforces before it acts. This was missing
         // here, and the gap had a name: `ferry agent run --dry-run` printed
@@ -2136,10 +2139,18 @@ pub fn work_among(route: &ProjectRoute, agent: &str, tasks: Vec<Task>) -> Result
         }
         match task.state() {
             TaskState::Open | TaskState::Offered { .. } => {
-                if task
-                    .assignee()
-                    .is_none_or(|assignee| addressed_to(assignee, agent))
-                {
+                // A seat's own orders (addressed to it, or filed by it unaddressed) are
+                // offered to that seat alone, and a seat is offered nothing else.
+                let eligible = match seat::held_for_seat(&task.order, task.assignee(), &seats) {
+                    Some(seat) => seat == me,
+                    None => {
+                        !seats.contains(&me)
+                            && task
+                                .assignee()
+                                .is_none_or(|assignee| addressed_to(assignee, agent))
+                    }
+                };
+                if eligible {
                     out.push(task);
                 }
             }
