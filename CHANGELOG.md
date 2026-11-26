@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+Plumbing health. `[health]` in `ferry.toml` names services that must be up, scheduled jobs that must have run within a gap, and mounts that must be present; the worker checks them every minute and tells the operator once when one fails and once when it recovers. A mount's optional `heal` command runs first, and `ferry health heal` runs the same step for wrapper scripts before a container job. `ferry health` shows every check (docs/HEALTH.md).
+
 ## v0.6.4 - 2026-11-22
 
 Ferryman has Josh's logo: a ferryman poling a flat boat with a gold lantern at the bow, on a navy tile. Josh's sheet is the master copy (`assets/brand/source`); `assets/brand/build.py` cuts, traces and renders every SVG, PNG, ICO and ICNS from it under the old file names, so the tray, README and docs pick it up unchanged. The dashboard has a favicon.

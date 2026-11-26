@@ -30,6 +30,7 @@ pub mod fleethome;
 pub mod governor;
 pub mod gpu;
 pub mod grade;
+pub mod health;
 pub mod heavy;
 pub mod identity;
 pub mod improve;
