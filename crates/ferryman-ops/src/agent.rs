@@ -3094,7 +3094,13 @@ pub async fn work_once(
     let mut batch: Vec<Task> = Vec::new();
     // How many may be claimed ahead of running: what the config allows, but one when the
     // orders would have to share a checkout.
-    let width = effective_parallel(route, config);
+    let (width, memory_cut) = crate::governor::parallel_width(
+        effective_parallel(route, config),
+        crate::governor::available_memory_mb(),
+    );
+    if let Some(why) = memory_cut {
+        report.info(&format!("  {why}"));
+    }
     // An error while collecting a batch must not strand the orders already claimed for it:
     // they are run (and so completed or failed in the ordinary way) before the error goes
     // on, and the one being claimed when it happened is let go of.

@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+A slow machine can say why and answer in time. `ferry find <text>` searches the ferry root without walking build or cache folders (`target/`, `node_modules/`), stops at 1.5 seconds and says so, and never follows a symlink. The worker caps the orders it runs at once by free memory as well as by `max_parallel` (2048 MB each), and logs when that cut applies. `ferry machine why-slow` names the busy CPU, the tight memory and the duplicated programs that make a machine slow, and changes nothing (docs/MACHINE_SLOW.md).
+
 ## v0.6.4 - 2026-11-22
 
 Ferryman has Josh's logo: a ferryman poling a flat boat with a gold lantern at the bow, on a navy tile. Josh's sheet is the master copy (`assets/brand/source`); `assets/brand/build.py` cuts, traces and renders every SVG, PNG, ICO and ICNS from it under the old file names, so the tray, README and docs pick it up unchanged. The dashboard has a favicon.

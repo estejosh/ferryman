@@ -762,6 +762,20 @@ enum Command {
         #[command(subcommand)]
         command: RootCommand,
     },
+    /// Search the ferry root for a file name or for text in small files. Skips build and
+    /// cache folders (target/, node_modules/), and stops at a time budget and says so.
+    Find {
+        /// Part of a file name, or text inside a file. Case does not matter.
+        text: String,
+        /// Most hits to print.
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+    },
+    /// This machine: what is slow and why. Changes and stops nothing.
+    Machine {
+        #[command(subcommand)]
+        command: MachineCommand,
+    },
     /// Bring this install up to the latest published release.
     ///
     /// Replaces the binary on disk and never a running process: a worker in the
@@ -5237,6 +5251,8 @@ async fn run(cli: Cli) -> Result<()> {
         } => loadmem(workspace, project, agent, list_agents, record)?,
         Command::Update { check } => update_command(check).await?,
         Command::Root { command } => root_command(command)?,
+        Command::Find { text, limit } => find_command(&text, limit)?,
+        Command::Machine { command } => machine_command(command)?,
         Command::Repos { command } => fleetsetup::repos_command(command)?,
         Command::Fleet { command } => fleetsetup::fleet_command(command)?,
         Command::Where(args) => fleethome::where_command(&args)?,
@@ -13732,6 +13748,63 @@ async fn update_command(check: bool) -> Result<()> {
 }
 
 /// `ferry root` - the one place, and what is filed in it.
+/// `ferry find`: a bounded search over the ferry root, see `ferryman_ops::find`.
+fn find_command(text: &str, limit: usize) -> Result<()> {
+    use ferryman_ops::find::{DEFAULT_BUDGET, search};
+    let root = ferryman_channel::ferry::find_root()
+        .context("no ferry root found; 'ferry root show' says where it looks")?;
+    if text.trim().is_empty() {
+        bail!("give something to find");
+    }
+    let outcome = search(&root.path, text, limit, DEFAULT_BUDGET);
+    for hit in &outcome.hits {
+        match hit.line {
+            Some(line) => println!("{}:{line}: {}", hit.path.display(), hit.text),
+            None => println!("{}", hit.path.display()),
+        }
+    }
+    if outcome.hits.is_empty() {
+        println!("no match for '{text}' under {}", root.path.display());
+    }
+    if outcome.stopped_early {
+        println!(
+            "stopped at the time budget or the limit of {limit}; narrow the text or raise --limit"
+        );
+    }
+    Ok(())
+}
+
+/// `ferry machine`: this machine's health. Changes nothing.
+#[derive(Subcommand, Clone)]
+enum MachineCommand {
+    /// Name what is making this machine slow: busy CPU, tight memory, duplicate programs.
+    WhySlow,
+}
+
+fn machine_command(command: MachineCommand) -> Result<()> {
+    match command {
+        MachineCommand::WhySlow => {
+            let snap = ferryman_ops::why_slow::snapshot();
+            println!(
+                "CPU {:.0}% busy, memory {} of {} MB in use, {} processes",
+                snap.cpu_percent,
+                snap.used_mb,
+                snap.total_mb,
+                snap.procs.len()
+            );
+            let causes = ferryman_ops::why_slow::causes(&snap);
+            if causes.is_empty() {
+                println!("nothing stands out: CPU, memory and process counts are in range");
+            }
+            for cause in &causes {
+                println!("- {cause}");
+            }
+            println!("nothing was changed or stopped");
+            Ok(())
+        }
+    }
+}
+
 fn root_command(command: RootCommand) -> Result<()> {
     use ferryman_channel::ferry;
     match command {
