@@ -6229,6 +6229,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn three_orders_show_fo_numbers_in_the_dashboard_and_in_the_cli_labels() {
+        let dir = tempfile::tempdir().unwrap();
+        let route = Arc::new(test_route(dir.path()));
+        let josh = ferryman_channel::AgentIdentity::from_seed("josh", [7u8; 32]);
+        let file = ferryman_channel::register::path(&route);
+        let ids = ["task-a", "task-b", "task-c"];
+        for id in ids {
+            ferryman_channel::issue_order(&route, &order(id)).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            ferryman_channel::register::take_at(
+                &file,
+                &josh,
+                ferryman_channel::register::Kind::Order,
+                id,
+                "t",
+            )
+            .unwrap();
+        }
+        let state = state(&route, false);
+        let app = router(state.clone());
+        let token = signed_in(&app, &state).await;
+        // Dashboard JSON: the list carries the numbers (`id` stays for machines).
+        let tasks = get_json(&app, "/api/tasks", Some(&token)).await;
+        let mut dashboard: Vec<String> = tasks
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["number"].as_str().unwrap().to_string())
+            .collect();
+        dashboard.sort();
+        assert_eq!(dashboard, ["FO1", "FO2", "FO3"]);
+        // CLI print sites label the same orders the same way.
+        let labels: Vec<String> = ids
+            .iter()
+            .map(|id| ferryman_channel::register::label(&route, id))
+            .collect();
+        assert_eq!(labels, ["FO1", "FO2", "FO3"]);
+        // A number that is not issued yet says so rather than showing the id.
+        ferryman_channel::issue_order(&route, &order("task-d")).unwrap();
+        assert_eq!(
+            ferryman_channel::register::label(&route, "task-d"),
+            "number pending"
+        );
+    }
+
+    #[tokio::test]
     async fn api_tasks_lists_channel_tasks() {
         let dir = tempfile::tempdir().unwrap();
         let route = Arc::new(test_route(dir.path()));

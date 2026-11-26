@@ -12520,8 +12520,9 @@ fn channel(command: Channel) -> Result<()> {
                 Some(&order),
             )?;
             println!(
-                "interrupt {} on {order} -> {}",
+                "interrupt {} on {} -> {}",
                 interrupt.action.as_str(),
+                ferryman_channel::register::label(&route, &order),
                 path.display()
             );
         }
@@ -12625,10 +12626,11 @@ fn channel(command: Channel) -> Result<()> {
             let agent = ferryman_ops::identity::resolve(agent, &route.attachment)?;
             ferryman_channel::claim_order(&route, &id, &agent)?;
             let task = ferryman_channel::read_task(&route, &id)?;
+            let label = ferryman_channel::register::label(&route, &id);
             match task.holder() {
-                Some(holder) if holder == agent => println!("{agent} holds {id}"),
+                Some(holder) if holder == agent => println!("{agent} holds {label}"),
                 Some(holder) => println!(
-                    "{holder} holds {id} - claimed first. Backing off costs seconds, not correctness."
+                    "{holder} holds {label} - claimed first. Backing off costs seconds, not correctness."
                 ),
                 None => println!("claim recorded; no holder yet"),
             }
@@ -12681,7 +12683,8 @@ fn channel(command: Channel) -> Result<()> {
             let signed = submission.signature.is_some();
             let path = ferryman_channel::submit_result(&route, &submission)?;
             println!(
-                "submitted revision {revision} of {id} -> {}",
+                "submitted revision {revision} of {} -> {}",
+                ferryman_channel::register::label(&route, &id),
                 path.display()
             );
             if signed {
@@ -12744,10 +12747,11 @@ fn channel(command: Channel) -> Result<()> {
                 identity.sign_review(&mut verdict);
             }
             ferryman_channel::submit_review(&route, &verdict)?;
+            let label = ferryman_channel::register::label(&route, &id);
             if accept {
-                println!("accepted revision {revision} of {id}");
+                println!("accepted revision {revision} of {label}");
             } else {
-                println!("sent {id} back for revision {}", revision + 1);
+                println!("sent {label} back for revision {}", revision + 1);
                 println!("  {}", notes.unwrap_or_default());
             }
         }

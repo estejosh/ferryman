@@ -577,6 +577,14 @@ pub fn number_question(route: &ProjectRoute, id: &str, text: &str) -> Option<Rec
     number_item(route, Kind::Communication, id, &first_line(text))
 }
 
+/// What a person reads for an order: its number (`FO12`), or `number pending`. Never the long id.
+pub fn label(route: &ProjectRoute, order_id: &str) -> String {
+    read(route)
+        .ok()
+        .and_then(|records| order_token(&records, order_id))
+        .unwrap_or_else(|| "number pending".to_owned())
+}
+
 /// Number every order in the channel that is not numbered yet, in creation order, and serve
 /// what other members asked for.
 ///
