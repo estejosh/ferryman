@@ -271,6 +271,13 @@ Pass `--agent` with the name you enabled under. Omit it and the order is signed 
 machine name, which the roster will not recognise, and every reader will report
 `UnknownSigner`.
 
+`--to` takes an agent name or a machine name. A machine resolves to the agent whose worker
+serves this project there, read from the signed presence records; the command prints that
+agent, and the order is signed to it. With no such worker the order is refused before
+anything is written, and the message says why: no worker running there (its last report is
+stale), or nothing from that machine at all (repository not attached, or channel not
+carried there). `ferry_orders create` does the same.
+
 Addressed orders (`--to`) have nothing to race over. Open ones are settled by oldest
 claim, computed identically on every machine, so nobody has to be the authority.
 

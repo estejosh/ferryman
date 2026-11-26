@@ -1908,7 +1908,7 @@ impl Agent {
                 "task is at most 3000 characters; put the long brief in the work repo and name the file",
             ));
         }
-        let to = match arg_str(args, "to") {
+        let recipient = match arg_str(args, "to") {
             None => None,
             Some(who) if matches!(who.to_ascii_lowercase().as_str(), "open" | "anyone" | "all") => {
                 None
@@ -1919,19 +1919,14 @@ impl Agent {
                         "to is an agent or machine name: letters, digits, '.', '-' and '_'",
                     ));
                 }
-                let known = self
-                    .route()
-                    .agents
-                    .iter()
-                    .any(|a| ferryman_channel::addressed_to(who, &a.name));
-                if !known {
-                    return Err(bad(format!(
-                        "nobody called '{who}' is on this project. ferry_join shows who is alive; leave to out for an order open to anyone"
-                    )));
-                }
-                Some(who.to_ascii_lowercase())
+                Some(
+                    ferryman_channel::recipient::resolve(route, who, Utc::now()).map_err(|e| {
+                        bad(format!("{e}. leave to out for an order open to anyone"))
+                    })?,
+                )
             }
         };
+        let to = recipient.as_ref().map(|r| r.agent.clone());
         let kind = match arg_str(args, "kind") {
             Some(kind) => Some(
                 serde_json::from_value::<ferryman_channel::work::WorkKind>(json!(
@@ -2012,8 +2007,14 @@ impl Agent {
         Ok(Reply::new(
             format!(
                 "created {id}, {}",
-                match &to {
-                    Some(who) => format!("addressed to {who}"),
+                match &recipient {
+                    Some(r) => match &r.machine {
+                        Some(machine) => format!(
+                            "addressed to {}, the worker serving this project on {machine}",
+                            r.agent
+                        ),
+                        None => format!("addressed to {}", r.agent),
+                    },
                     None => "open to anyone".to_string(),
                 }
             ),

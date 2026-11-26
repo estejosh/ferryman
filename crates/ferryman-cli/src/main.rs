@@ -12087,6 +12087,11 @@ fn channel(command: Channel) -> Result<()> {
         } => {
             let route = here(workspace)?;
             let issuer = ferryman_ops::identity::resolve(agent, &route.attachment)?;
+            // Before anything is staged or signed: a refusal leaves nothing behind.
+            let recipient = to
+                .as_deref()
+                .map(|name| ferryman_channel::recipient::resolve(&route, name, chrono::Utc::now()))
+                .transpose()?;
             let needs = Some(ferryman_channel::work::ExplicitNeeds {
                 modalities: needs,
                 kind,
@@ -12148,7 +12153,7 @@ fn channel(command: Channel) -> Result<()> {
                 id: id.clone(),
                 project_id: route.project_id.clone(),
                 issued_by: issuer.clone(),
-                assigned_to: to,
+                assigned_to: recipient.as_ref().map(|r| r.agent.clone()),
                 created_at: chrono::Utc::now(),
                 payload,
                 requires_review,
@@ -12221,6 +12226,15 @@ fn channel(command: Channel) -> Result<()> {
                 );
             }
             println!("issued {id} -> {}", path.display());
+            if let Some(recipient) = &recipient {
+                match &recipient.machine {
+                    Some(machine) => println!(
+                        "  to {}, the worker serving this project on {machine}",
+                        recipient.agent
+                    ),
+                    None => println!("  to {}", recipient.agent),
+                }
+            }
             for file in &attached {
                 println!(
                     "  file: {} ({} bytes, sha256 {}){}",
