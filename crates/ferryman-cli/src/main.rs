@@ -3013,6 +3013,10 @@ enum WorkCommand {
         /// The git checkout holding the work. Defaults to where you are.
         #[arg(long)]
         workspace: Option<PathBuf>,
+        /// Sign as this agent instead of the one configured here, for example
+        /// `ichabod-beastly-swarm`. Its key must already be in the project's keys.
+        #[arg(long, value_parser = agent_name)]
+        agent: Option<String>,
     },
     /// The hand-ins in the work folder: waiting, accepted or rejected, and whether each
     /// signature checks out.
@@ -9993,10 +9997,11 @@ fn work_command(command: WorkCommand) -> Result<()> {
             order,
             base,
             workspace,
+            agent,
         } => {
             let checkout = here(workspace)?;
             let route = ferryman_channel::route_for(&checkout)?;
-            let agent = ferryman_ops::identity::resolve(None, &route.attachment)?;
+            let agent = ferryman_ops::identity::resolve(agent, &route.attachment)?;
             let identity = signing_identity(&route, &agent)?;
             // Best effort: the folder syncing is the worker loop's job, but a hand-in made
             // by hand should not depend on the loop having run.
@@ -15492,12 +15497,13 @@ mod tests {
 
         let hand_in = super::Cli::try_parse_from([
             "ferry", "work", "hand-in", "--order", "t-api", "--base", "abc123",
+            "--agent", "ichabod-beastly-swarm",
         ])
         .unwrap();
         assert!(matches!(
             hand_in.command,
             super::Command::Work {
-                command: super::WorkCommand::HandIn { base: Some(_), .. }
+                command: super::WorkCommand::HandIn { base: Some(_), agent: Some(_), .. }
             }
         ));
         assert!(
