@@ -73,6 +73,7 @@ pub mod secrets;
 pub mod seed;
 pub mod skills;
 pub mod source;
+pub mod stuck;
 pub mod suggestions;
 pub mod syncscope;
 pub mod tamper;

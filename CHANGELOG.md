@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+An order nobody can claim never goes silent. A worker watches the unclaimed orders on every pass (no model): one still unclaimed after `stuck_after_secs` (default 7200; urgent orders after a quarter of it) is checked, in order, for a retired or unknown addressee, no live worker serving the project on its machine, no transport from that machine, no repository here, and no engine here. Every failing check is named. The issuer gets one message in the channel saying what failed and what to do, and the operator one notice; nothing repeats until the failing checks change. An order to a retired identity is re-offered by the master to the live worker serving the project on that machine. Checks that cannot be seen from this machine (a repository or an engine elsewhere) are not counted as failures (`ferryman_channel::stuck`).
+
 ## v0.6.4 - 2026-11-22
 
 Ferryman has Josh's logo: a ferryman poling a flat boat with a gold lantern at the bow, on a navy tile. Josh's sheet is the master copy (`assets/brand/source`); `assets/brand/build.py` cuts, traces and renders every SVG, PNG, ICO and ICNS from it under the old file names, so the tray, README and docs pick it up unchanged. The dashboard has a favicon.
