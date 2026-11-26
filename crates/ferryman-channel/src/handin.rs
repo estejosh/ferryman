@@ -252,6 +252,16 @@ pub fn default_base(repo: &Path, head: &str) -> Result<String> {
         .with_context(|| format!("find where {head} left {start}; pass --base"))
 }
 
+/// Whether `repo` is the repository's main checkout, not a linked worktree. A hand-in cuts
+/// `HEAD` of the checkout it runs in, so from the shared checkout it would cut whatever
+/// branch that checkout is on, not the work.
+#[must_use]
+pub fn is_main_checkout(repo: &Path) -> bool {
+    let git_dir = git_text(repo, &["rev-parse", "--path-format=absolute", "--git-dir"]);
+    let common = git_text(repo, &["rev-parse", "--path-format=absolute", "--git-common-dir"]);
+    matches!((git_dir, common), (Ok(dir), Ok(common)) if dir == common)
+}
+
 /// The branch a checkout is on, or `HEAD` when it is detached.
 #[must_use]
 pub fn branch_of(repo: &Path) -> String {

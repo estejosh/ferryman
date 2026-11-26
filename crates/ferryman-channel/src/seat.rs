@@ -27,6 +27,11 @@ pub struct Charter {
     pub seat: String,
     pub project: String,
     pub text: String,
+    /// May the seat hand an order to another name (`to`)? Off unless the master or the
+    /// operator said so at `create`: a seat files its own reports and asks, and a charter
+    /// written before this field existed reads as off.
+    #[serde(default)]
+    pub may_assign: bool,
 }
 
 fn charter_path(route: &ProjectRoute, seat: &str) -> std::path::PathBuf {
@@ -37,11 +42,17 @@ fn charter_path(route: &ProjectRoute, seat: &str) -> std::path::PathBuf {
 }
 
 /// Make the seat: key, roster entry, charter. Idempotent for the same key; refuses a name
-/// another key already holds (first key wins) and the master's own name.
+/// another key already holds (first key wins) and the master's own name. An existing
+/// charter is kept as it is.
 ///
 /// # Errors
 /// The alias is not path-safe, it is the master, or the roster holds a different key for it.
-pub fn create(route: &ProjectRoute, alias: &str, charter_text: &str) -> Result<AgentIdentity> {
+pub fn create(
+    route: &ProjectRoute,
+    alias: &str,
+    charter_text: &str,
+    may_assign: bool,
+) -> Result<AgentIdentity> {
     let name = canonical_agent_name(alias);
     if !crate::is_safe_component(&name) {
         bail!("a seat alias is letters, digits, '.', '-' and '_'");
@@ -81,6 +92,7 @@ pub fn create(route: &ProjectRoute, alias: &str, charter_text: &str) -> Result<A
             seat: name,
             project: route.project_id.clone(),
             text,
+            may_assign,
         };
         fs::write(&path, serde_json::to_vec_pretty(&charter)?)?;
     }
@@ -121,6 +133,30 @@ pub fn charter(route: &ProjectRoute, seat: &str) -> Option<Charter> {
     let charter: Charter =
         serde_json::from_slice(&fs::read(charter_path(route, seat)).ok()?).ok()?;
     (canonical_agent_name(&charter.seat) == canonical_agent_name(seat)).then_some(charter)
+}
+
+/// The charter check on filing. A seat may file an order for itself (a report, an ask) at
+/// any time. It may hand an order to another name only when its charter says `may_assign`;
+/// with no charter on disk it may not. Anything not filed by a seat is not this check's
+/// business.
+///
+/// # Errors
+/// The seat hands work to another name and its charter does not allow that.
+pub fn check_filing(route: &ProjectRoute, order: &Order) -> Result<()> {
+    let issuer = canonical_agent_name(&order.issued_by);
+    if !is_seat(route, &issuer) {
+        return Ok(());
+    }
+    let Some(to) = order.assigned_to.as_deref().map(canonical_agent_name) else {
+        return Ok(());
+    };
+    if to == issuer || charter(route, &issuer).is_some_and(|c| c.may_assign) {
+        return Ok(());
+    }
+    bail!(
+        "seat '{issuer}' may not hand work to '{to}': its charter does not allow it. A seat \
+         files its own reports and asks; make it with --may-assign to let it address others"
+    )
 }
 
 /// Whom an open order is for, among seats: `Some(seat)` when only that seat may take it.
@@ -179,7 +215,7 @@ mod tests {
             },
         )
         .unwrap();
-        let seat = create(&route, "fructly-chat", "Reports for fructly.").unwrap();
+        let seat = create(&route, "fructly-chat", "Reports for fructly.", false).unwrap();
         let roster = crate::read_agent_roster(&route.communications).unwrap();
         route.agents = roster.clone();
         assert!(roster.iter().any(|a| a.name == "fructly-chat" && a.role == SEAT_ROLE));
@@ -238,5 +274,51 @@ mod tests {
         crate::submit_result(&route, &result).unwrap();
         let task = crate::read_task(&route, "o-report").unwrap();
         assert!(matches!(task.state(), crate::TaskState::Done));
+    }
+
+    fn order(id: &str, issuer: &str, to: Option<&str>) -> Order {
+        Order {
+            id: id.into(),
+            project_id: "alpha".into(),
+            issued_by: issuer.into(),
+            assigned_to: to.map(Into::into),
+            created_at: Utc::now(),
+            payload: serde_json::json!({ "task": "x" }),
+            requires_review: false,
+            requires_approval: false,
+            depends_on: Vec::new(),
+            signed_by: None,
+            signature: None,
+            result_contract: None,
+            interface: None,
+            touches: Vec::new(),
+            needs: None,
+            allow_overlap: false,
+            priority: None,
+        }
+    }
+
+    /// What went wrong: a seat's charter was written but never checked. A seat may file its
+    /// own reports; it may hand work to another name only when its charter says so, and a
+    /// seat whose charter is missing may not.
+    #[test]
+    fn a_seat_hands_work_to_others_only_when_its_charter_allows_it() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::licensing::use_machine_state_dir_per_thread(dir.path().join("state"));
+        let mut route = route(dir.path());
+        create(&route, "reporter", "Reports.", false).unwrap();
+        create(&route, "planner", "Hands out work.", true).unwrap();
+        route.agents = crate::read_agent_roster(&route.communications).unwrap();
+
+        assert!(check_filing(&route, &order("o1", "reporter", None)).is_ok());
+        assert!(check_filing(&route, &order("o2", "reporter", Some("reporter"))).is_ok());
+        assert!(check_filing(&route, &order("o3", "reporter", Some("ichabod-beastly"))).is_err());
+        assert!(check_filing(&route, &order("o4", "planner", Some("ichabod-beastly"))).is_ok());
+        // A worker is not a seat: this check does not apply to it.
+        assert!(check_filing(&route, &order("o5", "ichabod-beastly", Some("reporter"))).is_ok());
+
+        // No charter on disk: fail closed.
+        fs::remove_file(charter_path(&route, "planner")).unwrap();
+        assert!(check_filing(&route, &order("o6", "planner", Some("ichabod-beastly"))).is_err());
     }
 }

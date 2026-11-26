@@ -1305,6 +1305,7 @@ impl Agent {
         });
         if let Some(charter) = ferryman_channel::seat::charter(&route, &self.me) {
             data["charter"] = json!(charter.text);
+            data["may_assign"] = json!(charter.may_assign);
         }
         if let Some(update) = self.update_field(&route) {
             data["update"] = update;

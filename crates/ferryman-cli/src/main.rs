@@ -6941,7 +6941,7 @@ fn access_route(project: &str) -> Result<ferryman_channel::ProjectRoute> {
     Ok(entry.route(&root)?.0)
 }
 
-/// `ferry access` - who may do what in a project.
+/// `ferry seat` - one identity, key and charter for one chat session on one project.
 #[derive(Subcommand, Clone)]
 enum SeatCommand {
     /// Make a seat for a chat session. Until the master approves it, it is a Worker.
@@ -6955,6 +6955,10 @@ enum SeatCommand {
         /// What the seat is for and may touch. Defaults to a plain reports-and-asks charter.
         #[arg(long, default_value = "")]
         charter: String,
+        /// Let the seat hand an order to another name (`--to`). Off by default: a seat files
+        /// its own reports and asks.
+        #[arg(long)]
+        may_assign: bool,
     },
     /// The master's one tap: make the seat a Member, so it may file orders.
     Approve {
@@ -6971,17 +6975,18 @@ fn seat_command(command: SeatCommand) -> Result<()> {
             alias,
             project,
             charter,
+            may_assign,
         } => {
             let route = access_route(&project)?;
-            let identity = ferryman_channel::seat::create(&route, &alias, &charter)?;
+            let identity =
+                ferryman_channel::seat::create(&route, &alias, &charter, may_assign)?;
             println!(
-                "seat {} made on {project} (key {}). It is a Worker until the master approves:                  ferry seat approve {} --project {project}
-                 Use it: ferry mcp serve --as {}, or --as {} on ferry channel order/claim/submit.",
-                identity.name(),
-                &identity.public_key_hex()[..12],
-                identity.name(),
-                identity.name(),
-                identity.name()
+                "seat {name} made on {project} (key {key}). It is a Worker until the master \
+                 approves: ferry seat approve {name} --project {project}\n\
+                 Use it: ferry mcp serve --as {name}, or --as {name} on ferry channel \
+                 order/claim/submit.",
+                name = identity.name(),
+                key = &identity.public_key_hex()[..12],
             );
         }
         SeatCommand::Approve { alias, project } => {
@@ -6998,6 +7003,7 @@ fn seat_command(command: SeatCommand) -> Result<()> {
     Ok(())
 }
 
+/// `ferry access` - who may do what in a project.
 fn access_command(command: AccessCommand) -> Result<()> {
     use ferryman_channel::access;
     match command {
@@ -10060,6 +10066,14 @@ fn work_command(command: WorkCommand) -> Result<()> {
             workspace,
         } => {
             let checkout = here(workspace)?;
+            if handin::is_main_checkout(&checkout) {
+                bail!(
+                    "{} is the shared checkout, on branch {}. A hand-in cuts the branch you \
+                     are on, so hand in from your own work worktree, not from here",
+                    checkout.display(),
+                    handin::branch_of(&checkout)
+                );
+            }
             let route = ferryman_channel::route_for(&checkout)?;
             let agent = ferryman_ops::identity::resolve(None, &route.attachment)?;
             let identity = signing_identity(&route, &agent)?;
