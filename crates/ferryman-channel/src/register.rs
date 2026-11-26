@@ -648,12 +648,34 @@ pub struct Rebuilt {
 }
 
 /// Which kind a ledger line is, if it is one a person is told about.
-fn ledger_kind(kind: &str) -> Option<Kind> {
+pub fn ledger_kind(kind: &str) -> Option<Kind> {
     match kind {
         "engine-fault" | "interrupt" | "incident" => Some(Kind::Incident),
         "grant" | "grant-renew" | "grant-revoke" | "decision" => Some(Kind::Decision),
         "release" => Some(Kind::Release),
         _ => None,
+    }
+}
+
+/// The reference a ledger line is numbered under: a hash of the line's identity, so the same
+/// line gets the same number whether it is numbered when written or by a later rebuild.
+pub fn ledger_reference(entry: &crate::ledger::LedgerEntry) -> String {
+    use sha2::{Digest, Sha256};
+    let key = hex::encode(Sha256::digest(format!(
+        "{}|{}|{}|{}",
+        entry.kind,
+        entry.actor,
+        entry.created_at.to_rfc3339(),
+        entry.summary
+    )));
+    format!("ledger:{}", &key[..16])
+}
+
+/// Number a ledger line as it is written, if it is a decision, incident or release (FD, FI, FV).
+/// Best effort: the ledger write never fails because numbering did.
+pub fn number_ledger_entry(route: &ProjectRoute, entry: &crate::ledger::LedgerEntry) {
+    if let Some(kind) = ledger_kind(&entry.kind) {
+        number_item(route, kind, &ledger_reference(entry), &clip(&entry.summary));
     }
 }
 
@@ -663,7 +685,6 @@ type Item = (DateTime<Utc>, Kind, String, String, bool);
 /// and ledger lines. Same channel, same numbers, however often it runs. Nothing is dropped:
 /// what cannot be verified is numbered and listed as unverified.
 pub fn rebuild(route: &ProjectRoute) -> Result<Rebuilt> {
-    use sha2::{Digest, Sha256};
     let mut items: Vec<Item> = Vec::new();
     let mut out = Rebuilt::default();
     for t in crate::list_tasks(route)? {
@@ -711,17 +732,10 @@ pub fn rebuild(route: &ProjectRoute) -> Result<Rebuilt> {
                 }
                 continue;
             };
-            let key = hex::encode(Sha256::digest(format!(
-                "{}|{}|{}|{}",
-                e.kind,
-                e.actor,
-                e.created_at.to_rfc3339(),
-                e.summary
-            )));
             items.push((
                 e.created_at,
                 kind,
-                format!("ledger:{}", &key[..16]),
+                ledger_reference(e),
                 clip(&e.summary),
                 log.intact,
             ));
@@ -1063,5 +1077,24 @@ mod tests {
         assert_eq!(first.unplaced.len(), 1, "{:?}", first.unplaced);
         rebuild(&route).unwrap();
         assert_eq!(read(&route).unwrap(), after_first);
+    }
+
+    #[test]
+    fn decisions_incidents_and_releases_are_numbered_as_they_are_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let (josh, route) = channel(dir.path(), true);
+        for (kind, summary) in [
+            ("grant", "access given"),
+            ("engine-fault", "engine down"),
+            ("release", "v1 out"),
+            ("review", "not a number"),
+        ] {
+            crate::ledger::append_ledger_entry(&route, &josh, kind, "josh", summary, None).unwrap();
+        }
+        let tokens: Vec<String> = read(&route).unwrap().iter().map(Record::token).collect();
+        assert_eq!(tokens, ["FD1", "FI1", "FV1"]);
+        // Rebuild finds the same lines under the same references: nothing new is numbered.
+        rebuild(&route).unwrap();
+        assert_eq!(read(&route).unwrap().len(), 3);
     }
 }
