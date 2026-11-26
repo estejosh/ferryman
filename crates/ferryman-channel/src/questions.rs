@@ -157,7 +157,33 @@ pub fn ask(
     };
     question.signature = identity.sign_bytes(question_payload(&question).as_bytes());
     crate::atomic_json(&path, &question)?;
+    // The operator reads a number, not an id. Best effort: a number that cannot be given now
+    // is asked for over the transport and arrives later.
+    let _ = crate::register::number_question(route, id, &question.text);
     Ok(true)
+}
+
+/// Every question on disk, verified or not, oldest first: the register numbers the unverified
+/// ones too and marks them. The flag says whether it verified.
+#[must_use]
+pub fn list_raw(route: &ProjectRoute) -> Vec<(Question, bool)> {
+    let Ok(entries) = fs::read_dir(dir(route)) else {
+        return Vec::new();
+    };
+    let mut out: Vec<(Question, bool)> = entries
+        .flatten()
+        .filter(|e| {
+            let n = e.file_name().to_string_lossy().into_owned();
+            n.ends_with(".json") && !n.ends_with(".answer.json") && !n.contains(".sync-conflict-")
+        })
+        .filter_map(|e| serde_json::from_slice::<Question>(&fs::read(e.path()).ok()?).ok())
+        .map(|q| {
+            let ok = question_holds(route, &q);
+            (q, ok)
+        })
+        .collect();
+    out.sort_by(|a, b| a.0.asked_at.cmp(&b.0.asked_at).then(a.0.id.cmp(&b.0.id)));
+    out
 }
 
 fn question_holds(route: &ProjectRoute, question: &Question) -> bool {

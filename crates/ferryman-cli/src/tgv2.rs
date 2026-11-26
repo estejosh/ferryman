@@ -2171,9 +2171,16 @@ impl Bridge {
                 } else {
                     1500
                 };
+                // The number leads, so the operator can answer "yes 12" by it.
+                let number = ferryman_channel::register::token_of(
+                    &route,
+                    ferryman_channel::register::Kind::Communication,
+                    &question.id,
+                )
+                .unwrap_or_else(|| "number pending".to_owned());
                 actions.push(send(
                     home,
-                    format!("{heading}\n\n{}", excerpt(&question.text, room)),
+                    format!("{number} - {heading}\n\n{}", excerpt(&question.text, room)),
                     buttons,
                 ));
             }
@@ -3422,6 +3429,41 @@ FO1 sent back."]
     }
 
     #[test]
+    fn three_orders_read_fo1_to_fo3_in_the_listing_and_in_telegram_and_never_by_id() {
+        use ferryman_channel::register::{self, Kind};
+        let dir = tempfile::tempdir().unwrap();
+        let (mut bridge, ferryman, _) = bridge(dir.path());
+        delegate(&ferryman, &["orders", "review"]);
+        assert!(bridge.tick(Utc::now()).is_empty());
+        let file = register::path(&ferryman);
+        for id in ["t-1", "t-2", "t-3"] {
+            awaiting_review(&ferryman, id);
+            register::take_at(&file, &josh(), Kind::Order, id, "work").unwrap();
+        }
+        // The CLI listing (`ferry channel tasks`) labels each order by its number.
+        let numbers = register::read(&ferryman).unwrap();
+        let listed: Vec<String> = ferryman_channel::list_tasks(&ferryman)
+            .unwrap()
+            .iter()
+            .map(|t| register::order_token(&numbers, &t.order.id).unwrap())
+            .collect();
+        assert_eq!(listed, ["FO1", "FO2", "FO3"]);
+        // The Telegram cards lead with the same numbers and carry no id.
+        let cards = texts(&bridge.tick(Utc::now()));
+        for n in ["FO1", "FO2", "FO3"] {
+            assert!(
+                cards.iter().any(|t| t.starts_with(&format!("{n} "))),
+                "{cards:?}"
+            );
+        }
+        assert!(
+            cards
+                .iter()
+                .all(|t| !t.contains("t-1") && !t.contains("t-3"))
+        );
+    }
+
+    #[test]
     fn verdict_text_parses_in_every_shape_and_plain_sentences_do_not() {
         let t = |s: &str| parse_verdicts(s).map(|v| v.len());
         assert_eq!(t("yes 12"), Some(1));
@@ -3568,7 +3610,7 @@ FO1 sent back."]
         let posted = bridge.tick(Utc::now());
         let shown = texts(&posted);
         assert!(
-            shown[0].starts_with("ferryman - access ending, waiting for you"),
+            shown[0].contains("ferryman - access ending, waiting for you"),
             "{shown:?}"
         );
         let choices = buttons(&posted);
@@ -3603,7 +3645,7 @@ FO1 sent back."]
         let posted = bridge.tick(Utc::now());
         let shown = texts(&posted);
         assert!(
-            shown[0].starts_with("ferryman - a suggestion from outside"),
+            shown[0].contains("ferryman - a suggestion from outside"),
             "{shown:?}"
         );
         assert!(shown[0].contains("Offline timer"), "{shown:?}");
@@ -3652,7 +3694,7 @@ FO1 sent back."]
         let shown = texts(&posted);
         assert_eq!(shown.len(), 1, "{shown:?}");
         assert!(
-            shown[0].starts_with("ferryman - interface contract"),
+            shown[0].contains("ferryman - interface contract"),
             "{shown:?}"
         );
         assert!(shown[0].contains("user-api@1"), "{shown:?}");
@@ -4225,7 +4267,7 @@ FO1 sent back."]
         assert!(
             texts(&posted)
                 .iter()
-                .any(|t| t.starts_with("ferryman - engine policy")),
+                .any(|t| t.contains("ferryman - engine policy")),
             "{posted:?}"
         );
         let answered = press_labelled(&mut bridge, &posted, policy::ACCEPT_RECOMMENDED, 81);

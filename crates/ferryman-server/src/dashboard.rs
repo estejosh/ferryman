@@ -5668,11 +5668,13 @@ async fn register_take(
         StatusCode::BAD_REQUEST,
         format!("{} is not a register kind", body.kind),
     ))?;
-    let record = ferryman_channel::register::take(&route, kind, &body.reference, &body.title)
-        .map_err(|error| (StatusCode::CONFLICT, format!("{error:#}")))?;
-    Ok(Json(
-        json!({ "number": record.token(), "title": record.title }),
-    ))
+    let record =
+        ferryman_channel::register::take_or_ask(&route, kind, &body.reference, &body.title)
+            .map_err(|error| (StatusCode::CONFLICT, format!("{error:#}")))?;
+    Ok(Json(match record {
+        Some(record) => json!({ "number": record.token(), "title": record.title }),
+        None => json!({ "number": null, "pending": true, "title": body.title }),
+    }))
 }
 
 async fn new_order(

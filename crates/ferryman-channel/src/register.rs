@@ -242,6 +242,15 @@ pub fn order_token(records: &[Record], order_id: &str) -> Option<String> {
         .map(Record::token)
 }
 
+/// The number an item of `kind` has in this channel, `FC7` and so on; `None` while pending.
+pub fn token_of(route: &ProjectRoute, kind: Kind, reference: &str) -> Option<String> {
+    read(route)
+        .ok()?
+        .iter()
+        .find(|r| r.kind == kind && r.reference == reference)
+        .map(Record::token)
+}
+
 /// What a person calls an order: its first line of work, cut short. Never the id.
 pub fn order_title(order: &crate::Order) -> String {
     let text = order
@@ -421,24 +430,184 @@ pub fn read(route: &ProjectRoute) -> Result<Vec<Record>> {
     read_at(&path(route))
 }
 
-/// Number every order in the channel that is not numbered yet, in creation order.
-///
-/// Returns the count still `pending` (no allocator reachable from here). Idempotent: running it
-/// again gives the same numbers.
-pub fn number_orders(route: &ProjectRoute) -> Result<usize> {
-    let tasks = crate::list_tasks(route)?;
+/// A signed request for a number, filed by a member that is not the allocator. The channel's
+/// own folder is the transport: it reaches the allocator when the channel syncs, however late.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Request {
+    pub kind: Kind,
+    pub reference: String,
+    pub title: String,
+    pub requested_by: String,
+    pub requested_at: DateTime<Utc>,
+    pub signature: String,
+}
+
+fn request_body(kind: Kind, reference: &str, title: &str, by: &str, at: DateTime<Utc>) -> String {
+    payload(kind, 0, reference, title, by, at)
+}
+
+fn requests_dir(route: &ProjectRoute) -> PathBuf {
+    route.communications.join("register-requests")
+}
+
+/// Ask the allocator for a number. One file per item, so asking twice is asking once; the
+/// item shows "number pending" until the allocator has served it.
+pub fn ask(
+    route: &ProjectRoute,
+    requester: &AgentIdentity,
+    kind: Kind,
+    reference: &str,
+    title: &str,
+) -> Result<()> {
+    use sha2::{Digest, Sha256};
+    if reference.trim().is_empty() {
+        bail!("a register item needs a reference");
+    }
+    let name = hex::encode(Sha256::digest(format!("{}:{reference}", kind.prefix())));
+    let file = requests_dir(route).join(format!("{}.json", &name[..32]));
+    if file.exists() {
+        return Ok(());
+    }
+    fs::create_dir_all(requests_dir(route))?;
+    let at = Utc::now();
+    let by = requester.name();
+    let signature = requester
+        .signing
+        .sign(request_body(kind, reference, title, by, at).as_bytes());
+    let request = Request {
+        kind,
+        reference: reference.to_owned(),
+        title: title.to_owned(),
+        requested_by: by.to_owned(),
+        requested_at: at,
+        signature: hex::encode(signature.to_bytes()),
+    };
+    crate::atomic_json(&file, &request)
+}
+
+/// Requests from the roster's members that are signed correctly, oldest first. A request whose
+/// signature does not check is ignored: only the roster can ask for a number.
+fn requests(route: &ProjectRoute) -> Vec<Request> {
+    let Ok(entries) = fs::read_dir(requests_dir(route)) else {
+        return Vec::new();
+    };
+    let mut out: Vec<Request> = entries
+        .flatten()
+        .filter_map(|e| serde_json::from_slice::<Request>(&fs::read(e.path()).ok()?).ok())
+        .filter(|r| {
+            check_signature(
+                Some(&r.requested_by),
+                Some(&r.signature),
+                &request_body(
+                    r.kind,
+                    &r.reference,
+                    &r.title,
+                    &r.requested_by,
+                    r.requested_at,
+                ),
+                &route.agents,
+            ) == SignatureCheck::Valid
+        })
+        .collect();
+    out.sort_by_key(|r| r.requested_at);
+    out
+}
+
+/// The allocator numbers what members asked for. Returns how many it served (already-numbered
+/// items count too: serving is idempotent). Does nothing where the allocator's key is not held.
+pub fn serve_requests(route: &ProjectRoute) -> Result<usize> {
     let Some(allocator) = allocator(route)? else {
-        return Ok(tasks.len());
+        return Ok(0);
     };
     let file = path(route);
+    let mut served = 0;
+    for r in requests(route) {
+        take_at(&file, &allocator, r.kind, &r.reference, &r.title)?;
+        served += 1;
+    }
+    Ok(served)
+}
+
+/// Any identity of the roster whose key is on this machine: who asks the allocator, when this
+/// machine is not it.
+fn local_requester(route: &ProjectRoute) -> Option<AgentIdentity> {
+    route.agents.iter().find_map(|a| {
+        AgentIdentity::load_existing(&a.name, &route.attachment)
+            .ok()
+            .flatten()
+    })
+}
+
+/// Number one item: issue it where the allocator's key is, otherwise ask the allocator over the
+/// transport and return `None` (number pending). Never fails the caller's own work.
+pub fn number_item(
+    route: &ProjectRoute,
+    kind: Kind,
+    reference: &str,
+    title: &str,
+) -> Option<Record> {
+    if let Ok(Some(allocator)) = allocator(route) {
+        return take_at(&path(route), &allocator, kind, reference, title).ok();
+    }
+    if let Some(me) = local_requester(route) {
+        let _ = ask(route, &me, kind, reference, title);
+    }
+    None
+}
+
+fn clip(text: &str) -> String {
+    if text.chars().count() > 70 {
+        format!("{}...", text.chars().take(67).collect::<String>())
+    } else {
+        text.to_owned()
+    }
+}
+
+fn first_line(text: &str) -> String {
+    clip(
+        text.lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .unwrap_or("question"),
+    )
+}
+
+/// Number a question put to the operator (`FC`). Best effort, once per question.
+pub fn number_question(route: &ProjectRoute, id: &str, text: &str) -> Option<Record> {
+    number_item(route, Kind::Communication, id, &first_line(text))
+}
+
+/// Number every order in the channel that is not numbered yet, in creation order, and serve
+/// what other members asked for.
+///
+/// Returns the count still `pending` (no allocator reachable from here; those are asked for
+/// over the transport). Idempotent: running it again gives the same numbers.
+pub fn number_orders(route: &ProjectRoute) -> Result<usize> {
+    let tasks = crate::list_tasks(route)?;
+    if allocator(route)?.is_none() {
+        let known = read(route)?;
+        let mut pending = 0;
+        for task in &tasks {
+            if order_token(&known, &task.order.id).is_none() {
+                pending += 1;
+                number_item(
+                    route,
+                    Kind::Order,
+                    &task.order.id,
+                    &order_title(&task.order),
+                );
+            }
+        }
+        return Ok(pending);
+    }
+    serve_requests(route)?;
     for task in &tasks {
-        take_at(
-            &file,
-            &allocator,
+        number_item(
+            route,
             Kind::Order,
             &task.order.id,
             &order_title(&task.order),
-        )?;
+        );
     }
     Ok(0)
 }
@@ -449,6 +618,144 @@ pub fn take(route: &ProjectRoute, kind: Kind, reference: &str, title: &str) -> R
         bail!("number pending: the allocator's key is not on this machine");
     };
     take_at(&path(route), &allocator, kind, reference, title)
+}
+
+/// Like [`take`], but a member that is not the allocator asks it over the transport and gets
+/// `None` (pending) instead of an error.
+pub fn take_or_ask(
+    route: &ProjectRoute,
+    kind: Kind,
+    reference: &str,
+    title: &str,
+) -> Result<Option<Record>> {
+    if allocator(route)?.is_some() {
+        return take(route, kind, reference, title).map(Some);
+    }
+    let me = local_requester(route).context("no member key on this machine to ask with")?;
+    ask(route, &me, kind, reference, title)?;
+    Ok(None)
+}
+
+/// What a rebuild found.
+#[derive(Debug, Default)]
+pub struct Rebuilt {
+    /// Items still waiting for the allocator.
+    pub pending: usize,
+    /// Numbered, but their own signature does not check (or the ledger chain is broken).
+    pub unverified: Vec<String>,
+    /// Records it could not place under a kind.
+    pub unplaced: Vec<String>,
+}
+
+/// Which kind a ledger line is, if it is one a person is told about.
+fn ledger_kind(kind: &str) -> Option<Kind> {
+    match kind {
+        "engine-fault" | "interrupt" | "incident" => Some(Kind::Incident),
+        "grant" | "grant-renew" | "grant-revoke" | "decision" => Some(Kind::Decision),
+        "release" => Some(Kind::Release),
+        _ => None,
+    }
+}
+
+type Item = (DateTime<Utc>, Kind, String, String, bool);
+
+/// Number the channel's whole history, oldest first: orders, questions, messages to the master
+/// and ledger lines. Same channel, same numbers, however often it runs. Nothing is dropped:
+/// what cannot be verified is numbered and listed as unverified.
+pub fn rebuild(route: &ProjectRoute) -> Result<Rebuilt> {
+    use sha2::{Digest, Sha256};
+    let mut items: Vec<Item> = Vec::new();
+    let mut out = Rebuilt::default();
+    for t in crate::list_tasks(route)? {
+        let ok = crate::verify_order(&t.order, &route.agents) == SignatureCheck::Valid;
+        items.push((
+            t.order.created_at,
+            Kind::Order,
+            t.order.id.clone(),
+            order_title(&t.order),
+            ok,
+        ));
+    }
+    for (q, ok) in crate::questions::list_raw(route) {
+        items.push((
+            q.asked_at,
+            Kind::Communication,
+            q.id.clone(),
+            first_line(&q.text),
+            ok,
+        ));
+    }
+    let master = crate::master::read_master(route)?.map(|m| m.master);
+    for m in crate::list_messages_with_archive(route).unwrap_or_default() {
+        let to_master = master
+            .as_deref()
+            .is_some_and(|x| x.eq_ignore_ascii_case(&m.recipient));
+        if m.reply_required && to_master {
+            let ok = crate::verify_message(&m, &route.agents) == SignatureCheck::Valid;
+            items.push((
+                m.created_at,
+                Kind::Communication,
+                m.id.clone(),
+                format!("message from {}", m.sender),
+                ok,
+            ));
+        }
+    }
+    if let Ok(log) = crate::ledger::read_ledger(route) {
+        for e in &log.entries {
+            let Some(kind) = ledger_kind(&e.kind) else {
+                // Order, claim, result and review lines live under their order's number.
+                if !matches!(e.kind.as_str(), "order" | "claim" | "result" | "review") {
+                    out.unplaced
+                        .push(format!("ledger line '{}': {}", e.kind, clip(&e.summary)));
+                }
+                continue;
+            };
+            let key = hex::encode(Sha256::digest(format!(
+                "{}|{}|{}|{}",
+                e.kind,
+                e.actor,
+                e.created_at.to_rfc3339(),
+                e.summary
+            )));
+            items.push((
+                e.created_at,
+                kind,
+                format!("ledger:{}", &key[..16]),
+                clip(&e.summary),
+                log.intact,
+            ));
+        }
+    }
+    items.sort_by(|a, b| a.0.cmp(&b.0).then(a.2.cmp(&b.2)));
+    let allocator = allocator(route)?;
+    let me = local_requester(route);
+    let known = read(route)?;
+    for (_, kind, reference, title, ok) in items {
+        let title = if ok {
+            title
+        } else {
+            format!("{title} (unverified)")
+        };
+        if let Some(a) = &allocator {
+            let r = take_at(&path(route), a, kind, &reference, &title)?;
+            if !ok {
+                out.unverified.push(r.token());
+            }
+        } else if !known
+            .iter()
+            .any(|r| r.kind == kind && r.reference == reference)
+        {
+            out.pending += 1;
+            if let Some(me) = &me {
+                ask(route, me, kind, &reference, &title)?;
+            }
+        }
+    }
+    if allocator.is_some() {
+        serve_requests(route)?;
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -673,5 +980,88 @@ mod tests {
         assert_eq!(Kind::parse("request"), Some(Kind::Request));
         assert_eq!(Kind::parse("FO"), Some(Kind::Order));
         assert_eq!(Kind::parse("nope"), None);
+    }
+
+    #[test]
+    fn a_member_asks_the_allocator_over_the_transport_and_forgeries_are_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        let (josh, route) = channel(dir.path(), true);
+        let carol = AgentIdentity::from_seed("carol", [3u8; 32]);
+        let mallory = AgentIdentity::from_seed("mallory", [9u8; 32]);
+        ask(&route, &carol, Kind::Request, "ext-1", "from carol").unwrap();
+        ask(&route, &carol, Kind::Request, "ext-1", "from carol").unwrap();
+        ask(&route, &mallory, Kind::Request, "ext-2", "forged").unwrap();
+        // The allocator issues at the same time as a member asks: no shared number.
+        let own = number_item(&route, Kind::Request, "ext-3", "from josh").unwrap();
+        assert_eq!(serve_requests(&route).unwrap(), 1);
+        let records = read(&route).unwrap();
+        let mut tokens: Vec<String> = records.iter().map(Record::token).collect();
+        tokens.sort();
+        assert_eq!(tokens, ["FR1", "FR2"]);
+        assert_eq!(own.issued_by, josh.name());
+        assert!(records.iter().all(|r| r.reference != "ext-2"));
+        // Serving again changes nothing.
+        serve_requests(&route).unwrap();
+        assert_eq!(read(&route).unwrap(), records);
+    }
+
+    #[test]
+    fn offline_items_are_asked_for_and_show_pending_until_served() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_josh, route) = channel(dir.path(), false);
+        crate::issue_order(&route, &order("t-1", "fix the login page")).unwrap();
+        assert_eq!(number_orders(&route).unwrap(), 1);
+        assert!(read(&route).unwrap().is_empty());
+        // Asking twice is asking once: one request file.
+        number_orders(&route).unwrap();
+        assert_eq!(fs::read_dir(requests_dir(&route)).unwrap().count(), 1);
+        assert_eq!(requests(&route)[0].reference, "t-1");
+        assert!(
+            take_or_ask(&route, Kind::Request, "ext-1", "x")
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn questions_get_fc_numbers_and_rebuild_numbers_the_whole_history_the_same_every_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let (josh, route) = channel(dir.path(), true);
+        crate::questions::ask(
+            &route,
+            &josh,
+            "ask-1",
+            "ask",
+            "Ship it?\nWhy: ready",
+            &[],
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            token_of(&route, Kind::Communication, "ask-1").as_deref(),
+            Some("FC1")
+        );
+        crate::issue_order(&route, &order("t-1", "one")).unwrap();
+        crate::ledger::append_ledger_entry(
+            &route,
+            &josh,
+            "engine-fault",
+            "josh",
+            "engine down",
+            None,
+        )
+        .unwrap();
+        crate::ledger::append_ledger_entry(&route, &josh, "grant", "josh", "access given", None)
+            .unwrap();
+        crate::ledger::append_ledger_entry(&route, &josh, "mystery", "josh", "odd", None).unwrap();
+        let first = rebuild(&route).unwrap();
+        let after_first = read(&route).unwrap();
+        let tokens: Vec<String> = after_first.iter().map(Record::token).collect();
+        for want in ["FC1", "FO1", "FI1", "FD1"] {
+            assert!(tokens.contains(&want.to_string()), "{want} in {tokens:?}");
+        }
+        assert_eq!(first.unplaced.len(), 1, "{:?}", first.unplaced);
+        rebuild(&route).unwrap();
+        assert_eq!(read(&route).unwrap(), after_first);
     }
 }

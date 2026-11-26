@@ -3249,6 +3249,8 @@ fn improve_decide(
     };
     let identity = signing_identity_in(&attachment, signer.unwrap_or(&master))?;
     let route = ferryman_channel::route_for(&channel)?;
+    let id = ferryman_channel::register::resolve_order(&route, id);
+    let id = id.as_str();
     let revision = ferryman_channel::gate::decide(&route, id, accept, notes, &master, &identity)?;
     if accept {
         let (policy, _) = ferryman_channel::policy::effective(&channel, &project);
@@ -5200,8 +5202,12 @@ async fn run(cli: Cli) -> Result<()> {
                         "{kind} is not a register kind (request, order, ... or FR, FO, ...)"
                     )
                 })?;
-                let record = ferryman_channel::register::take(&route, kind, &reference, &title)?;
-                println!("{}  {}", record.token(), record.title);
+                match ferryman_channel::register::take_or_ask(&route, kind, &reference, &title)? {
+                    Some(record) => println!("{}  {}", record.token(), record.title),
+                    None => println!(
+                        "number pending  {title} (asked the allocator; it gets its number when the allocator serves it)"
+                    ),
+                }
             }
             Register::Show { token, workspace } => {
                 let route = register_route(workspace)?;
@@ -5236,33 +5242,22 @@ async fn run(cli: Cli) -> Result<()> {
             }
             Register::Rebuild { workspace } => {
                 let route = register_route(workspace)?;
-                let pending = ferryman_channel::register::number_orders(&route)?;
+                let found = ferryman_channel::register::rebuild(&route)?;
                 let records = ferryman_channel::register::read(&route)?;
                 for kind in ferryman_channel::register::Kind::ALL {
                     let count = records.iter().filter(|r| r.kind == kind).count();
                     println!("  {}  {count}", kind.prefix());
                 }
-                let unverified = records
-                    .iter()
-                    .filter(|r| !ferryman_channel::register::verified(r, &route.agents))
-                    .count();
-                if unverified > 0 {
-                    println!("  {unverified} record(s) UNVERIFIED");
+                for token in &found.unverified {
+                    println!("  {token} numbered, UNVERIFIED");
                 }
-                // Numbered all the same, never dropped: an order whose own signature does not
-                // check is marked, so it is not mistaken for a trusted one.
-                for task in ferryman_channel::list_tasks(&route)? {
-                    if ferryman_channel::verify_order(&task.order, &route.agents)
-                        != ferryman_channel::SignatureCheck::Valid
-                        && let Some(token) =
-                            ferryman_channel::register::order_token(&records, &task.order.id)
-                    {
-                        println!("  {token} numbered, order signature UNVERIFIED");
-                    }
+                for line in &found.unplaced {
+                    println!("  not placed: {line}");
                 }
-                if pending > 0 {
+                if found.pending > 0 {
                     println!(
-                        "  {pending} order(s) number pending: the allocator's key is not on this machine"
+                        "  {} item(s) number pending: asked the allocator, whose key is not on this machine",
+                        found.pending
                     );
                 }
             }
@@ -10131,8 +10126,17 @@ fn work_command(command: WorkCommand) -> Result<()> {
                 },
             )?;
             let (manifest, _, _) = handin::read(&route, &folder)?;
+            let number = {
+                let _ = ferryman_channel::register::number_orders(&route);
+                ferryman_channel::register::token_of(
+                    &route,
+                    ferryman_channel::register::Kind::Order,
+                    &order,
+                )
+                .unwrap_or_else(|| order.clone())
+            };
             println!(
-                "handed in {order} as {agent}: {} file(s) against {}",
+                "handed in {number} as {agent}: {} file(s) against {}",
                 manifest.files.len(),
                 &manifest.base[..12.min(manifest.base.len())]
             );
@@ -11575,6 +11579,7 @@ fn files_command(route: &ferryman_channel::ProjectRoute, command: FilesCommand) 
             }
         }
         FilesCommand::Show { order, json } => {
+            let order = ferryman_channel::register::resolve_order(route, &order);
             let task = ferryman_channel::read_task(route, &order)
                 .with_context(|| format!("there is no readable order {order}"))?;
             let rows = order_files::view(route, &task.order);
@@ -12492,6 +12497,7 @@ fn channel(command: Channel) -> Result<()> {
             note,
         } => {
             let route = here(workspace)?;
+            let order = ferryman_channel::register::resolve_order(&route, &order);
             let issuer = ferryman_ops::identity::resolve(agent, &route.attachment)?;
             let identity = signing_identity(&route, &issuer)?;
             let mut interrupt = ferryman_channel::interrupt::Interrupt {
@@ -12987,8 +12993,11 @@ fn channel(command: Channel) -> Result<()> {
             // artifacts sat in the folder. Work had provably run and left no visible
             // record. Everything that happened now appears, in the order it happened.
             let mut entries: Vec<(chrono::DateTime<chrono::Utc>, String)> = Vec::new();
+            ferryman_channel::register::number_orders(&route)?;
+            let numbers = ferryman_channel::register::read(&route)?;
             for task in ferryman_channel::list_tasks(&route)? {
-                let id = task.order.id.clone();
+                let id = ferryman_channel::register::order_token(&numbers, &task.order.id)
+                    .unwrap_or_else(|| "pending".to_owned());
                 entries.push((
                     task.order.created_at,
                     format!("{id}  order issued by {}", task.order.issued_by),
