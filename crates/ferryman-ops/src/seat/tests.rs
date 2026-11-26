@@ -378,6 +378,11 @@ fn a_project_attached_later_gets_the_served_identity_and_status_shows_the_gap() 
     );
     let line = seat_served(&root).unwrap();
     assert!(line.contains("seated 'claude-ai-josh' in alpha"), "{line}");
+    // Published on the roster under the identity's key, as `ferry channel seat` does.
+    assert_eq!(
+        listed_key(&root, "alpha").as_deref(),
+        Some(connector().public_key_hex().as_str())
+    );
     assert!(unseated(&root).is_empty());
     // A project attached after that is seated (and only it is new), and status is clean again.
     project(dir.path(), &root, "beta");
