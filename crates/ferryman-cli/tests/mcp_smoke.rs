@@ -85,6 +85,7 @@ fn the_server_speaks_json_rpc_over_stdio() {
         names,
         [
             "ferry_ask_human",
+            "ferry_ask_machine",
             "ferry_catchup",
             "ferry_help",
             "ferry_join",

@@ -334,4 +334,16 @@ mod tests {
         assert!(said.contains("found") && said.contains("twerp"), "{said}");
         assert!(where_is(&root, "nope").contains("not in the map"));
     }
+
+    #[test]
+    fn clean_withholds_secret_lines_and_caps_length() {
+        let looks_secret = |line: &str| line.contains("ghp_");
+        let said = clean("ok line\ntoken ghp_abc123\nlast", &looks_secret);
+        assert_eq!(said, "ok line\n[line withheld: looks like a secret]\nlast");
+        assert!(!said.contains("ghp_"));
+        let long = "x".repeat(MAX_ANSWER * 2);
+        let capped = clean(&long, &|_| false);
+        assert_eq!(capped.chars().count(), MAX_ANSWER);
+        assert!(capped.ends_with('…'));
+    }
 }
