@@ -5809,9 +5809,13 @@ mod tests {
         assert!(teammates.contains("tm-to-engines"), "Teammates lost its link");
         // The sign buttons sit after the closed Advanced fold, so they are never hidden.
         let panel = script_between("function policyPanel(ep)", "/* Two keys before");
-        let fold_end = panel.find("</details>").expect("Advanced fold");
-        assert!(panel.find("id=\"ep-save\"").unwrap() > fold_end);
-        assert!(panel.find("id=\"ep-accept\"").unwrap() > fold_end);
+        // Between the Advanced summary and the sign buttons there must be two closes: the
+        // "What auto recommends" fold and the Advanced fold itself.
+        let adv = panel.find("<summary>Advanced").expect("Advanced fold");
+        for id in ["id=\"ep-save\"", "id=\"ep-accept\""] {
+            let at = panel.find(id).unwrap_or_else(|| panic!("no {id}"));
+            assert!(at > adv && panel[adv..at].matches("</details>").count() == 2, "{id} sits inside the Advanced fold");
+        }
         // The one line in force comes before any detail.
         assert!(panel.find("policyInForce(ep)").unwrap() < panel.find("<summary>Advanced").unwrap());
     }
