@@ -1046,6 +1046,25 @@ mod tests {
     }
 
     #[test]
+    fn an_order_issued_while_the_allocator_is_away_gets_its_number_when_it_is_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_josh, allocator_view) = channel(dir.path(), true);
+        crate::issue_order(&allocator_view, &order("t-1", "fix the login page")).unwrap();
+        // This machine holds no allocator key: the order is pending, and nothing is written.
+        let mut member_view = allocator_view.clone();
+        member_view.attachment = dir.path().join("member-machine");
+        assert_eq!(number_orders(&member_view).unwrap(), 1);
+        assert_eq!(label(&member_view, "t-1"), "number pending");
+        assert!(read(&member_view).unwrap().is_empty());
+        // The allocator is back on its next pass: it numbers the order once.
+        assert_eq!(number_orders(&allocator_view).unwrap(), 0);
+        assert_eq!(number_orders(&allocator_view).unwrap(), 0);
+        assert_eq!(label(&member_view, "t-1"), "FO1");
+        assert_eq!(read(&allocator_view).unwrap().len(), 1);
+        assert_eq!(number_orders(&member_view).unwrap(), 0);
+    }
+
+    #[test]
     fn questions_get_fc_numbers_and_rebuild_numbers_the_whole_history_the_same_every_time() {
         let dir = tempfile::tempdir().unwrap();
         let (josh, route) = channel(dir.path(), true);
