@@ -165,9 +165,18 @@ struct ProjectParam {
 /// same discovery the Fleet tab uses, so a clickable project resolves to the
 /// same channel `route_for` would find.
 fn find_project_route(current: &ProjectRoute, id: &str) -> Option<ProjectRoute> {
+    find_project_route_in(current, id, picker_root())
+}
+
+/// [`find_project_route`] with the ferry root given, so a test can point it at its own tree.
+fn find_project_route_in(
+    current: &ProjectRoute,
+    id: &str,
+    root: Option<ferryman_channel::ferry::Root>,
+) -> Option<ProjectRoute> {
     // The index knows where projects actually are; the scan below only knows what sits
     // next to this one.
-    if let Some(root) = picker_root()
+    if let Some(root) = root
         && let Some(entry) = root
             .projects()
             .into_iter()
@@ -5872,6 +5881,12 @@ communications = \"{}\"
             .filter_map(|p| p["project_id"].as_str())
             .collect();
         assert!(ids.contains(&"alpha") && ids.contains(&"beta"), "listed: {ids:?}");
+        // Picking beta must resolve to beta's own channel, not fall back to alpha: that is
+        // what every page's `?project=` read goes through.
+        let picked = super::find_project_route_in(&route, "beta", ferryman_channel::ferry::find_root_from(&comms))
+            .expect("a listed project must resolve");
+        assert_eq!(picked.project_id, "beta");
+        assert_eq!(picked.workspace, ferry.join("repos").join("beta"));
     }
 
     #[test]
