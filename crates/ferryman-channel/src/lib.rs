@@ -1574,6 +1574,14 @@ pub fn claim_order(route: &ProjectRoute, order_id: &str, agent: &str) -> Result<
     if !is_safe_component(order_id) {
         bail!("order id must be a path-safe identifier")
     }
+    // A seat's own orders are the seat's: no other name claims them, whatever the caller
+    // (CLI, MCP, a worker's loop). Gated here, where every claim routes through.
+    if let Ok(task) = read_task(route, order_id)
+        && let Some(seat) = seat::held_for_seat(&task.order, task.assignee(), &seat::names(route))
+        && seat != canonical_agent_name(agent)
+    {
+        bail!("{order_id} is {seat}'s order, a seat's; only that seat may claim it")
+    }
     let claim = Claim {
         order_id: order_id.to_string(),
         agent: agent.to_string(),

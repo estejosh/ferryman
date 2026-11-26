@@ -17,7 +17,7 @@ ferry channel order|claim|submit --as <alias> ...
   seat is a Worker (claim, submit, talk); approval signs it in as a Member (file orders).
 - **Never claimed by workers.** An order addressed to a seat, or filed by a seat with no
   address (a report or an ask), is offered to that seat alone (`work_for`), and a seat is
-  offered nothing else.
+  offered nothing else. `claim` refuses any other name, from the CLI or MCP alike.
 - **Charter check on filing.** A seat may always file its own reports and asks, and address
   an order to itself. Handing an order to another name (`to`) needs `may_assign` in its
   charter, given with `--may-assign` at `create`. Without it the order is refused when

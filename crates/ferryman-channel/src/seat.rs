@@ -257,6 +257,10 @@ mod tests {
         crate::issue_order(&route, &addressed).unwrap();
         assert!(crate::work_for(&route, "worker-a").unwrap().is_empty());
 
+        // Nor can a worker claim it by id (the CLI and MCP claim path both come here).
+        assert!(crate::claim_order(&route, "o-report", "worker-a").is_err());
+        assert!(crate::claim_order(&route, "o-report", "other-worker").is_err());
+
         // The seat sees both, claims its report and submits it.
         let mine = crate::work_for(&route, "reports-chat").unwrap();
         assert_eq!(mine.len(), 2);
