@@ -203,11 +203,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         crate::licensing::use_machine_state_dir_per_thread(dir.path().join("state"));
         let mut route = route(dir.path());
-        let worker = AgentIdentity::load_or_create("ichabod-beastly", &route.attachment).unwrap();
+        let worker = AgentIdentity::load_or_create("worker-a", &route.attachment).unwrap();
         crate::register_agent(
             &route,
             &AgentRoute {
-                name: "ichabod-beastly".into(),
+                name: "worker-a".into(),
                 role: "worker".into(),
                 capabilities: Vec::new(),
                 public_key: Some(worker.public_key_hex()),
@@ -220,7 +220,7 @@ mod tests {
         route.agents = roster.clone();
         assert!(roster.iter().any(|a| a.name == "fructly-chat" && a.role == SEAT_ROLE));
         assert_eq!(charter(&route, "fructly-chat").unwrap().text, "Reports for fructly.");
-        assert!(charter(&route, "ichabod-beastly").is_none(), "a worker has no seat charter");
+        assert!(charter(&route, "worker-a").is_none(), "a worker has no seat charter");
 
         let mut order = Order {
             id: "o-report".into(),
@@ -245,17 +245,17 @@ mod tests {
         crate::issue_order(&route, &order).unwrap();
 
         // The worker never sees it, and neither does a worker named for the machine segment.
-        assert!(crate::work_for(&route, "ichabod-beastly").unwrap().is_empty());
+        assert!(crate::work_for(&route, "worker-a").unwrap().is_empty());
         assert!(crate::work_for(&route, "ichabod-fructly-chat").unwrap().is_empty());
         // An order addressed to the seat is the seat's too.
         let mut addressed = order.clone();
         addressed.id = "o-to-seat".into();
-        addressed.issued_by = "ichabod-beastly".into();
+        addressed.issued_by = "worker-a".into();
         addressed.assigned_to = Some("fructly-chat".into());
         addressed.signature = None;
         worker.sign_order(&mut addressed);
         crate::issue_order(&route, &addressed).unwrap();
-        assert!(crate::work_for(&route, "ichabod-beastly").unwrap().is_empty());
+        assert!(crate::work_for(&route, "worker-a").unwrap().is_empty());
 
         // The seat sees both, claims its report and submits it.
         let mine = crate::work_for(&route, "fructly-chat").unwrap();
@@ -312,13 +312,13 @@ mod tests {
 
         assert!(check_filing(&route, &order("o1", "reporter", None)).is_ok());
         assert!(check_filing(&route, &order("o2", "reporter", Some("reporter"))).is_ok());
-        assert!(check_filing(&route, &order("o3", "reporter", Some("ichabod-beastly"))).is_err());
-        assert!(check_filing(&route, &order("o4", "planner", Some("ichabod-beastly"))).is_ok());
+        assert!(check_filing(&route, &order("o3", "reporter", Some("worker-a"))).is_err());
+        assert!(check_filing(&route, &order("o4", "planner", Some("worker-a"))).is_ok());
         // A worker is not a seat: this check does not apply to it.
-        assert!(check_filing(&route, &order("o5", "ichabod-beastly", Some("reporter"))).is_ok());
+        assert!(check_filing(&route, &order("o5", "worker-a", Some("reporter"))).is_ok());
 
         // No charter on disk: fail closed.
         fs::remove_file(charter_path(&route, "planner")).unwrap();
-        assert!(check_filing(&route, &order("o6", "planner", Some("ichabod-beastly"))).is_err());
+        assert!(check_filing(&route, &order("o6", "planner", Some("worker-a"))).is_err());
     }
 }
