@@ -1,9 +1,11 @@
 # A head identity next to the worker
 
 One machine can hold more than one identity: the worker that does orders, and a head
-that decides (Josh's "Charon" next to the worker). Each is a separate name, key, roster
-entry, presence and charter. Nothing about a name is built in; use whatever the operator
-chose.
+that decides. Each is a separate name, key, roster entry and presence. Nothing about a
+name is built in; use whatever the operator chose.
+
+This change does not add a charter record: nothing in the code stores what a head is
+for. A head's charter lives wherever the operator keeps it, not in Ferryman.
 
 ## Set one up
 

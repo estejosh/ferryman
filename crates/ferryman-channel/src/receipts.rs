@@ -1600,7 +1600,11 @@ mod tests {
         let mut names: Vec<_> = listed.iter().map(|(p, _)| p.agent.as_str()).collect();
         names.sort();
         assert_eq!(names, ["fang", "nebra"]);
-        assert!(listed.iter().all(|(p, c)| p.machine == "same-box" && *c == SignatureCheck::Valid));
+        assert!(
+            listed
+                .iter()
+                .all(|(p, c)| p.machine == "same-box" && *c == SignatureCheck::Valid)
+        );
     }
 
     #[test]

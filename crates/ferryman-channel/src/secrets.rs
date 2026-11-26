@@ -750,8 +750,8 @@ mod tests {
     fn a_secret_can_be_resealed_to_a_second_identity() {
         let dir = tempfile::tempdir().unwrap();
         let harbor = recipient(dir.path(), "a");
-        let charon = EncryptionIdentity::load_or_create_in(
-            "charon",
+        let second = EncryptionIdentity::load_or_create_in(
+            "second",
             &dir.path().join("b"),
             Some(dir.path().join("b-machine")),
         )
@@ -759,18 +759,18 @@ mod tests {
         let route = test_route(dir.path());
         let mut roster = roster_with(&harbor);
         roster.push(AgentRoute {
-            name: "charon".into(),
+            name: "second".into(),
             role: "head".into(),
             capabilities: Vec::new(),
             public_key: None,
-            encryption_key: Some(charon.public_key_hex()),
+            encryption_key: Some(second.public_key_hex()),
         });
         write_roster(&route, &roster);
         set_secret(&route, &signer(), "KEY", "s3", &["harbor".into()]).unwrap();
-        assert!(open_secret(&route, "KEY", &charon).is_err());
-        let all = reseal(&route, &signer(), "KEY", &harbor, &["charon".into()]).unwrap();
-        assert_eq!(all, ["harbor", "charon"]);
-        assert_eq!(open_secret(&route, "KEY", &charon).unwrap(), "s3");
+        assert!(open_secret(&route, "KEY", &second).is_err());
+        let all = reseal(&route, &signer(), "KEY", &harbor, &["second".into()]).unwrap();
+        assert_eq!(all, ["harbor", "second"]);
+        assert_eq!(open_secret(&route, "KEY", &second).unwrap(), "s3");
         assert_eq!(open_secret(&route, "KEY", &harbor).unwrap(), "s3");
     }
 

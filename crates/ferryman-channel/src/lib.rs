@@ -10519,10 +10519,9 @@ mod work_over_files_tests {
         assert_eq!(work_for(&route, "fang").unwrap().len(), 1);
     }
 
-
-    /// Charon (the head) and Crane (the worker) share a machine. Orders to the head, by name
-    /// or by a machine address, must never reach the worker's claim loop, and the worker
-    /// must not be able to claim them even by hand.
+    /// A head and a worker share a machine. Orders to the head, by name or by a machine
+    /// address, must never reach the worker's claim loop, and the worker must not be able
+    /// to claim them even by hand.
     #[test]
     fn an_order_to_the_head_is_invisible_to_the_worker_on_the_same_machine() {
         let (_t, mut route, mut ids) = signed_channel();
@@ -10538,24 +10537,41 @@ mod work_over_files_tests {
             ids.insert(name.into(), id);
         };
         // The head is named after its machine, which is a segment of the worker's name.
-        add("grouchly", "head");
-        add("crane-grouchly", "worker");
-        add("charon-box", "head");
-        add("ichabod-box", "worker");
-        assert_ne!(ids["grouchly"].public_key_hex(), ids["crane-grouchly"].public_key_hex());
+        add("alpha", "head");
+        add("worker-alpha", "worker");
+        add("beta-head", "head");
+        add("worker-beta", "worker");
+        assert_ne!(
+            ids["alpha"].public_key_hex(),
+            ids["worker-alpha"].public_key_hex()
+        );
 
-        issue_order(&route, &signed(&ids, order("to-head", Some("grouchly"), false))).unwrap();
-        assert!(work_for(&route, "crane-grouchly").unwrap().is_empty());
-        assert_eq!(work_for(&route, "grouchly").unwrap().len(), 1);
-        claim_order(&route, "to-head", "crane-grouchly").unwrap();
-        assert_eq!(read_task(&route, "to-head").unwrap().holder(), Some("grouchly"));
-        claim_order(&route, "to-head", "grouchly").unwrap();
-        assert_eq!(read_task(&route, "to-head").unwrap().holder(), Some("grouchly"));
+        issue_order(
+            &route,
+            &signed(&ids, order("to-head", Some("alpha"), false)),
+        )
+        .unwrap();
+        assert!(work_for(&route, "worker-alpha").unwrap().is_empty());
+        assert_eq!(work_for(&route, "alpha").unwrap().len(), 1);
+        claim_order(&route, "to-head", "worker-alpha").unwrap();
+        assert_eq!(
+            read_task(&route, "to-head").unwrap().holder(),
+            Some("alpha")
+        );
+        claim_order(&route, "to-head", "alpha").unwrap();
+        assert_eq!(
+            read_task(&route, "to-head").unwrap().holder(),
+            Some("alpha")
+        );
 
         // A machine address reaches the machine's workers, not its head.
-        issue_order(&route, &signed(&ids, order("to-machine", Some("box"), false))).unwrap();
-        assert!(work_for(&route, "charon-box").unwrap().is_empty());
-        assert_eq!(work_for(&route, "ichabod-box").unwrap().len(), 1);
+        issue_order(
+            &route,
+            &signed(&ids, order("to-machine", Some("beta"), false)),
+        )
+        .unwrap();
+        assert!(work_for(&route, "beta-head").unwrap().is_empty());
+        assert_eq!(work_for(&route, "worker-beta").unwrap().len(), 1);
     }
 
     #[test]
