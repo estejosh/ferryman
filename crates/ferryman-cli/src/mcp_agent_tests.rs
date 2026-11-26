@@ -1379,6 +1379,7 @@ fn a_scripted_session_runs_end_to_end_over_json_rpc() {
         names,
         [
             "ferry_ask_human",
+            "ferry_ask_machine",
             "ferry_catchup",
             "ferry_help",
             "ferry_join",
@@ -1459,8 +1460,8 @@ fn a_scripted_session_runs_end_to_end_over_json_rpc() {
 fn the_groups_add_tools_and_read_only_serves_only_the_old_ones() {
     let w = world();
     let core_only = Server::with(w.route.clone(), Some(core_agent(&w, MEMBER)), false);
-    assert_eq!(core_only.tools().len(), 7);
-    // Admin and legacy are opt-in; asked for, they are appended after the core seven.
+    assert_eq!(core_only.tools().len(), 8);
+    // Admin and legacy are opt-in; asked for, they are appended after the core eight.
     let admin = Agent::new(w.route.clone(), MEMBER, true).unwrap();
     let with_both = Server::with(w.route.clone(), Some(admin), true);
     let names: Vec<String> = with_both
@@ -1468,7 +1469,7 @@ fn the_groups_add_tools_and_read_only_serves_only_the_old_ones() {
         .iter()
         .map(|t| t["name"].as_str().unwrap().to_string())
         .collect();
-    assert_eq!(names.len(), 7 + 4 + 8);
+    assert_eq!(names.len(), 8 + 4 + 8);
     assert!(
         names.contains(&"ferry_update".to_string()) && names.contains(&"list_ledger".to_string())
     );
@@ -2269,4 +2270,77 @@ fn only_the_exact_option_strings_approve_or_reject() {
         assert_eq!(state, "sent_back", "{answer}");
         assert_eq!(note.as_deref(), Some(answer));
     }
+}
+
+// The head cannot see another machine's disk, so "where is the build" needed a person to
+// relay it. A question goes through the channel, the other worker answers it with no model.
+#[test]
+fn one_machine_asks_another_where_a_project_is_and_gets_the_path_back() {
+    let w = world();
+    let root_dir = tempfile::tempdir().unwrap();
+    let root = ferryman_channel::ferry::Root::create(&root_dir.path().join("ferry")).unwrap();
+    std::fs::create_dir_all(root.path.join("repos").join("twerp")).unwrap();
+
+    let route = w.route.clone();
+    let worker = std::thread::spawn(move || {
+        let config =
+            ferryman_ops::agent::AgentConfig::parse("agent = \"wisp\"\ncommand = \"c\"\n").unwrap();
+        let identity = AgentIdentity::load_or_create("wisp", &route.attachment).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let send = |m: &Message| {
+            ferryman_channel::system_delivery_engine()
+                .send(&route, m)
+                .map(|_| ())
+        };
+        for _ in 0..100 {
+            let n = runtime.block_on(ferryman_ops::askmachine::serve(
+                &route,
+                &config,
+                &identity,
+                Some(&root),
+                &send,
+                &|l| secret_shape(l).is_some(),
+                &ferryman_ops::Silent,
+            ));
+            if n > 0 {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    });
+
+    let asker = agent(&w, MEMBER);
+    let got = call(
+        &asker,
+        "ferry_ask_machine",
+        json!({ "machine": "wisp", "question": "where twerp" }),
+    );
+    worker.join().unwrap();
+    let answer = ok(&got)["answer"].as_str().unwrap();
+    assert!(
+        answer.contains("twerp") && answer.contains("found"),
+        "{answer}"
+    );
+
+    // Not a question it may ask: refused before anything is sent.
+    let bad = call(
+        &asker,
+        "ferry_ask_machine",
+        json!({ "machine": "wisp", "question": "rm -rf everything" }),
+    );
+    assert_eq!(bad["isError"], true, "{bad}");
+}
+
+#[test]
+fn an_answer_never_carries_a_secret() {
+    let said = ferryman_ops::askmachine::clean(
+        "fine
+DEEPSEEK_API_KEY=sk-abcdefghijklmnopqrstuvwxyz0123456789
+ok",
+        &|l| secret_shape(l).is_some(),
+    );
+    assert!(!said.contains("sk-abc"), "{said}");
+    assert!(said.contains("fine") && said.contains("ok"));
 }

@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+The head can ask another machine without a person relaying. MCP tool `ferry_ask_machine(machine, question)` sends a signed, read-only question (`where <name>`, `repo <name>`, `doing`) that the other machine's worker answers with no model; answers are secret-guarded and need a signed channel member. `repo` uses the operator's `[forge]` table in `ferry.toml` (docs/MCP.md).
+
 ## v0.6.4 - 2026-11-22
 
 Ferryman has Josh's logo: a ferryman poling a flat boat with a gold lantern at the bow, on a navy tile. Josh's sheet is the master copy (`assets/brand/source`); `assets/brand/build.py` cuts, traces and renders every SVG, PNG, ICO and ICNS from it under the old file names, so the tray, README and docs pick it up unchanged. The dashboard has a favicon.

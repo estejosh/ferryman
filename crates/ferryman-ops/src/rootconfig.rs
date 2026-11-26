@@ -62,6 +62,12 @@ pub struct RootConfig {
     pub fallback_template: Option<String>,
     /// `[git.remotes]`: a remote for one project, ahead of the template.
     pub remotes: BTreeMap<String, String>,
+    /// `[forge] api_url`, `owner`, `token_env`: where `repo <name>` asks whether a repository
+    /// exists, and the name of the environment variable holding a read token (never the
+    /// token itself).
+    pub forge_api: Option<String>,
+    pub forge_owner: Option<String>,
+    pub forge_token_env: Option<String>,
     /// `[swarm] exclude`: projects this machine keeps out of the swarm.
     pub swarm_exclude: Vec<String>,
     /// `[seat] agents`: identities this machine serves to apps, canonical names.
@@ -139,6 +145,17 @@ impl RootConfig {
                     }
                 }
             }
+        }
+        if let Some(forge) = table.get("forge").and_then(toml::Value::as_table) {
+            let text = |key: &str| {
+                forge
+                    .get(key)
+                    .and_then(toml::Value::as_str)
+                    .map(str::to_owned)
+            };
+            config.forge_api = text("api_url");
+            config.forge_owner = text("owner");
+            config.forge_token_env = text("token_env");
         }
         if let Some(list) = table
             .get("swarm")
