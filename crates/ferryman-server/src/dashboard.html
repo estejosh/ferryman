@@ -1351,6 +1351,14 @@ function routingSection(ep) {
             <button class="btn" id="rt-sim-go">Simulate</button></div>
           <pre id="rt-sim" class="mono" style="white-space:pre-wrap;margin-top:6px"></pre></div>`;
 }
+/* What is in force, in one line, before any detail: "Auto: DeepSeek Pro first, then ...". */
+function policyInForce(ep) {
+  const order = (((ep.effective && ep.effective.roles) || {}).build || {}).order || [];
+  const who = ep.auto ? "Auto" : `Signed by ${esc(ep.set_by)}`;
+  const names = order.map((e) => esc(e.engine));
+  if (!names.length) return `${who}: no engine is up yet, so background work waits.`;
+  return `${who}: ${names[0]} first${names.length > 1 ? `, then ${names.slice(1, 4).join(", ")}` : ""}.`;
+}
 function policyPanel(ep) {
   lastPolicy = ep.policy || {};
   const when = (at) => esc(String(at || "").slice(0, 16).replace("T", " "));
@@ -1428,7 +1436,8 @@ function policyPanel(ep) {
   return `
     <div class="notice" style="margin-bottom:18px">
       <div style="flex:1;min-width:0">
-        <b>Engine policy:</b> ${source}.
+        <div><b>Engine policy:</b> ${policyInForce(ep)}</div>
+        <div class="s" style="color:var(--dim)">${source}.</div>
         ${ep.auto && ep.self_improve ? `<div style="margin-top:6px"><span class="badge warn">Self-improve is on with no engine policy of its own.</span> Pick the engines below, or use the recommended ones.</div>` : ""}
         ${simple}
         ${teamPanel}
@@ -1441,6 +1450,7 @@ function policyPanel(ep) {
         <details style="margin-top:10px"><summary>What auto recommends, and why</summary>
           <div style="margin-top:6px">${((rec.policy && rec.policy.prefer && rec.policy.prefer.build) || []).map(esc).join(" &rsaquo; ") || "nothing yet: no worker has published its engines"}</div>
           <ul style="margin:6px 0 0 18px">${reasons}</ul></details>
+        </details>
         ${ep.may_set ? `
         <div style="margin-top:12px;display:flex;flex-direction:column;gap:8px">
           <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
@@ -1456,7 +1466,6 @@ function policyPanel(ep) {
             <button class="btn" id="ep-save">Sign this policy</button>
           </div>
         </div>` : ""}
-        </details>
       </div>
     </div>`;
 }
@@ -1821,7 +1830,7 @@ pages.teammates = async () => {
 
     ${sw ? swarmPanel(sw) : ""}
 
-    ${ep ? policyPanel(ep) : ""}
+    ${ep ? `<div class="notice" style="margin-bottom:18px"><div><b>Engine policy:</b> ${policyInForce(ep)} <button class="btn" id="tm-to-engines">Change it on Engines</button></div></div>` : ""}
 
     ${dl ? phonePanel(dl) : ""}
 
@@ -1967,6 +1976,8 @@ function wireTeammates() {
 
   wirePolicy();
   wireApprovals();
+  const toEngines = $("#tm-to-engines");
+  if (toEngines) toEngines.addEventListener("click", () => document.querySelector('button[data-page="engines"]').click());
 
   const improve = $("#tm-improve");
   if (improve) improve.addEventListener("click", async () => {
@@ -2314,6 +2325,8 @@ pages.learnings = async () => {
 
 pages.engines = async () => {
   const d = await api("/api/stats");
+  let ep = null;
+  try { ep = await api("/api/engine-policy"); } catch (_) { ep = null; }
   const rows = d.engines || d.rows || (Array.isArray(d) ? d : []);
   // What each worker says its engines can do: the signed inventory the router reads.
   let fleet = [];
@@ -2346,6 +2359,7 @@ pages.engines = async () => {
     <div class="head">
       <div><h1>Engines</h1><p>How each engine is doing on this project. Where an engine reports its token use, the cost is a list-price estimate &mdash; never a bill.</p></div>
     </div>
+    ${ep ? policyPanel(ep) : ""}
     ${silent ? `<div class="notice"><b>${esc(String(silent))} engine${silent === 1 ? "" : "s"} not reporting usage</b><div>
       Those runs happened and cost real money; Ferryman has no count for them, because
       nothing in their output said so. Blank below means unmeasured, not free.</div></div>` : ""}
@@ -3491,9 +3505,17 @@ async function refresh() {
   await render();
 }
 
+/* A press on the page is a click in the making: a redraw between the press and the click
+   removes the button and drops the click. Hold the redraw until the press is over. */
+let pointerHeld = false;
+document.addEventListener("pointerdown", (ev) => { if (ev.target.closest && ev.target.closest("#main")) pointerHeld = true; });
+const pointerDone = () => setTimeout(() => { pointerHeld = false; }, 300);
+document.addEventListener("pointerup", pointerDone);
+document.addEventListener("pointercancel", pointerDone);
+
 function pageIsBusy() {
   const main = $("#main");
-  if (!main) return false;
+  if (!main || pointerHeld) return true;
   const active = document.activeElement;
   if (active && main.contains(active) && /^(INPUT|TEXTAREA|SELECT)$/.test(active.tagName)) return true;
   const sel = window.getSelection && window.getSelection();
