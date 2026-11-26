@@ -632,6 +632,11 @@ enum Command {
         #[command(subcommand)]
         command: Channel,
     },
+    /// The fleet register: every item's short number (FO12) and what it is.
+    Register {
+        #[command(subcommand)]
+        command: Register,
+    },
     /// Interface contracts: one agreed shape that the two halves of a feature build to.
     ///
     /// Any member proposes one; the master locks it; orders that provide or consume it
@@ -1390,6 +1395,36 @@ enum ContractCommand {
         workspace: Option<PathBuf>,
         #[arg(long)]
         json: bool,
+    },
+}
+
+#[derive(Subcommand, Clone)]
+enum Register {
+    /// Give an item from outside the channel its number: `ferry register take --kind request
+    /// --ref <its id> --title "..."`. Returns the number; the outside system quotes it.
+    Take {
+        /// communication, order, request, decision, incident or release (or FC, FO, FR, FD, FI, FV).
+        #[arg(long)]
+        kind: String,
+        /// The outside system's own id for the item. Taking it twice gives the same number.
+        #[arg(long = "ref")]
+        reference: String,
+        #[arg(long)]
+        title: String,
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+    },
+    /// One item's number, title and signature, looked up by its number (FO12 or 12).
+    Show {
+        token: String,
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+    },
+    /// Number every order in the channel that has none, in creation order. Running it again
+    /// gives the same numbers.
+    Rebuild {
+        #[arg(long)]
+        workspace: Option<PathBuf>,
     },
 }
 
@@ -5152,6 +5187,66 @@ async fn run(cli: Cli) -> Result<()> {
         // `channel` is sync, and the Telegram bridge is a long-poll loop that needs the
         // runtime this function already has. Splitting it here keeps every other channel
         // command free of async it does not use.
+        Command::Register { command } => match command {
+            Register::Take {
+                kind,
+                reference,
+                title,
+                workspace,
+            } => {
+                let route = register_route(workspace)?;
+                let kind = ferryman_channel::register::Kind::parse(&kind).ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "{kind} is not a register kind (request, order, ... or FR, FO, ...)"
+                    )
+                })?;
+                let record = ferryman_channel::register::take(&route, kind, &reference, &title)?;
+                println!("{}  {}", record.token(), record.title);
+            }
+            Register::Show { token, workspace } => {
+                let route = register_route(workspace)?;
+                let records = ferryman_channel::register::read(&route)?;
+                let record = ferryman_channel::register::lookup_in(&records, &token)?;
+                println!("{} - {}", record.token(), record.title);
+                println!(
+                    "  issued {} by {}",
+                    record.issued_at.format("%Y-%m-%d %H:%M UTC"),
+                    record.issued_by
+                );
+                let signed = ferryman_channel::register::verified(&record, &route.agents);
+                println!("  signature {}", if signed { "ok" } else { "UNVERIFIED" });
+                if record.kind == ferryman_channel::register::Kind::Order
+                    && let Ok(task) = ferryman_channel::read_task(&route, &record.reference)
+                {
+                    println!(
+                        "  {:?}, holder {}",
+                        task.state(),
+                        task.holder().unwrap_or("-")
+                    );
+                }
+            }
+            Register::Rebuild { workspace } => {
+                let route = register_route(workspace)?;
+                let pending = ferryman_channel::register::number_orders(&route)?;
+                let records = ferryman_channel::register::read(&route)?;
+                for kind in ferryman_channel::register::Kind::ALL {
+                    let count = records.iter().filter(|r| r.kind == kind).count();
+                    println!("  {}  {count}", kind.prefix());
+                }
+                let unverified = records
+                    .iter()
+                    .filter(|r| !ferryman_channel::register::verified(r, &route.agents))
+                    .count();
+                if unverified > 0 {
+                    println!("  {unverified} record(s) UNVERIFIED");
+                }
+                if pending > 0 {
+                    println!(
+                        "  {pending} order(s) number pending: the allocator's key is not on this machine"
+                    );
+                }
+            }
+        },
         Command::Channel { command } => match command {
             Channel::Telegram {
                 workspace,
@@ -10220,6 +10315,15 @@ fn refuse_person_as_machine(attachment: &std::path::Path, name: &str) -> anyhow:
     )
 }
 
+/// The project a `ferry register` command is about: the given directory, or this one.
+fn register_route(workspace: Option<PathBuf>) -> anyhow::Result<ferryman_channel::ProjectRoute> {
+    let start = match workspace {
+        Some(path) => path,
+        None => std::env::current_dir()?,
+    };
+    ferryman_channel::route_for(&start)
+}
+
 fn signing_identity(
     route: &ferryman_channel::ProjectRoute,
     name: &str,
@@ -12662,10 +12766,18 @@ fn channel(command: Channel) -> Result<()> {
             if tasks.is_empty() {
                 println!("no tasks yet");
             }
+            // Orders show their register number, never the long id. An order with no number
+            // yet (no allocator key here) shows `pending` until one can be given.
+            ferryman_channel::register::number_orders(&route)?;
+            let numbers = ferryman_channel::register::read(&route)?;
+            let label = |id: &str| {
+                ferryman_channel::register::order_token(&numbers, id)
+                    .unwrap_or_else(|| "pending".to_owned())
+            };
             for task in tasks {
                 println!(
-                    "  {:<12} {:<14} {:?}",
-                    task.order.id,
+                    "  {:<8} {:<14} {:?}",
+                    label(&task.order.id),
                     task.holder().unwrap_or("-"),
                     task.state()
                 );
@@ -12685,7 +12797,7 @@ fn channel(command: Channel) -> Result<()> {
                     ferryman_channel::TaskState::Open | ferryman_channel::TaskState::Offered { .. }
                 ) && !ferryman_channel::dependencies_satisfied(&route, &task.order)?
                 {
-                    let waiting: Vec<&str> = task
+                    let waiting: Vec<String> = task
                         .order
                         .depends_on
                         .iter()
@@ -12696,7 +12808,7 @@ fn channel(command: Channel) -> Result<()> {
                                     | ferryman_channel::TaskState::Done)
                             )
                         })
-                        .map(String::as_str)
+                        .map(|id| label(id))
                         .collect();
                     println!("               waiting on {}", waiting.join(", "));
                 }

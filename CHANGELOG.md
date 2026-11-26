@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+Every item a person sees has a short number: orders are `FO1`, `FO2`, and so on, in creation order, and never reused. Kinds are `FC` communication, `FO` order, `FR` request from an outside system, `FD` decision, `FI` incident, `FV` release.
+
+- `ferry channel tasks` shows the number in place of the long order id. An order that cannot be numbered here shows `pending`.
+- `ferry register show FO12` (or `12` when only one kind has it) shows the item, who issued it, and whether its signature verifies.
+- `ferry register take --kind request --ref <its id> --title "..."` gives an outside system a number. Taking the same reference again returns the same number.
+- `ferry register rebuild` numbers every order that has none, in creation order. Running it twice gives the same numbers.
+
+The register is one signed, append-only file in the channel (`register.jsonl`). Only the master, with its key on this machine, issues numbers. Not yet: Telegram and dashboard numbers, numbers for messages, decisions, incidents and releases, and `FO12` accepted by the other channel commands.
+
 ## v0.6.4 - 2026-11-22
 
 Ferryman has Josh's logo: a ferryman poling a flat boat with a gold lantern at the bow, on a navy tile. Josh's sheet is the master copy (`assets/brand/source`); `assets/brand/build.py` cuts, traces and renders every SVG, PNG, ICO and ICNS from it under the old file names, so the tray, README and docs pick it up unchanged. The dashboard has a favicon.

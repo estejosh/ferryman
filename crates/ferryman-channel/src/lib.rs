@@ -49,6 +49,7 @@ pub mod lanes;
 pub mod learning;
 pub mod lease;
 pub mod ledger;
+pub mod register;
 pub mod licensing;
 pub mod maillane;
 pub mod marvin;
