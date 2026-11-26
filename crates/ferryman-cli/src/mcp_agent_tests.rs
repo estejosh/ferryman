@@ -1285,7 +1285,7 @@ fn the_update_tool_exists_only_in_the_admin_group() {
         .collect();
     assert_eq!(
         names,
-        ["ferry_get", "ferry_search", "ferry_status", "ferry_update"]
+        ["ferry_get", "ferry_search", "ferry_find", "ferry_status", "ferry_update"]
     );
     assert!(!core_tools().iter().any(|t| t["name"] == "ferry_update"));
 }
