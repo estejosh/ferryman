@@ -4099,8 +4099,14 @@ pub fn discover_attachment(start: &Path) -> Option<PathBuf> {
         current = directory.parent();
     }
     // A git worktree sits outside its repository's folder, so the walk above never meets
-    // the repository's `.ferryman`. Ask git for the shared `.git` directory and look beside
-    // its main checkout instead. `git -C start` makes a relative answer relative to `start`.
+    // the repository's `.ferryman`. Look beside its main checkout instead.
+    let candidate = main_checkout(start)?.join(".ferryman");
+    candidate.join("bridge.toml").is_file().then_some(candidate)
+}
+
+/// The main checkout of the git repository `start` belongs to. For a worktree that is not
+/// the worktree's own folder. `git -C start` makes a relative answer relative to `start`.
+fn main_checkout(start: &Path) -> Option<PathBuf> {
     let output = std::process::Command::new("git")
         .arg("-C")
         .arg(start)
@@ -4111,11 +4117,7 @@ pub fn discover_attachment(start: &Path) -> Option<PathBuf> {
         return None;
     }
     let common = start.join(String::from_utf8_lossy(&output.stdout).trim());
-    let candidate = common.parent()?.join(".ferryman");
-    candidate
-        .join("bridge.toml")
-        .is_file()
-        .then_some(candidate)
+    common.parent().map(Path::to_path_buf)
 }
 
 /// Read the route an attachment describes.
@@ -4540,15 +4542,17 @@ pub fn register_expected_agent(
 /// there is nothing to find - "no channel here" is a normal situation for a new user,
 /// not an error worth a backtrace.
 pub fn route_for(start: &Path) -> Result<ProjectRoute> {
-    let attachment = discover_attachment(start).with_context(|| {
-        format!(
-            // Names the command that fixes it, not a script in a repository the reader
-            // may not have checked out. An agent that hits this needs one runnable line.
-            "no Ferryman channel found in {} or any parent directory; run 'ferry enable --email you@example.com' here",
-            start.display()
-        )
-    })?;
-    let route = load_route(&attachment)?;
+    let route = match discover_attachment(start) {
+        Some(attachment) => load_route(&attachment)?,
+        None => route_from_root(start, crate::ferry::find_root()).with_context(|| {
+            format!(
+                // Names the command that fixes it, not a script in a repository the reader
+                // may not have checked out. An agent that hits this needs one runnable line.
+                "no Ferryman channel found in {} or any parent directory; run 'ferry enable --email you@example.com' here",
+                start.display()
+            )
+        })?,
+    };
     // Note where this project was, so the fleet can be found later without guessing from
     // whichever directory a command happened to be run in. Best-effort and rate-limited;
     // see `known`. Hooked here because this is the one funnel every command already goes
@@ -4556,6 +4560,25 @@ pub fn route_for(start: &Path) -> Result<ProjectRoute> {
     // one that will be incomplete exactly when it matters.
     known::remember(&route);
     Ok(route)
+}
+
+/// The route of the project whose repository `start` is a checkout of, as the ferry root
+/// records it, for a checkout with no `.ferryman` the walk or git can find from here.
+fn route_from_root(start: &Path, root: Option<crate::ferry::Root>) -> Option<ProjectRoute> {
+    let main = main_checkout(start)?;
+    let root = root?;
+    let entry = root.projects().into_iter().find(|entry| {
+        entry
+            .repo
+            .iter()
+            .chain(&entry.human_checkouts)
+            .any(|place| crate::ferry::same_place(place, &main))
+    })?;
+    entry
+        .route(&root)
+        .ok()
+        .filter(|(_, checkout)| *checkout)
+        .map(|(route, _)| route)
 }
 
 /// Whether `message_id` has been acknowledged: its acknowledgement file is live, or
@@ -9586,12 +9609,87 @@ mod serverless_tests {
         git(&workspace, &["init", "-q"]);
         git(&workspace, &["commit", "-q", "--allow-empty", "-m", "base"]);
         let worktree = temp.path().join("wt-kit-plan");
-        git(&workspace, &["worktree", "add", "-q", "-b", "kit", worktree.to_str().unwrap()]);
+        git(
+            &workspace,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "kit",
+                worktree.to_str().unwrap(),
+            ],
+        );
         assert_eq!(
             discover_attachment(&worktree).expect("the repo's channel, via git"),
             workspace.join(".ferryman")
         );
         assert_eq!(route_for(&worktree).unwrap().project_id, "demo");
+
+        // The ferry root's record of the repo gives the same route, without the walk or git.
+        let root = crate::ferry::Root::create(&temp.path().join("ferry")).unwrap();
+        assert!(
+            root.adopt(
+                "demo",
+                &workspace.join(".ferryman").join("ferryman"),
+                Some(&workspace)
+            )
+            .unwrap()
+        );
+        assert_eq!(
+            route_from_root(&worktree, Some(root))
+                .expect("the root's record of the repo")
+                .project_id,
+            "demo"
+        );
+
+        // A hand-in cut from the worktree is listed with a valid signature.
+        let identity = AgentIdentity::from_seed("kit-agent", [5u8; 32]);
+        let route = route_for(&worktree).unwrap();
+        crate::register_agent(
+            &route,
+            &AgentRoute {
+                name: identity.name().into(),
+                role: "worker".into(),
+                capabilities: Vec::new(),
+                public_key: Some(identity.public_key_hex()),
+                encryption_key: None,
+            },
+        )
+        .unwrap();
+        let base = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&worktree)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap();
+        let base = String::from_utf8_lossy(&base.stdout).trim().to_string();
+        std::fs::write(
+            worktree.join("kit.txt"),
+            "plan
+",
+        )
+        .unwrap();
+        git(&worktree, &["add", "kit.txt"]);
+        git(&worktree, &["commit", "-q", "-m", "kit plan"]);
+        let work = crate::handin::work_dir(&route);
+        crate::handin::create(
+            &route,
+            &identity,
+            &work,
+            "bl-kit-plan-1122",
+            &crate::handin::Cut {
+                repo: &worktree,
+                base: Some(&base),
+                head: "HEAD",
+                branch: "kit",
+            },
+        )
+        .unwrap();
+        let listed = crate::handin::list(&route, &work).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].order, "bl-kit-plan-1122");
+        assert_eq!(listed[0].signature, "valid");
     }
 
     #[test]
