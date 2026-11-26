@@ -3,7 +3,7 @@
 //! See [`ferryman_iroh`]. The lane itself runs inside `ferry agent run --all-projects`;
 //! these commands only prepare a machine and look at it, so nothing here listens.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -114,8 +114,8 @@ pub(crate) fn publish_new_channel(route: &ProjectRoute, agent: &str) -> Option<S
         return None;
     }
     let key = ferryman_iroh::load_key(&ferryman_iroh::machine_dir().ok()?).ok()??;
-    let identity = ferryman_channel::AgentIdentity::load_existing(agent, &route.attachment)
-        .ok()??;
+    let identity =
+        ferryman_channel::AgentIdentity::load_existing(agent, &route.attachment).ok()??;
     let (_, failed) = ferryman_iroh::publish_everywhere(
         std::slice::from_ref(route),
         &identity,
@@ -132,13 +132,8 @@ fn cleanup(apply: bool, mut retired: Vec<String>) -> Result<()> {
     use ferryman_ops::syncthing::{CleanupStep, plan_cleanup};
     let root = root()?;
     retired.extend(ferryman_ops::rootconfig::RootConfig::load(&root).syncthing_retired);
-    let channels: Vec<(String, PathBuf)> = root
-        .projects()
-        .into_iter()
-        .map(|entry| (format!("{}-ferryman", entry.project_id), entry.channel))
-        .collect();
     let folders = ferryman_channel::syncthing_folders()?;
-    let plan = plan_cleanup(&folders, &channels, &retired);
+    let plan = plan_cleanup(&folders, &retired);
     if plan.is_empty() {
         println!("nothing to clean up in Syncthing");
     }
@@ -153,7 +148,11 @@ fn cleanup(apply: bool, mut retired: Vec<String>) -> Result<()> {
             CleanupStep::Unshare { id, path, devices } => {
                 println!("{} {id} from {}", verb_unshare(apply), devices.join(", "));
                 if apply {
-                    ferryman_channel::syncthing_unshare_folder_id(id, Path::new(path), devices)?;
+                    ferryman_channel::syncthing_unshare_folder_id(
+                        id,
+                        std::path::Path::new(path),
+                        devices,
+                    )?;
                 }
             }
         }

@@ -6,7 +6,7 @@
 //! ```toml
 //! [git]
 //! # How `ferry repos sync` forms the remote of a project it has no checkout of.
-//! # beastly clones over https with its credential helper; grouchly over its ssh alias.
+//! # A machine may clone over https with its credential helper, another over an ssh alias.
 //! remote_template = "git@github-estejosh:estejosh/{project}.git"
 //!
 //! # Tried after `remote_template` when that one cannot be used (its remote helper is not
@@ -169,7 +169,10 @@ impl RootConfig {
                 .get("enabled")
                 .and_then(toml::Value::as_bool)
                 .unwrap_or(false);
-            if let Some(list) = section.get("retired_devices").and_then(toml::Value::as_array) {
+            if let Some(list) = section
+                .get("retired_devices")
+                .and_then(toml::Value::as_array)
+            {
                 config.syncthing_retired = list
                     .iter()
                     .filter_map(toml::Value::as_str)

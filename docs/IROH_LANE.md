@@ -71,8 +71,8 @@ the other machines' workers use to file the channel and put the worker on its ro
 not create Syncthing shares: those need `[syncthing] enabled = true` in `ferry.toml`.
 
 To drop what Syncthing left behind: `ferry lane cleanup` lists, `ferry lane cleanup --apply`
-removes. It judges `<project>-ferryman` folders only: a folder whose channel is gone is removed,
-and the devices in `[syncthing] retired_devices` (or `--device ID`) are unshared from the rest.
+removes. It judges `<project>-ferryman` folders only: a folder whose channel path is gone from disk is removed,
+and the devices in `[syncthing] retired_devices` (or `--device ID`) are unshared from every folder whose path is still on disk.
 
 ## Relays: ours, iroh's public ones, or none
 

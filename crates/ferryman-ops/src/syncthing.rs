@@ -713,22 +713,24 @@ pub enum CleanupStep {
     },
 }
 
-/// Work out what to clean up. Pure: `folders` is what Syncthing has, `channels` the folder
-/// ids and paths of the channels this machine has now, `retired` the device ids to drop.
-/// Only `<project>-ferryman` folders are judged, and the fleet folder never is.
+/// Work out what to clean up. `folders` is what Syncthing has, `retired` the device ids to
+/// drop. A folder whose path is gone is a channel that no longer exists here; a folder whose
+/// path is still on disk is kept (archived and placed-by-hand channels count) and only has the
+/// retired devices unshared. Only `<project>-ferryman` folders are judged; the fleet folder
+/// never is.
 #[must_use]
 pub fn plan_cleanup(
     folders: &[ferryman_channel::SyncthingFolder],
-    channels: &[(String, std::path::PathBuf)],
     retired: &[String],
 ) -> Vec<CleanupStep> {
     let mut steps = Vec::new();
     for folder in folders {
-        if !folder.id.ends_with("-ferryman") || folder.id == ferryman_channel::licensing::FLEET_FOLDER_ID
+        if !folder.id.ends_with("-ferryman")
+            || folder.id == ferryman_channel::licensing::FLEET_FOLDER_ID
         {
             continue;
         }
-        if !channels.iter().any(|(id, _)| id == &folder.id) {
+        if !std::path::Path::new(&folder.path).exists() {
             steps.push(CleanupStep::RemoveFolder {
                 id: folder.id.clone(),
             });
@@ -756,30 +758,31 @@ mod cleanup_tests {
     use super::*;
     use ferryman_channel::SyncthingFolder;
 
-    fn folder(id: &str, devices: &[&str]) -> SyncthingFolder {
+    fn folder(id: &str, path: &str, devices: &[&str]) -> SyncthingFolder {
         SyncthingFolder {
             id: id.into(),
-            path: format!("/comms/{id}"),
+            path: path.into(),
             devices: devices.iter().map(|d| (*d).into()).collect(),
         }
     }
 
     #[test]
     fn retired_devices_and_dead_channels_are_listed_and_the_rest_is_left() {
+        let live = std::env::temp_dir().display().to_string();
+        let gone = "/nonexistent/ferry/gone-ferryman";
         let folders = [
-            folder("live-ferryman", &["good", "phone"]),
-            folder("gone-ferryman", &["good"]),
-            folder("ferryman-fleet", &["phone"]),
-            folder("photos", &["phone"]),
+            folder("live-ferryman", &live, &["good", "phone"]),
+            folder("gone-ferryman", gone, &["good"]),
+            folder("ferryman-fleet", gone, &["phone"]),
+            folder("photos", gone, &["phone"]),
         ];
-        let channels = [("live-ferryman".to_owned(), "/comms/live-ferryman".into())];
-        let plan = plan_cleanup(&folders, &channels, &["phone".to_owned()]);
+        let plan = plan_cleanup(&folders, &["phone".to_owned()]);
         assert_eq!(
             plan,
             vec![
                 CleanupStep::Unshare {
                     id: "live-ferryman".into(),
-                    path: "/comms/live-ferryman".into(),
+                    path: live,
                     devices: vec!["phone".into()],
                 },
                 CleanupStep::RemoveFolder {
