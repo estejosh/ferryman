@@ -4099,6 +4099,22 @@ pub fn discover_attachment(start: &Path) -> Option<PathBuf> {
         }
         current = directory.parent();
     }
+    // A linked git worktree may live outside the enabled checkout (agents work in
+    // `<root>/work/...`), so follow its `.git` file back to the main checkout.
+    let mut current = Some(start);
+    while let Some(directory) = current {
+        if let Ok(text) = fs::read_to_string(directory.join(".git")) {
+            let gitdir = text.strip_prefix("gitdir:")?.trim();
+            let main = Path::new(gitdir)
+                .ancestors()
+                .find(|p| p.file_name().is_some_and(|n| n == ".git"))?;
+            return main.parent().and_then(|root| {
+                let candidate = root.join(".ferryman");
+                candidate.join("bridge.toml").is_file().then_some(candidate)
+            });
+        }
+        current = directory.parent();
+    }
     None
 }
 
@@ -9551,6 +9567,26 @@ mod serverless_tests {
         let deep = workspace.join("crates/thing/src");
         fs::create_dir_all(&deep).unwrap();
         let found = discover_attachment(&deep).expect("walk upwards like git does");
+        assert_eq!(found, workspace.join(".ferryman"));
+    }
+
+    #[test]
+    fn a_linked_worktree_outside_the_checkout_finds_the_checkouts_channel() {
+        let (_temp, workspace) = attached();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let tree = elsewhere.path().join("work/x");
+        fs::create_dir_all(&tree).unwrap();
+        let gitdir = workspace.join(".git/worktrees/x");
+        fs::write(
+            tree.join(".git"),
+            format!(
+                "gitdir: {}
+",
+                gitdir.display()
+            ),
+        )
+        .unwrap();
+        let found = discover_attachment(&tree).expect("follow .git back to the checkout");
         assert_eq!(found, workspace.join(".ferryman"));
     }
 
