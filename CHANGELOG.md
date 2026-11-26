@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+`ferry directives since <N>` and `ferry_join` tell a session what changed in the operator's directives since the version it last read, instead of making it re-read the file; agents record that version in their presence (docs/DIRECTIVES.md).
+
 ## v0.6.4 - 2026-11-22
 
 Ferryman has Josh's logo: a ferryman poling a flat boat with a gold lantern at the bow, on a navy tile. Josh's sheet is the master copy (`assets/brand/source`); `assets/brand/build.py` cuts, traces and renders every SVG, PNG, ICO and ICNS from it under the old file names, so the tray, README and docs pick it up unchanged. The dashboard has a favicon.

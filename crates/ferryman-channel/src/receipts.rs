@@ -94,6 +94,10 @@ pub struct Presence {
     /// verifies the record.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub layout: Option<u32>,
+    /// The directives version this agent last read, so the head can see who is behind.
+    /// Outside the signature, like `layout`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub directives_seen: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signed_by: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -622,10 +626,12 @@ pub fn refresh_presence(
         bail!("agent name must be a path-safe identifier")
     }
     let path = presence_path(route, agent);
+    let mut directives_seen = None;
     if let Ok(text) = fs::read_to_string(&path)
         && let Ok(existing) = serde_json::from_str::<Presence>(&text)
         && existing.agent.eq_ignore_ascii_case(agent)
     {
+        directives_seen = existing.directives_seen;
         let since = now.signed_duration_since(existing.seen_at);
         if since >= Duration::zero() && since < Duration::seconds(PRESENCE_REFRESH_SECS) {
             return Ok(false);
@@ -639,12 +645,61 @@ pub fn refresh_presence(
         paused,
         held,
         layout: Some(channel_layout(route)),
+        directives_seen,
         signed_by: Some(agent.to_string()),
         signature: None,
     };
     presence.signature = Some(identity.sign_bytes(presence_payload(&presence).as_bytes()));
     write_task_file(&path, &presence)?;
     Ok(true)
+}
+
+/// The directives version `agent` last recorded in its presence, if any.
+#[must_use]
+pub fn directives_seen(route: &ProjectRoute, agent: &str) -> Option<u32> {
+    let text = fs::read_to_string(presence_path(route, agent)).ok()?;
+    serde_json::from_str::<Presence>(&text)
+        .ok()?
+        .directives_seen
+}
+
+/// Record the directives version this agent has read. Only rewrites when it changed, and
+/// only an existing presence (the worker's own refresh makes the file; a seat that has
+/// none gets a minimal one signed by its own key).
+pub fn record_directives_seen(
+    route: &ProjectRoute,
+    identity: &AgentIdentity,
+    version: u32,
+    now: DateTime<Utc>,
+) -> Result<()> {
+    let agent = identity.name();
+    if !is_safe_component(agent) {
+        bail!("agent name must be a path-safe identifier")
+    }
+    let path = presence_path(route, agent);
+    let mut presence = fs::read_to_string(&path)
+        .ok()
+        .and_then(|t| serde_json::from_str::<Presence>(&t).ok())
+        .filter(|p| p.agent.eq_ignore_ascii_case(agent))
+        .unwrap_or_else(|| Presence {
+            agent: agent.to_string(),
+            machine: machine_label(),
+            seen_at: now,
+            ferry_version: String::new(),
+            paused: false,
+            held: None,
+            layout: Some(channel_layout(route)),
+            directives_seen: None,
+            signed_by: None,
+            signature: None,
+        });
+    if presence.directives_seen == Some(version) {
+        return Ok(());
+    }
+    presence.directives_seen = Some(version);
+    presence.signed_by = Some(agent.to_string());
+    presence.signature = Some(identity.sign_bytes(presence_payload(&presence).as_bytes()));
+    write_task_file(&path, &presence)
 }
 
 /// Every worker's presence in this channel, newest first, one per agent.
@@ -1600,6 +1655,7 @@ mod tests {
             paused: false,
             held: None,
             layout: None,
+            directives_seen: None,
             signed_by: None,
             signature: None,
         };

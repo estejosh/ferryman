@@ -21,6 +21,7 @@ pub mod attach;
 pub mod buildgate;
 pub mod console;
 pub mod digest;
+pub mod directives;
 pub mod doctor;
 pub mod enable;
 pub mod engines;
