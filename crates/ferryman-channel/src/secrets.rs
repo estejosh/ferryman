@@ -403,6 +403,34 @@ pub fn set_secret(
     Ok(path)
 }
 
+/// Seal an existing secret to more recipients: a new identity (a head on the same machine
+/// as the worker, say) that the master wants to be able to use it.
+///
+/// `holder` must already be a recipient, because only a recipient can read the value; the
+/// envelope is rewritten and signed by `signer` with the old recipients kept and `add`
+/// appended. Returns the full recipient list.
+pub fn reseal(
+    route: &ProjectRoute,
+    signer: &AgentIdentity,
+    name: &str,
+    holder: &EncryptionIdentity,
+    add: &[String],
+) -> Result<Vec<String>> {
+    let value = open_secret(route, name, holder)?;
+    let mut recipients: Vec<String> = read_envelope(&envelope_path(route, name))?
+        .recipients
+        .into_iter()
+        .map(|slot| slot.recipient)
+        .collect();
+    for new in add {
+        if !recipients.iter().any(|r| r.eq_ignore_ascii_case(new)) {
+            recipients.push(new.clone());
+        }
+    }
+    set_secret(route, signer, name, &value, &recipients)?;
+    Ok(recipients)
+}
+
 /// Seal `value` to each named recipient, one slot per recipient.
 ///
 /// The one place recipients are resolved against the roster and sealed to, so a sealed
@@ -716,6 +744,34 @@ mod tests {
         for agent in roster {
             crate::write_roster_entry(&route.communications.join("agents"), agent).unwrap();
         }
+    }
+
+    #[test]
+    fn a_secret_can_be_resealed_to_a_second_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let harbor = recipient(dir.path(), "a");
+        let charon = EncryptionIdentity::load_or_create_in(
+            "charon",
+            &dir.path().join("b"),
+            Some(dir.path().join("b-machine")),
+        )
+        .unwrap();
+        let route = test_route(dir.path());
+        let mut roster = roster_with(&harbor);
+        roster.push(AgentRoute {
+            name: "charon".into(),
+            role: "head".into(),
+            capabilities: Vec::new(),
+            public_key: None,
+            encryption_key: Some(charon.public_key_hex()),
+        });
+        write_roster(&route, &roster);
+        set_secret(&route, &signer(), "KEY", "s3", &["harbor".into()]).unwrap();
+        assert!(open_secret(&route, "KEY", &charon).is_err());
+        let all = reseal(&route, &signer(), "KEY", &harbor, &["charon".into()]).unwrap();
+        assert_eq!(all, ["harbor", "charon"]);
+        assert_eq!(open_secret(&route, "KEY", &charon).unwrap(), "s3");
+        assert_eq!(open_secret(&route, "KEY", &harbor).unwrap(), "s3");
     }
 
     #[test]

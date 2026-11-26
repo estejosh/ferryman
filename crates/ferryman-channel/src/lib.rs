@@ -1571,11 +1571,21 @@ pub fn claim_order(route: &ProjectRoute, order_id: &str, agent: &str) -> Result<
     if !is_safe_component(order_id) {
         bail!("order id must be a path-safe identifier")
     }
+    // An order addressed to someone else is not this agent's to claim, whatever its
+    // own loop believes: a written claim would hold the order (see `Task::holder`) and the
+    // addressee, a head on the same machine, would never see it.
     let claim = Claim {
         order_id: order_id.to_string(),
         agent: agent.to_string(),
         claimed_at: Utc::now(),
     };
+    if let Ok(task) = read_task(route, order_id)
+        && let Some(assignee) = task.assignee()
+        && !addressed_to_in(assignee, agent, &route.agents)
+    {
+        // Not written: the order stays with its addressee, as before.
+        return Ok(claim);
+    }
     let path = agent_task_dir(route, order_id, agent).join(format!("claim.{agent}.json"));
     // Re-claiming keeps the ORIGINAL timestamp: refreshing it would let a latecomer
     // win a race it already lost by simply claiming again.
@@ -2104,6 +2114,25 @@ pub fn addressed_to(assignee: &str, agent: &str) -> bool {
             .any(|part| part.eq_ignore_ascii_case(assignee))
 }
 
+/// [`addressed_to`], knowing who is on the roster, so two identities on one machine stay apart.
+///
+/// An exact name always wins: an order to a name the roster holds is for that identity
+/// alone, even when the name is also a segment of another agent's name (a head called
+/// after the machine it runs on must not be claimed by the worker on that machine). And an
+/// agent whose roster role is `head` is not reached by a machine address: "send it to
+/// <machine>" means the machine's workers.
+#[must_use]
+pub fn addressed_to_in(assignee: &str, agent: &str, roster: &[AgentRoute]) -> bool {
+    if agent.eq_ignore_ascii_case(assignee) {
+        return true;
+    }
+    let named = |name: &str| roster.iter().find(|a| a.name.eq_ignore_ascii_case(name));
+    if named(assignee).is_some() || named(agent).is_some_and(|a| a.role == "head") {
+        return false;
+    }
+    addressed_to(assignee, agent)
+}
+
 pub fn work_for(route: &ProjectRoute, agent: &str) -> Result<Vec<Task>> {
     work_among(route, agent, list_tasks(route)?)
 }
@@ -2114,6 +2143,7 @@ pub fn work_for(route: &ProjectRoute, agent: &str) -> Result<Vec<Task>> {
 /// it writes whether or not it may work, and for the work itself. Reading every task
 /// directory twice to answer both would double the cost of a pass for nothing.
 pub fn work_among(route: &ProjectRoute, agent: &str, tasks: Vec<Task>) -> Result<Vec<Task>> {
+    let roster = &route.agents;
     let mut out = Vec::new();
     for task in tasks {
         // The same trust boundary the loop enforces before it acts. This was missing
@@ -2138,7 +2168,7 @@ pub fn work_among(route: &ProjectRoute, agent: &str, tasks: Vec<Task>) -> Result
             TaskState::Open | TaskState::Offered { .. } => {
                 if task
                     .assignee()
-                    .is_none_or(|assignee| addressed_to(assignee, agent))
+                    .is_none_or(|assignee| addressed_to_in(assignee, agent, roster))
                 {
                     out.push(task);
                 }
@@ -10487,6 +10517,45 @@ mod work_over_files_tests {
         // Stale stays display-only: still held, not up for grabs.
         assert!(work_for(&route, "wisp").unwrap().is_empty());
         assert_eq!(work_for(&route, "fang").unwrap().len(), 1);
+    }
+
+
+    /// Charon (the head) and Crane (the worker) share a machine. Orders to the head, by name
+    /// or by a machine address, must never reach the worker's claim loop, and the worker
+    /// must not be able to claim them even by hand.
+    #[test]
+    fn an_order_to_the_head_is_invisible_to_the_worker_on_the_same_machine() {
+        let (_t, mut route, mut ids) = signed_channel();
+        let mut add = |name: &str, role: &str| {
+            let id = AgentIdentity::load_or_create(name, &route.attachment).unwrap();
+            route.agents.push(AgentRoute {
+                name: name.into(),
+                role: role.into(),
+                capabilities: Vec::new(),
+                public_key: Some(id.public_key_hex()),
+                encryption_key: None,
+            });
+            ids.insert(name.into(), id);
+        };
+        // The head is named after its machine, which is a segment of the worker's name.
+        add("grouchly", "head");
+        add("crane-grouchly", "worker");
+        add("charon-box", "head");
+        add("ichabod-box", "worker");
+        assert_ne!(ids["grouchly"].public_key_hex(), ids["crane-grouchly"].public_key_hex());
+
+        issue_order(&route, &signed(&ids, order("to-head", Some("grouchly"), false))).unwrap();
+        assert!(work_for(&route, "crane-grouchly").unwrap().is_empty());
+        assert_eq!(work_for(&route, "grouchly").unwrap().len(), 1);
+        claim_order(&route, "to-head", "crane-grouchly").unwrap();
+        assert_eq!(read_task(&route, "to-head").unwrap().holder(), Some("grouchly"));
+        claim_order(&route, "to-head", "grouchly").unwrap();
+        assert_eq!(read_task(&route, "to-head").unwrap().holder(), Some("grouchly"));
+
+        // A machine address reaches the machine's workers, not its head.
+        issue_order(&route, &signed(&ids, order("to-machine", Some("box"), false))).unwrap();
+        assert!(work_for(&route, "charon-box").unwrap().is_empty());
+        assert_eq!(work_for(&route, "ichabod-box").unwrap().len(), 1);
     }
 
     #[test]

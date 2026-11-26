@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+A head identity can sit next to the worker on one machine (docs/HEAD_IDENTITY.md). `--as <identity>` (or `FERRYMAN_AS`) picks the identity for any command that took `--agent`, ahead of the shared `agent.toml`. An order addressed to an exact roster name is for that identity alone, a `head` is not reached by a machine address, and `claim_order` ignores an agent the order is not addressed to. `ferry channel secret reseal` seals a secret to a new identity.
+
 ## v0.6.4 - 2026-11-22
 
 Ferryman has Josh's logo: a ferryman poling a flat boat with a gold lantern at the bow, on a navy tile. Josh's sheet is the master copy (`assets/brand/source`); `assets/brand/build.py` cuts, traces and renders every SVG, PNG, ICO and ICNS from it under the old file names, so the tray, README and docs pick it up unchanged. The dashboard has a favicon.

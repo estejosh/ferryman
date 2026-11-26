@@ -159,7 +159,7 @@ enum Command {
         #[arg(long)]
         project: Option<String>,
         /// This agent's name. Defaults to this machine's name.
-        #[arg(long, value_parser = agent_name)]
+        #[arg(long, visible_alias = "as", value_parser = agent_name)]
         agent: Option<String>,
         /// Name this as an unattended worker: `ichabod-<machine>-<engine>`.
         ///
@@ -565,7 +565,7 @@ enum Command {
     /// credentials in the chat.
     Telegram {
         /// The bridge's own identity. Defaults to telegram-<this machine>.
-        #[arg(long, value_parser = agent_name)]
+        #[arg(long, visible_alias = "as", value_parser = agent_name)]
         agent: Option<String>,
         /// Serve every channel under this folder instead of the ferry root's projects.
         #[arg(long)]
@@ -716,7 +716,7 @@ enum Command {
         #[arg(long)]
         project: Option<String>,
         /// Load one agent's specialization profile on top of the shared memory.
-        #[arg(long, value_parser = agent_name)]
+        #[arg(long, visible_alias = "as", value_parser = agent_name)]
         agent: Option<String>,
         /// List the agents that have memory, with a one-line summary each — the
         /// chooser for deciding whose memory to load.
@@ -999,7 +999,7 @@ enum ReleaseCommand {
         #[arg(long)]
         workspace: Option<PathBuf>,
         /// Who is preparing it. Defaults to the only agent this machine holds a key for.
-        #[arg(long, value_parser = agent_name)]
+        #[arg(long, visible_alias = "as", value_parser = agent_name)]
         agent: Option<String>,
         /// The version, as the tag will spell it.
         #[arg(long)]
@@ -1038,7 +1038,7 @@ enum MarvinCommand {
         #[arg(long)]
         workspace: Option<PathBuf>,
         /// Whose brief. Defaults to the only agent this machine holds a key for.
-        #[arg(long, value_parser = agent_name)]
+        #[arg(long, visible_alias = "as", value_parser = agent_name)]
         agent: Option<String>,
         /// One line: what this is all for right now.
         #[arg(long)]
@@ -1073,7 +1073,7 @@ enum MarvinCommand {
         #[arg(long)]
         workspace: Option<PathBuf>,
         /// Whose brief to resume from. Defaults to the most recently updated.
-        #[arg(long, value_parser = agent_name)]
+        #[arg(long, visible_alias = "as", value_parser = agent_name)]
         agent: Option<String>,
     },
     /// Every page of Marvin's memory, newest first, with its age and whether it
@@ -1091,7 +1091,7 @@ enum MarvinCommand {
         #[arg(long)]
         workspace: Option<PathBuf>,
         /// Who is taking it. Defaults to the only agent this machine holds a key for.
-        #[arg(long, value_parser = agent_name)]
+        #[arg(long, visible_alias = "as", value_parser = agent_name)]
         agent: Option<String>,
         /// Why you are taking over. Worth more to whoever reads the succession
         /// later than the timestamps are.
@@ -1109,7 +1109,7 @@ enum MarvinCommand {
         #[arg(long)]
         workspace: Option<PathBuf>,
         /// Who is releasing. Defaults to the only agent this machine holds a key for.
-        #[arg(long, value_parser = agent_name)]
+        #[arg(long, visible_alias = "as", value_parser = agent_name)]
         agent: Option<String>,
         /// Why. Read by whoever picks it up.
         #[arg(long, default_value = "")]
@@ -1315,7 +1315,7 @@ enum Communications {
         #[arg(long)]
         workspace: Option<PathBuf>,
         /// The signing agent name. Defaults to this machine's name.
-        #[arg(long, value_parser = agent_name)]
+        #[arg(long, visible_alias = "as", value_parser = agent_name)]
         agent: Option<String>,
         #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
         dry_run: bool,
@@ -1342,7 +1342,7 @@ enum ContractCommand {
         #[arg(long)]
         workspace: Option<PathBuf>,
         /// Who is proposing. Defaults to this machine's name.
-        #[arg(long, value_parser = agent_name)]
+        #[arg(long, visible_alias = "as", value_parser = agent_name)]
         agent: Option<String>,
     },
     /// Lock a proposed contract. Only the master signs this.
@@ -1455,7 +1455,7 @@ enum Channel {
         /// `agent = "operator"` will default to seating the operator, who already has a
         /// key everywhere, and report "already has it" nineteen times while seating
         /// nothing. Name it explicitly when you mean a machine.
-        #[arg(long, value_parser = agent_name)]
+        #[arg(long, visible_alias = "as", value_parser = agent_name)]
         agent: Option<String>,
         /// What to call it in the rosters it is published to.
         #[arg(long, default_value = "operator")]
@@ -1528,7 +1528,7 @@ enum Channel {
         /// Who is issuing it. Defaults to this machine's name. Give the name this
         /// agent joined under, or the order is signed by an identity the roster
         /// does not know and every reader reports it as UnknownSigner.
-        #[arg(long, value_parser = agent_name)]
+        #[arg(long, visible_alias = "as", value_parser = agent_name)]
         agent: Option<String>,
         /// Task id, e.g. t-4f2a.
         #[arg(long)]
@@ -1636,7 +1636,7 @@ enum Channel {
         #[arg(long)]
         workspace: Option<PathBuf>,
         /// Who is importing. Defaults to this machine's name.
-        #[arg(long, value_parser = agent_name)]
+        #[arg(long, visible_alias = "as", value_parser = agent_name)]
         agent: Option<String>,
         /// A name for the source, e.g. "linear". Becomes part of each order id.
         #[arg(long)]
@@ -1658,7 +1658,7 @@ enum Channel {
         #[arg(long)]
         workspace: Option<PathBuf>,
         /// Who is importing. Defaults to this machine's name.
-        #[arg(long, value_parser = agent_name)]
+        #[arg(long, visible_alias = "as", value_parser = agent_name)]
         agent: Option<String>,
         /// Seconds between polls when a source has no interval of its own.
         #[arg(long, default_value_t = 60)]
@@ -1679,7 +1679,7 @@ enum Channel {
         #[arg(long)]
         workspace: Option<PathBuf>,
         /// Who is interrupting. Defaults to this machine's name.
-        #[arg(long, value_parser = agent_name)]
+        #[arg(long, visible_alias = "as", value_parser = agent_name)]
         agent: Option<String>,
         #[arg(long)]
         order: String,
@@ -1694,14 +1694,14 @@ enum Channel {
     Work {
         #[arg(long)]
         workspace: Option<PathBuf>,
-        #[arg(long, value_parser = agent_name)]
+        #[arg(long, visible_alias = "as", value_parser = agent_name)]
         agent: Option<String>,
     },
     /// Stake a claim on an open order.
     Claim {
         #[arg(long)]
         workspace: Option<PathBuf>,
-        #[arg(long, value_parser = agent_name)]
+        #[arg(long, visible_alias = "as", value_parser = agent_name)]
         agent: Option<String>,
         id: String,
     },
@@ -1709,7 +1709,7 @@ enum Channel {
     Submit {
         #[arg(long)]
         workspace: Option<PathBuf>,
-        #[arg(long, value_parser = agent_name)]
+        #[arg(long, visible_alias = "as", value_parser = agent_name)]
         agent: Option<String>,
         /// The result. Use --result-file for anything longer than a line.
         #[arg(
@@ -1794,7 +1794,7 @@ enum Channel {
         #[arg(long)]
         force_no_grace: bool,
         /// Who is compacting. Defaults to this machine's name.
-        #[arg(long, value_parser = agent_name)]
+        #[arg(long, visible_alias = "as", value_parser = agent_name)]
         agent: Option<String>,
     },
     /// Delete one channel file, signed and propagated: writes a tombstone and removes it
@@ -1806,7 +1806,7 @@ enum Channel {
         /// The channel-relative path, `/`-separated.
         path: String,
         /// Who is deleting. Defaults to this machine's name.
-        #[arg(long, value_parser = agent_name)]
+        #[arg(long, visible_alias = "as", value_parser = agent_name)]
         agent: Option<String>,
     },
     /// Everything that has happened in this channel, oldest last.
@@ -1865,7 +1865,7 @@ enum Channel {
         #[arg(long)]
         workspace: Option<PathBuf>,
         /// Who is exporting. Defaults to this machine's name.
-        #[arg(long, value_parser = agent_name)]
+        #[arg(long, visible_alias = "as", value_parser = agent_name)]
         agent: Option<String>,
         /// Emit JSON instead of a human-readable report.
         #[arg(long)]
@@ -1908,7 +1908,7 @@ enum Channel {
         /// Who the orders are signed by. Defaults to this machine's name, but the
         /// operator's own identity is usually what you want - a human asked for this
         /// work, and the ledger should say so.
-        #[arg(long, value_parser = agent_name)]
+        #[arg(long, visible_alias = "as", value_parser = agent_name)]
         agent: Option<String>,
         /// Where an unaddressed message goes. Without it, a bare line is an open order
         /// and the fastest poller wins.
@@ -2021,7 +2021,7 @@ enum FilesCommand {
         #[arg(long)]
         dry_run: bool,
         /// Who is removing them. Defaults to this machine's name.
-        #[arg(long, value_parser = agent_name)]
+        #[arg(long, visible_alias = "as", value_parser = agent_name)]
         agent: Option<String>,
     },
     /// Show or set the limits: --max-file-mb, --max-order-mb, --retention-days. Setting
@@ -2040,7 +2040,7 @@ enum FilesCommand {
         #[arg(long, value_name = "DAYS")]
         archive_after_days: Option<u32>,
         /// Who is signing. Defaults to this machine's name.
-        #[arg(long, value_parser = agent_name)]
+        #[arg(long, visible_alias = "as", value_parser = agent_name)]
         agent: Option<String>,
     },
 }
@@ -2082,6 +2082,18 @@ enum SecretCommand {
         /// With `--env`, the key to print instead of the secret name.
         #[arg(long, value_name = "KEY")]
         key: Option<String>,
+    },
+    /// Seal a secret you can already read to more recipients, e.g. a new head identity
+    /// the master has named. Run it as an identity that is already a recipient.
+    Reseal {
+        /// The secret name.
+        name: String,
+        /// Comma-separated identities to add.
+        #[arg(long)]
+        to: String,
+        /// Sign and open as this identity. Defaults to this machine's agent.
+        #[arg(long = "as", value_parser = agent_name)]
+        signer: Option<String>,
     },
     /// Remove a secret envelope. The copies already synced remain, so the real
     /// way to revoke a value is to rotate it and re-seal.
@@ -11411,6 +11423,24 @@ fn secret_command(route: &ferryman_channel::ProjectRoute, command: SecretCommand
             } else {
                 println!("{value}");
             }
+        }
+        SecretCommand::Reseal { name, to, signer } => {
+            let me = ferryman_ops::identity::resolve(signer, &route.attachment)?;
+            let add: Vec<String> = to
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect();
+            check_secret_recipients(route, &add)?;
+            let identity = signing_identity(route, &me)?;
+            let Some(holder) =
+                ferryman_channel::secrets::EncryptionIdentity::load_existing(&me, &route.attachment)?
+            else {
+                bail!("'{me}' has no encryption key, so it cannot read '{name}' to reseal it");
+            };
+            let all = ferryman_channel::secrets::reseal(route, &identity, &name, &holder, &add)?;
+            println!("done: {name} is sealed to {}", all.join(", "));
         }
         SecretCommand::Rm { name } => {
             if ferryman_channel::secrets::remove_secret(route, &name)? {
