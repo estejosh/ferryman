@@ -5807,6 +5807,9 @@ mod tests {
         let teammates = script_between("pages.teammates = async", "function wireTeammates");
         assert!(!teammates.contains("policyPanel("), "Teammates still draws the panel");
         assert!(teammates.contains("tm-to-engines"), "Teammates lost its link");
+        // The sign buttons are wired on every render, so the Engines page's copy works too.
+        let render = script_between("async function render()", "$$(\"#nav-main");
+        assert!(render.contains("wirePolicy()"), "Engines' policy buttons are never wired");
         // The sign buttons sit after the closed Advanced fold, so they are never hidden.
         let panel = script_between("function policyPanel(ep)", "/* Two keys before");
         // Between the Advanced summary and the sign buttons there must be two closes: the

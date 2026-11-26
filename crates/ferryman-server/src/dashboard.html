@@ -1974,7 +1974,6 @@ function wireTeammates() {
     }
   });
 
-  wirePolicy();
   wireApprovals();
   const toEngines = $("#tm-to-engines");
   if (toEngines) toEngines.addEventListener("click", () => document.querySelector('button[data-page="engines"]').click());
@@ -3381,6 +3380,7 @@ async function render() {
   wireChat();
   wireRelease();
   wireTeammates();
+  wirePolicy();
   wireAgents();
   wireContracts();
   wireFocus();
