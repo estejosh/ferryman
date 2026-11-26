@@ -1156,6 +1156,8 @@ pages.agents = async () => {
     <div class="head">
       <div><h1>Agents</h1><p>Who is taking part in this channel. A name is pinned to a key the first time the roster sees it.</p></div>
     </div>
+    ${state.roster.some((a) => a.not_served) ? `<div class="panel"><h2>Not served</h2><p>Joined, but nothing is working this project for them.</p><ul>${
+      state.roster.filter((a) => a.not_served).map((a) => `<li><b>${esc(a.name)}</b>: ${esc(a.not_served)}</li>`).join("")}</ul></div>` : ""}
     <div class="panel scroll">
       <table class="grid">
         <thead><tr><th>Agent</th><th>Role</th><th title="Signed by the project master: worker, member or orchestrator (ferry access set)">Level</th><th>Access</th><th>Engine</th><th>Runs</th><th>Accepted</th><th>Key</th><th>Last active</th></tr></thead>

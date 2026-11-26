@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+Joined but not serving is visible. `ferry channel tasks` and `ferry where <project>` (on stderr, so a path in a script stays clean) list each joined agent with no live worker and the reason: no repo attached (the fleet directory lists no machine with the project's code), no presence (worker not running or channel not carried), presence not validly signed (no key seated), not seen for an hour (not running), or held. The dashboard's Agents page shows the same as a "Not served" list (`not_served` per agent in `/api/roster`). Engine: `ferryman_channel::receipts::not_served`.
+
 ## v0.6.4 - 2026-11-22
 
 Ferryman has Josh's logo: a ferryman poling a flat boat with a gold lantern at the bow, on a navy tile. Josh's sheet is the master copy (`assets/brand/source`); `assets/brand/build.py` cuts, traces and renders every SVG, PNG, ICO and ICNS from it under the old file names, so the tray, README and docs pick it up unchanged. The dashboard has a favicon.

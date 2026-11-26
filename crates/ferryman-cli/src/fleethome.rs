@@ -37,6 +37,20 @@ pub struct WhereArgs {
     pub session_hint: bool,
 }
 
+/// "Not served" lines for a project: joined agents with no live worker, and why.
+/// Empty when everyone joined is serving.
+pub fn not_served_lines(root: &Root, route: &ferryman_channel::ProjectRoute) -> Vec<String> {
+    let own = ferryman_ops::identity::machine_name().unwrap_or_default();
+    let attached = home::resolve_all(root, &own)
+        .iter()
+        .filter(|w| w.project == route.project_id && w.path(Kind::Code).is_some())
+        .count();
+    ferryman_channel::receipts::not_served(route, chrono::Utc::now(), attached)
+        .into_iter()
+        .map(|n| format!("{}: not served - {}", n.agent, n.reason))
+        .collect()
+}
+
 /// `ferry where`.
 pub fn where_command(args: &WhereArgs) -> Result<()> {
     let root = ferry::find_root().context(
@@ -79,6 +93,18 @@ pub fn where_command(args: &WhereArgs) -> Result<()> {
         return Ok(());
     }
     let kind = Kind::parse(args.kind.as_deref().unwrap_or("code"))?;
+    // On stderr, so `cd "$(ferry where x)"` still gets only the path.
+    if let Some(entry) = root
+        .read()
+        .projects
+        .iter()
+        .find(|e| &e.project_id == project)
+        && let Ok((route, _)) = entry.route(&root)
+    {
+        for line in not_served_lines(&root, &route) {
+            eprintln!("{line}");
+        }
+    }
     match found.path(kind) {
         Some(path) => println!("{path}"),
         None => bail!(
