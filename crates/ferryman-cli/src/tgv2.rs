@@ -327,6 +327,76 @@ impl Bridge {
         }
     }
 
+    /// What a person calls an order: its register number (`FO12`), else its id while it has
+    /// none (no allocator key on this machine).
+    fn name(&self, project: &str, order: &str) -> String {
+        let Some(route) = self.route(project) else {
+            return order.to_string();
+        };
+        let _ = ferryman_channel::register::number_orders(route);
+        ferryman_channel::register::read(route)
+            .ok()
+            .and_then(|records| ferryman_channel::register::order_token(&records, order))
+            .unwrap_or_else(|| order.to_string())
+    }
+
+    /// "yes 12, no 13", "approve FO12", "12 yes": the operator's typed verdicts on numbered
+    /// items, applied to the open order with that number. `None` when the text is not that.
+    fn typed_verdicts(&mut self, chat: i64, text: &str) -> Option<Vec<Action>> {
+        use ferryman_channel::register::{self, Kind};
+        let verdicts = parse_verdicts(text)?;
+        let mut lines = Vec::new();
+        for (accept, token) in verdicts {
+            let Ok((kind, number)) = register::parse_token(&token) else {
+                continue;
+            };
+            // Open means an order of this number waiting on a verdict.
+            let mut open = Vec::new();
+            for route in self.routes.clone() {
+                let _ = register::number_orders(&route);
+                let records = register::read(&route).unwrap_or_default();
+                for record in records.iter().filter(|r| {
+                    r.number == number && r.kind == Kind::Order && kind.is_none_or(|k| r.kind == k)
+                }) {
+                    let waiting = ferryman_channel::read_task(&route, &record.reference)
+                        .is_ok_and(|t| matches!(t.state(), TaskState::AwaitingReview { .. }));
+                    if waiting {
+                        open.push((route.clone(), record.clone()));
+                    }
+                }
+            }
+            if open.len() > 1 {
+                lines.push(format!(
+                    "{token}: more than one open item has that number - say which kind, like FO{number}."
+                ));
+                continue;
+            }
+            let Some((route, record)) = open.pop() else {
+                lines.push(format!("{token}: nothing open with that number."));
+                continue;
+            };
+            let principal = match self.principal(&route) {
+                Ok(principal) => principal,
+                Err(why) => {
+                    lines.push(why);
+                    continue;
+                }
+            };
+            let note = (!accept).then_some("sent back from Telegram");
+            lines.push(
+                match self.review(&route, &record.reference, &principal, accept, note) {
+                    Ok(_) => format!(
+                        "{} {}.",
+                        record.token(),
+                        if accept { "approved" } else { "sent back" }
+                    ),
+                    Err(error) => format!("{}: {error:#}", record.token()),
+                },
+            );
+        }
+        (!lines.is_empty()).then(|| vec![send(chat, lines.join("\n"), Vec::new())])
+    }
+
     fn route(&self, project: &str) -> Option<&ProjectRoute> {
         self.routes.iter().find(|route| route.project_id == project)
     }
@@ -475,6 +545,9 @@ impl Bridge {
             };
             return vec![send(chat, body, buttons)];
         }
+        if let Some(actions) = self.typed_verdicts(chat, text) {
+            return actions;
+        }
         self.order(chat, message.message_id, from, text, now)
     }
     /// Free text: a signed order to the chat's project, in the master's name.
@@ -562,7 +635,7 @@ impl Bridge {
         bound(&mut self.state.watched);
         let mut actions = vec![Action::Send {
             chat,
-            text: status_text(&id, &project, &by, "sent", None),
+            text: status_text(&self.name(&project, &id), &project, &by, "sent", None),
             buttons: Vec::new(),
             force_reply: false,
             track: Some(Track::Status { project, order: id }),
@@ -1080,9 +1153,21 @@ impl Bridge {
     }
 
     fn review_buttons(&mut self, project: &str, order: &str, with_details: bool) -> Row {
+        let tag = self.name(project, order);
+        let tag = if tag == order {
+            String::new()
+        } else {
+            format!(" {tag}")
+        };
         let mut row = vec![
-            button("Approve", self.data(format!("ok:{project}:{order}"))),
-            button("Send back", self.data(format!("back:{project}:{order}"))),
+            button(
+                format!("Approve{tag}"),
+                self.data(format!("ok:{project}:{order}")),
+            ),
+            button(
+                format!("Send back{tag}"),
+                self.data(format!("back:{project}:{order}")),
+            ),
         ];
         if with_details {
             row.push(button(
@@ -1549,7 +1634,10 @@ impl Bridge {
                 toast(callback_id, ""),
                 Action::Send {
                     chat,
-                    text: format!("What should change in {order}? Reply to this message."),
+                    text: format!(
+                        "What should change in {}? Reply to this message.",
+                        self.name(project, order)
+                    ),
                     buttons: Vec::new(),
                     force_reply: true,
                     track: Some(Track::SendBack {
@@ -1561,7 +1649,11 @@ impl Bridge {
         }
         match self.review(&route, order, &principal, true, None) {
             Ok(revision) => {
-                let done = format!("{order} r{revision} approved by {}.", self.by(&principal));
+                let done = format!(
+                    "{} r{revision} approved by {}.",
+                    self.name(project, order),
+                    self.by(&principal)
+                );
                 let mut actions = vec![toast(callback_id, "Approved")];
                 if let Some(message_id) = message_id {
                     actions.push(Action::Edit {
@@ -1757,7 +1849,13 @@ impl Bridge {
                     actions.push(Action::Edit {
                         chat: w.chat,
                         message_id,
-                        text: status_text(&w.order, &w.project, &by, &stage, holder.as_deref()),
+                        text: status_text(
+                            &self.name(&w.project, &w.order),
+                            &w.project,
+                            &by,
+                            &stage,
+                            holder.as_deref(),
+                        ),
                         buttons: Vec::new(),
                     });
                 }
@@ -1786,7 +1884,7 @@ impl Bridge {
                 let headline = if found.status == ferryman_channel::evidence::Status::Refuted {
                     format!(
                         "{} came back REFUTED, not done - r{} by {}: {}",
-                        w.order,
+                        self.name(&w.project, &w.order),
                         result.revision,
                         result.agent,
                         found.reasons.join("; ")
@@ -1794,7 +1892,9 @@ impl Bridge {
                 } else {
                     format!(
                         "{} is done - r{} by {}:",
-                        w.order, result.revision, result.agent
+                        self.name(&w.project, &w.order),
+                        result.revision,
+                        result.agent
                     )
                 };
                 actions.push(send(
@@ -1927,7 +2027,7 @@ impl Bridge {
                     home,
                     format!(
                         "{} in {project} needs you - r{revision} by {by}:\n{}{}{}\n\n{result}{adversary}",
-                        task.order.id,
+                        self.name(&project, &task.order.id),
                         excerpt(&title(&task), 200),
                         files_line(&task).map(|line| format!("\n{line}")).unwrap_or_default(),
                         routing_line(Some(&task), revision)
@@ -1947,7 +2047,9 @@ impl Bridge {
                 let mut lines = vec![
                     format!(
                         "{project} - waiting for your approval: {} r{} by {}",
-                        waiting.order_id, waiting.revision, waiting.worker
+                        self.name(&project, &waiting.order_id),
+                        waiting.revision,
+                        waiting.worker
                     ),
                     excerpt(&waiting.title, 200),
                     String::new(),
@@ -2419,6 +2521,29 @@ fn decide_contract(
     }
     questions::answer_to(route, asked)
         .context("the decision was recorded but its answer does not verify")
+}
+
+/// Typed verdicts: `yes 12`, `no 13`, `approve FO12`, `12 yes`, several split by commas,
+/// semicolons or newlines. All of it must parse, so ordinary sentences stay orders.
+fn parse_verdicts(text: &str) -> Option<Vec<(bool, String)>> {
+    let mut out = Vec::new();
+    for part in text.split([',', ';', '\n']) {
+        let words: Vec<&str> = part.split_whitespace().collect();
+        let [a, b] = words[..] else { return None };
+        let (word, token) = if a.bytes().any(|c| c.is_ascii_digit()) {
+            (b, a)
+        } else {
+            (a, b)
+        };
+        let accept = match word.to_ascii_lowercase().as_str() {
+            "yes" | "approve" | "ok" => true,
+            "no" | "reject" | "back" => false,
+            _ => return None,
+        };
+        ferryman_channel::register::parse_token(token).ok()?;
+        out.push((accept, token.to_string()));
+    }
+    (!out.is_empty()).then_some(out)
 }
 
 fn send(chat: i64, text: String, buttons: Vec<Row>) -> Action {
@@ -3230,6 +3355,81 @@ mod tests {
         assert_eq!(task.state(), TaskState::ChangesRequested { revision: 2 });
         assert_eq!(task.reviews[0].reviewer, "josh");
         assert_eq!(task.reviews[0].signed_by.as_deref(), Some(BRIDGE));
+    }
+
+    #[test]
+    fn numbers_lead_cards_and_buttons_and_typed_verdicts_come_only_from_the_operator() {
+        use ferryman_channel::register::{self, Kind};
+        let dir = tempfile::tempdir().unwrap();
+        let (mut bridge, ferryman, _) = bridge(dir.path());
+        delegate(&ferryman, &["orders", "review"]);
+        assert!(bridge.tick(Utc::now()).is_empty());
+        awaiting_review(&ferryman, "t-1");
+        awaiting_review(&ferryman, "t-2");
+        let file = register::path(&ferryman);
+        register::take_at(&file, &josh(), Kind::Order, "t-1", "one").unwrap();
+        register::take_at(&file, &josh(), Kind::Order, "t-2", "two").unwrap();
+        let posted = bridge.tick(Utc::now());
+        let cards = texts(&posted);
+        assert!(
+            cards
+                .iter()
+                .any(|t| t.starts_with("FO2 in ferryman needs you")),
+            "{cards:?}"
+        );
+        assert!(
+            cards
+                .iter()
+                .all(|t| !t.contains("t-2") && !t.contains("t-1")),
+            "{cards:?}"
+        );
+        let labels: Vec<String> = buttons(&posted).into_iter().map(|(l, _)| l).collect();
+        assert!(labels.contains(&"Approve FO2".to_string()), "{labels:?}");
+        // A stranger's "approve 2" does nothing.
+        assert!(
+            bridge
+                .handle(text(999, GROUP, 70, "approve 2"), Utc::now())
+                .is_empty()
+        );
+        assert_eq!(
+            ferryman_channel::read_task(&ferryman, "t-2")
+                .unwrap()
+                .state(),
+            TaskState::AwaitingReview {
+                revision: 1,
+                by: "wisp".into()
+            }
+        );
+        // The operator's does, and "no 1" sends the other back.
+        let done = bridge.handle(text(JOSH_TG, GROUP, 71, "approve 2, no FO1"), Utc::now());
+        assert_eq!(
+            texts(&done),
+            ["FO2 approved.
+FO1 sent back."]
+        );
+        assert_eq!(
+            ferryman_channel::read_task(&ferryman, "t-2")
+                .unwrap()
+                .state(),
+            TaskState::Accepted
+        );
+        assert_eq!(
+            ferryman_channel::read_task(&ferryman, "t-1")
+                .unwrap()
+                .state(),
+            TaskState::ChangesRequested { revision: 2 }
+        );
+    }
+
+    #[test]
+    fn verdict_text_parses_in_every_shape_and_plain_sentences_do_not() {
+        let t = |s: &str| parse_verdicts(s).map(|v| v.len());
+        assert_eq!(t("yes 12"), Some(1));
+        assert_eq!(t("12 yes"), Some(1));
+        assert_eq!(t("approve FO12"), Some(1));
+        assert_eq!(t("yes 12, no 13"), Some(2));
+        assert_eq!(t("fix the login page"), None);
+        assert_eq!(t("yes please"), None);
     }
 
     #[test]

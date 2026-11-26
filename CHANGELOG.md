@@ -9,7 +9,13 @@ Every item a person sees has a short number: orders are `FO1`, `FO2`, and so on,
 - `ferry register take --kind request --ref <its id> --title "..."` gives an outside system a number. Taking the same reference again returns the same number.
 - `ferry register rebuild` numbers every order that has none, in creation order. Running it twice gives the same numbers.
 
-The register is one signed, append-only file in the channel (`register.jsonl`). Only the master, with its key on this machine, issues numbers. Not yet: Telegram and dashboard numbers, numbers for messages, decisions, incidents and releases, and `FO12` accepted by the other channel commands.
+- `ferry register show` also prints the item's history, oldest first, each line with its signature status (ok, unsigned, UNVERIFIED): issue, offers, claims, releases, hand-ins, reviews, ledger lines and messages that name it.
+- `ferry channel claim`, `submit` and `review` accept `FO12` (or `12`) in place of the long order id.
+- Telegram: the number leads every review card, status line and settled message, and the buttons read "Approve FO12" and "Send back FO12". Typed replies from the operator only: "yes 12", "no 13", "approve FO12", "12 yes", or several ("yes 12, no 13"). Anyone else's text is ignored.
+- Dashboard: every task row and detail shows the number, the search box takes "FO12" or "12", `/api/tasks/FO12` works, and the detail carries the history. `POST /api/register/take` (operator session; `kind`, `ref`, `title`) gives an outside system a number.
+- `ferry register rebuild` marks orders whose signature does not verify.
+
+The register is one signed, append-only file in the channel (`register.jsonl`). Only the master, with its key on this machine, issues numbers. Not yet: numbers issued by a member other than the master over the transport (such an item shows `pending`), numbers on `ferry_ask_human` questions, messages, decisions, incidents and releases (the kinds exist; only `ferry register take` issues them), and `FO12` in the other channel commands.
 
 ## v0.6.4 - 2026-11-22
 

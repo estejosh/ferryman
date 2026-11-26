@@ -5224,6 +5224,15 @@ async fn run(cli: Cli) -> Result<()> {
                         task.holder().unwrap_or("-")
                     );
                 }
+                println!("history, oldest first:");
+                for event in ferryman_channel::register::history(&route, &record) {
+                    println!(
+                        "  {}  {}  [{}]",
+                        event.at.format("%Y-%m-%d %H:%M"),
+                        event.text,
+                        event.signature
+                    );
+                }
             }
             Register::Rebuild { workspace } => {
                 let route = register_route(workspace)?;
@@ -5239,6 +5248,17 @@ async fn run(cli: Cli) -> Result<()> {
                     .count();
                 if unverified > 0 {
                     println!("  {unverified} record(s) UNVERIFIED");
+                }
+                // Numbered all the same, never dropped: an order whose own signature does not
+                // check is marked, so it is not mistaken for a trusted one.
+                for task in ferryman_channel::list_tasks(&route)? {
+                    if ferryman_channel::verify_order(&task.order, &route.agents)
+                        != ferryman_channel::SignatureCheck::Valid
+                        && let Some(token) =
+                            ferryman_channel::register::order_token(&records, &task.order.id)
+                    {
+                        println!("  {token} numbered, order signature UNVERIFIED");
+                    }
                 }
                 if pending > 0 {
                     println!(
@@ -12595,6 +12615,7 @@ fn channel(command: Channel) -> Result<()> {
             id,
         } => {
             let route = here(workspace)?;
+            let id = ferryman_channel::register::resolve_order(&route, &id);
             let agent = ferryman_ops::identity::resolve(agent, &route.attachment)?;
             ferryman_channel::claim_order(&route, &id, &agent)?;
             let task = ferryman_channel::read_task(&route, &id)?;
@@ -12615,6 +12636,7 @@ fn channel(command: Channel) -> Result<()> {
             id,
         } => {
             let route = here(workspace)?;
+            let id = ferryman_channel::register::resolve_order(&route, &id);
             let agent = ferryman_ops::identity::resolve(agent, &route.attachment)?;
             let task = ferryman_channel::read_task(&route, &id)?;
             let revision = task.latest_revision().unwrap_or(0) + 1;
@@ -12684,6 +12706,7 @@ fn channel(command: Channel) -> Result<()> {
                 (None, None) => None,
             };
             let route = here(workspace)?;
+            let id = ferryman_channel::register::resolve_order(&route, &id);
             let reviewer = ferryman_ops::identity::resolve(reviewer, &route.attachment)?;
             let task = ferryman_channel::read_task(&route, &id)?;
             let revision = task

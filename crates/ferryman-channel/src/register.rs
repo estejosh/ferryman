@@ -263,12 +263,158 @@ pub fn order_title(order: &crate::Order) -> String {
     }
 }
 
+/// One line of an item's history.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Event {
+    pub at: DateTime<Utc>,
+    pub text: String,
+    /// `ok`, `unsigned`, `UNVERIFIED`: every line says how far it can be trusted.
+    pub signature: &'static str,
+}
+
+fn status(check: SignatureCheck) -> &'static str {
+    match check {
+        SignatureCheck::Valid => "ok",
+        SignatureCheck::Unsigned => "unsigned",
+        _ => "UNVERIFIED",
+    }
+}
+
+/// Everything the channel knows about an item, oldest first: its number, and for an order every
+/// offer, claim, release, hand-in, review, kill, ledger line and message that names it.
+pub fn history(route: &ProjectRoute, record: &Record) -> Vec<Event> {
+    let mut events = vec![Event {
+        at: record.issued_at,
+        text: format!(
+            "{} issued by {}: {}",
+            record.token(),
+            record.issued_by,
+            record.title
+        ),
+        signature: status(if verified(record, &route.agents) {
+            SignatureCheck::Valid
+        } else {
+            SignatureCheck::Invalid
+        }),
+    }];
+    let id = record.reference.as_str();
+    let token = record.token();
+    if record.kind == Kind::Order
+        && let Ok(task) = crate::read_task(route, id)
+    {
+        let roster = &route.agents;
+        events.push(Event {
+            at: task.order.created_at,
+            text: format!("order issued by {}", task.order.issued_by),
+            signature: status(crate::verify_order(&task.order, roster)),
+        });
+        for o in &task.offers {
+            events.push(Event {
+                at: o.at,
+                text: format!(
+                    "offered to {} by {}",
+                    o.to.as_deref().unwrap_or("the queue"),
+                    o.offered_by
+                ),
+                signature: status(crate::offer::verify(o, roster)),
+            });
+        }
+        for c in &task.claims {
+            events.push(Event {
+                at: c.claimed_at,
+                text: format!("claimed by {}", c.agent),
+                signature: "unsigned",
+            });
+        }
+        for r in &task.releases {
+            events.push(Event {
+                at: r.at,
+                text: format!(
+                    "claim of {} released by {}: {}",
+                    r.released, r.releaser, r.reason
+                ),
+                signature: status(crate::verify_release(r, roster)),
+            });
+        }
+        for r in &task.results {
+            events.push(Event {
+                at: r.submitted_at,
+                text: format!("hand-in r{} by {}", r.revision, r.agent),
+                signature: status(crate::verify_result(r, roster)),
+            });
+        }
+        for r in &task.reviews {
+            events.push(Event {
+                at: r.reviewed_at,
+                text: format!(
+                    "r{} {} by {}{}",
+                    r.revision,
+                    if r.accepted { "approved" } else { "sent back" },
+                    r.reviewer,
+                    r.notes
+                        .as_deref()
+                        .map(|n| format!(": {n}"))
+                        .unwrap_or_default()
+                ),
+                signature: status(crate::verify_review(r, roster)),
+            });
+        }
+    }
+    if let Ok(log) = crate::ledger::read_ledger(route) {
+        for e in log
+            .entries
+            .iter()
+            .filter(|e| e.reference.as_deref() == Some(id))
+        {
+            events.push(Event {
+                at: e.created_at,
+                text: format!("{}: {}", e.kind, e.summary),
+                signature: if e.signature.is_none() {
+                    "unsigned"
+                } else if log.intact {
+                    "ok"
+                } else {
+                    "UNVERIFIED"
+                },
+            });
+        }
+    }
+    for m in crate::list_messages_with_archive(route).unwrap_or_default() {
+        let body = m.payload.to_string();
+        if body.contains(id) || body.contains(&token) {
+            events.push(Event {
+                at: m.created_at,
+                text: format!("message from {} to {}", m.sender, m.recipient),
+                signature: status(crate::verify_message(&m, &route.agents)),
+            });
+        }
+    }
+    events.sort_by_key(|e| e.at);
+    events
+}
+
 /// The allocator, if its key is on this machine: the channel's master, signing with its own key.
 pub fn allocator(route: &ProjectRoute) -> Result<Option<AgentIdentity>> {
     let Some(declaration) = crate::master::read_master(route)? else {
         return Ok(None);
     };
     AgentIdentity::load_existing(&declaration.master, &route.attachment)
+}
+
+/// An order id, or the number (`FO12`, `12`) standing for one: what a command was given, as
+/// the id the channel files use. A real order id always wins; anything else passes through.
+pub fn resolve_order(route: &ProjectRoute, given: &str) -> String {
+    if crate::read_task(route, given).is_ok() {
+        return given.to_owned();
+    }
+    let hit = read(route).ok().and_then(|records| {
+        let records: Vec<Record> = records
+            .into_iter()
+            .filter(|r| r.kind == Kind::Order)
+            .collect();
+        lookup_in(&records, given).ok()
+    });
+    hit.map_or_else(|| given.to_owned(), |record| record.reference)
 }
 
 pub fn read(route: &ProjectRoute) -> Result<Vec<Record>> {
@@ -498,6 +644,28 @@ mod tests {
         assert_eq!(number_orders(&route).unwrap(), 1);
         assert!(read(&route).unwrap().is_empty());
         assert!(take(&route, Kind::Request, "ext-1", "outside").is_err());
+    }
+
+    #[test]
+    fn a_number_stands_for_its_order_and_its_history_reads_in_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_josh, route) = channel(dir.path(), true);
+        crate::issue_order(&route, &order("t-long-id-1", "fix the login page")).unwrap();
+        number_orders(&route).unwrap();
+        assert_eq!(resolve_order(&route, "FO1"), "t-long-id-1");
+        assert_eq!(resolve_order(&route, "1"), "t-long-id-1");
+        assert_eq!(resolve_order(&route, "t-long-id-1"), "t-long-id-1");
+        assert_eq!(resolve_order(&route, "FO7"), "FO7");
+        crate::claim_order(&route, "t-long-id-1", "josh").unwrap();
+        let record = lookup_in(&read(&route).unwrap(), "FO1").unwrap();
+        let events = history(&route, &record);
+        let text: Vec<&str> = events.iter().map(|e| e.text.as_str()).collect();
+        assert!(
+            text.iter().any(|t| t.starts_with("FO1 issued by josh")),
+            "{text:?}"
+        );
+        assert!(text.contains(&"claimed by josh"), "{text:?}");
+        assert!(events.windows(2).all(|w| w[0].at <= w[1].at));
     }
 
     #[test]
