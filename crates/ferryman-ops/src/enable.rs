@@ -348,17 +348,20 @@ pub fn perform(request: Request) -> Result<Outcome> {
     let bridge_exists = attachment.join("bridge.toml").exists();
     // Where the channel goes. A path the caller chose is theirs. Otherwise a layout-2 ferry
     // root has a place for it (projects/<id>/comms), used for a project that has no channel
-    // yet; an existing project keeps the one it has.
+    // yet; an existing project keeps the one it has. A layout-1 root (comms/ repos/ work/)
+    // has one too: comms/<id>-ferryman. Without it the channel landed under the checkout.
     let communications = if let Some(chosen) = &request.channel {
         chosen.clone()
-    } else if !bridge_exists
-        && let Some(root) = ferryman_channel::ferry::find_root()
-        && root.layout_version() >= 2
-    {
+    } else if !bridge_exists && let Some(root) = ferryman_channel::ferry::find_root() {
         root.comms_home(&project)
     } else {
         attachment.join("ferryman")
     };
+    // Syncthing is only touched when the operator turned it on in the root's ferry.toml.
+    // Otherwise a retired transport got a share to every device it ever trusted.
+    let use_syncthing = !request.no_syncthing
+        && ferryman_channel::ferry::find_root()
+            .is_some_and(|root| crate::rootconfig::RootConfig::load(&root).syncthing_enabled);
     let custom = request.channel.is_some()
         || request.repo.is_some()
         || request.handins.is_some()
@@ -379,7 +382,7 @@ pub fn perform(request: Request) -> Result<Outcome> {
                 .into_iter()
                 .find(|e| e.project_id == project)
         });
-        let synced = if request.no_syncthing {
+        let synced = if !use_syncthing {
             None
         } else {
             ferryman_channel::syncthing_folder_state(&shared_remote)
@@ -675,7 +678,7 @@ pub fn perform(request: Request) -> Result<Outcome> {
     // Shares with every device this Syncthing already trusts. That is the right default
     // for a fleet someone has already paired: it never adds a device, so it cannot widen
     // trust - it only uses trust that already exists.
-    let syncthing = if request.no_syncthing {
+    let syncthing = if !use_syncthing {
         None
     } else {
         // Start the managed Syncthing if it is not answering.
@@ -1116,6 +1119,7 @@ mod tests {
     /// Claude's args with a different command name in front of them.
     #[test]
     fn the_written_args_match_the_engine_named() {
+        hermetic_machine();
         let dir = tempdir();
         perform(Request {
             workspace: Some(dir.clone()),
@@ -1151,6 +1155,7 @@ mod tests {
     /// A missing engine is discovered at enable time, not at first-task time.
     #[test]
     fn a_missing_engine_is_reported_at_enable_time_not_at_first_task_time() {
+        hermetic_machine();
         let dir = tempdir();
         let outcome = perform(Request {
             workspace: Some(dir),
@@ -1400,6 +1405,57 @@ mod tests {
             "the roster is in projects/demo/comms"
         );
         assert!(dir.join(".ferryman").join("bridge.toml").is_file());
+    }
+
+    /// What Ash hit: on a comms/repos root a plain `ferry enable` put the channel under the
+    /// checkout, and bridge.toml had to be edited by hand to point at comms/.
+    #[test]
+    fn a_layout_one_root_gets_the_channel_in_comms_with_bridge_toml_pointing_there() {
+        let dir = tempdir();
+        hermetic_machine();
+        let beside = dir.parent().unwrap().to_path_buf();
+        let root =
+            ferryman_channel::ferry::Root::create_with_layout(&beside.join("ferry"), 1).unwrap();
+        assert_eq!(root.layout_version(), 1);
+        let done = perform(request_in(&dir)).unwrap();
+        let home = root.comms().join("demo-ferryman");
+        assert!(ferryman_channel::ferry::same_place(
+            &done.route.communications,
+            &home
+        ));
+        assert!(home.join("agents").is_dir());
+        let bridge = fs::read_to_string(dir.join(".ferryman/bridge.toml")).unwrap();
+        assert!(bridge.contains("demo-ferryman"), "{bridge}");
+    }
+
+    /// Syncthing was retired, but enable still shared every new channel with every device
+    /// it had ever trusted. Without `[syncthing] enabled` it must not be touched, even when
+    /// the caller did not pass --no-syncthing.
+    #[test]
+    fn syncthing_is_not_touched_unless_the_operator_enabled_it() {
+        let dir = tempdir();
+        hermetic_machine();
+        let beside = dir.parent().unwrap().to_path_buf();
+        let root = ferryman_channel::ferry::Root::create(&beside.join("ferry")).unwrap();
+        let done = perform(Request {
+            no_syncthing: false,
+            ..request_in(&dir)
+        })
+        .unwrap();
+        assert!(done.syncthing.is_none());
+        let config = crate::rootconfig::RootConfig::load(&root);
+        assert!(!config.syncthing_enabled);
+        fs::write(
+            root.path.join("ferry.toml"),
+            "[syncthing]
+enabled = true
+retired_devices = [\"AAA\"]
+",
+        )
+        .unwrap();
+        let config = crate::rootconfig::RootConfig::load(&root);
+        assert!(config.syncthing_enabled);
+        assert_eq!(config.syncthing_retired, vec!["AAA".to_owned()]);
     }
 
     #[test]

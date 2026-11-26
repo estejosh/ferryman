@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+`ferry enable` uses the current transport and the root's own layout. It creates Syncthing shares only when the root's `ferry.toml` says `[syncthing] enabled = true` (off by default; before, every new channel was shared with every device Syncthing had ever trusted, retired ones included). On a comms/repos root the channel goes in `comms/<project>-ferryman` and `bridge.toml` points there, with no hand edits. When `[iroh]` is on and this machine has its iroh key, the new channel gets this machine's transports record at once, and the fleet directory entry (already published by enable) is what offers the channel to the other machines. `ferry lane cleanup` (dry run; `--apply` to act; `--device ID` and `[syncthing] retired_devices` name retired devices) lists and removes Syncthing folders whose channel is gone and unshares retired devices from every live channel.
+
 ## v0.6.4 - 2026-11-22
 
 Ferryman has Josh's logo: a ferryman poling a flat boat with a gold lantern at the bow, on a navy tile. Josh's sheet is the master copy (`assets/brand/source`); `assets/brand/build.py` cuts, traces and renders every SVG, PNG, ICO and ICNS from it under the old file names, so the tray, README and docs pick it up unchanged. The dashboard has a favicon.

@@ -23,6 +23,14 @@
 //! # Never cloned, served or enrolled on this machine, whatever the channel says.
 //! exclude = ["pc-secrets", "phonehome"]
 //!
+//! [syncthing]
+//! # Off unless set. `ferry enable` creates Syncthing shares only when this is true; a root
+//! # that carries channels over iroh never touches Syncthing.
+//! enabled = false
+//! # Device ids `ferry lane cleanup` unshares from every channel (dead test devices, old
+//! # invites, a phone).
+//! retired_devices = []
+//!
 //! [seat]
 //! # Identities this machine serves to apps (an MCP connector, say). Each one whose key this
 //! # machine already holds is put in every project it serves, as a new project arrives
@@ -66,6 +74,10 @@ pub struct RootConfig {
     pub swarm_exclude: Vec<String>,
     /// `[seat] agents`: identities this machine serves to apps, canonical names.
     pub seat_agents: Vec<String>,
+    /// `[syncthing] enabled`: the operator wants Syncthing shares. Off by default.
+    pub syncthing_enabled: bool,
+    /// `[syncthing] retired_devices`: device ids `ferry lane cleanup` unshares.
+    pub syncthing_retired: Vec<String>,
     /// What was wrong with the file, if anything.
     pub notes: Vec<String>,
 }
@@ -151,6 +163,19 @@ impl RootConfig {
                 .filter_map(toml::Value::as_str)
                 .map(str::to_owned)
                 .collect();
+        }
+        if let Some(section) = table.get("syncthing").and_then(toml::Value::as_table) {
+            config.syncthing_enabled = section
+                .get("enabled")
+                .and_then(toml::Value::as_bool)
+                .unwrap_or(false);
+            if let Some(list) = section.get("retired_devices").and_then(toml::Value::as_array) {
+                config.syncthing_retired = list
+                    .iter()
+                    .filter_map(toml::Value::as_str)
+                    .map(str::to_owned)
+                    .collect();
+            }
         }
         if let Some(list) = table
             .get("seat")

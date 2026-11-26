@@ -699,3 +699,93 @@ mod repoint_tests {
         assert!(bridge.contains(&format!("communications = \"{}\"", syncs.display())));
     }
 }
+
+/// One thing `ferry lane cleanup` would do to Syncthing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CleanupStep {
+    /// The folder belongs to a channel that no longer exists on this machine.
+    RemoveFolder { id: String },
+    /// A live channel is still shared with devices the operator retired.
+    Unshare {
+        id: String,
+        path: String,
+        devices: Vec<String>,
+    },
+}
+
+/// Work out what to clean up. Pure: `folders` is what Syncthing has, `channels` the folder
+/// ids and paths of the channels this machine has now, `retired` the device ids to drop.
+/// Only `<project>-ferryman` folders are judged, and the fleet folder never is.
+#[must_use]
+pub fn plan_cleanup(
+    folders: &[ferryman_channel::SyncthingFolder],
+    channels: &[(String, std::path::PathBuf)],
+    retired: &[String],
+) -> Vec<CleanupStep> {
+    let mut steps = Vec::new();
+    for folder in folders {
+        if !folder.id.ends_with("-ferryman") || folder.id == ferryman_channel::licensing::FLEET_FOLDER_ID
+        {
+            continue;
+        }
+        if !channels.iter().any(|(id, _)| id == &folder.id) {
+            steps.push(CleanupStep::RemoveFolder {
+                id: folder.id.clone(),
+            });
+            continue;
+        }
+        let devices: Vec<String> = folder
+            .devices
+            .iter()
+            .filter(|d| retired.contains(d))
+            .cloned()
+            .collect();
+        if !devices.is_empty() {
+            steps.push(CleanupStep::Unshare {
+                id: folder.id.clone(),
+                path: folder.path.clone(),
+                devices,
+            });
+        }
+    }
+    steps
+}
+
+#[cfg(test)]
+mod cleanup_tests {
+    use super::*;
+    use ferryman_channel::SyncthingFolder;
+
+    fn folder(id: &str, devices: &[&str]) -> SyncthingFolder {
+        SyncthingFolder {
+            id: id.into(),
+            path: format!("/comms/{id}"),
+            devices: devices.iter().map(|d| (*d).into()).collect(),
+        }
+    }
+
+    #[test]
+    fn retired_devices_and_dead_channels_are_listed_and_the_rest_is_left() {
+        let folders = [
+            folder("live-ferryman", &["good", "phone"]),
+            folder("gone-ferryman", &["good"]),
+            folder("ferryman-fleet", &["phone"]),
+            folder("photos", &["phone"]),
+        ];
+        let channels = [("live-ferryman".to_owned(), "/comms/live-ferryman".into())];
+        let plan = plan_cleanup(&folders, &channels, &["phone".to_owned()]);
+        assert_eq!(
+            plan,
+            vec![
+                CleanupStep::Unshare {
+                    id: "live-ferryman".into(),
+                    path: "/comms/live-ferryman".into(),
+                    devices: vec!["phone".into()],
+                },
+                CleanupStep::RemoveFolder {
+                    id: "gone-ferryman".into()
+                },
+            ]
+        );
+    }
+}

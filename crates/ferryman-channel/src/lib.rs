@@ -5763,6 +5763,66 @@ fn folder_device_ids(folder_id: &str) -> Result<Vec<String>> {
     Ok(ids)
 }
 
+/// A folder in Syncthing's config: its id, path, and the devices it is shared with (this
+/// machine excluded).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncthingFolder {
+    pub id: String,
+    pub path: String,
+    pub devices: Vec<String>,
+}
+
+/// Every folder Syncthing has configured. Empty when Syncthing cannot be reached.
+pub fn syncthing_folders() -> Result<Vec<SyncthingFolder>> {
+    let Some(key) = syncthing_api_key() else {
+        return Ok(Vec::new());
+    };
+    let base = syncthing_api_base();
+    let me = syncthing_get(&base, "/rest/system/status", &key)?
+        .and_then(|s| s.get("myID").and_then(Value::as_str).map(str::to_string));
+    let Some(config) = syncthing_get(&base, "/rest/config", &key)? else {
+        return Ok(Vec::new());
+    };
+    let text = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
+    Ok(config
+        .get("folders")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(|folder| SyncthingFolder {
+            id: text(folder, "id"),
+            path: text(folder, "path"),
+            devices: folder
+                .get("devices")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .map(|d| text(d, "deviceID"))
+                .filter(|id| Some(id) != me.as_ref())
+                .collect(),
+        })
+        .collect())
+}
+
+/// Stop sharing the folder `folder_id` (at `path`) with `retired`, keeping every other
+/// device it is shared with.
+pub fn syncthing_unshare_folder_id(
+    folder_id: &str,
+    path: &Path,
+    retired: &[String],
+) -> Result<SyncthingSetup> {
+    let remaining: Vec<String> = folder_device_ids(folder_id)?
+        .into_iter()
+        .filter(|id| !retired.contains(id))
+        .collect();
+    register_folder(
+        folder_id,
+        path,
+        &format!("{folder_id} ferryman channel"),
+        &peers_for_ids(&remaining)?,
+    )
+}
+
 /// Resolve device ids to peers, keeping the names Syncthing already knows and
 /// leaving the name blank for an id this Syncthing has not paired yet.
 pub fn peers_for_ids(device_ids: &[String]) -> Result<Vec<SyncthingPeer>> {

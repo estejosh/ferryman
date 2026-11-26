@@ -63,6 +63,17 @@ one lane is simply already there when the other looks.
 Do this on every machine. A pair starts syncing once each has the other's record, and the
 records travel like any channel file: over Syncthing at first, over iroh after that.
 
+## A new channel travels at once
+
+`ferry enable` on a root with `[iroh] enabled = true` and a machine key writes this machine's
+transports record into the new channel and publishes the project in the fleet directory, which
+the other machines' workers use to file the channel and put the worker on its roster. It does
+not create Syncthing shares: those need `[syncthing] enabled = true` in `ferry.toml`.
+
+To drop what Syncthing left behind: `ferry lane cleanup` lists, `ferry lane cleanup --apply`
+removes. It judges `<project>-ferryman` folders only: a folder whose channel is gone is removed,
+and the devices in `[syncthing] retired_devices` (or `--device ID`) are unshared from the rest.
+
 ## Relays: ours, iroh's public ones, or none
 
 The lane works in any of these ways, chosen by what `[iroh]` says about relays:

@@ -3,7 +3,7 @@
 //! See [`ferryman_iroh`]. The lane itself runs inside `ferry agent run --all-projects`;
 //! these commands only prepare a machine and look at it, so nothing here listens.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -61,6 +61,16 @@ pub(crate) enum LaneCommand {
         #[command(subcommand)]
         command: IrohCommand,
     },
+    /// List (and with --apply, remove) Syncthing shares and folders left over from retired
+    /// devices and channels, on every channel this machine has. A dry run unless told.
+    Cleanup {
+        /// Actually remove. Without it nothing changes.
+        #[arg(long)]
+        apply: bool,
+        /// A retired device id, besides `[syncthing] retired_devices` in ferry.toml.
+        #[arg(long = "device")]
+        devices: Vec<String>,
+    },
 }
 
 #[derive(clap::Subcommand, Clone)]
@@ -84,11 +94,82 @@ pub(crate) enum IrohCommand {
 }
 
 pub(crate) async fn command(command: LaneCommand) -> Result<()> {
-    let LaneCommand::Iroh { command } = command;
     match command {
-        IrohCommand::Init { workspace } => init(workspace),
-        IrohCommand::Status { json } => status(json).await,
+        LaneCommand::Iroh { command } => match command {
+            IrohCommand::Init { workspace } => init(workspace),
+            IrohCommand::Status { json } => status(json).await,
+        },
+        LaneCommand::Cleanup { apply, devices } => cleanup(apply, devices),
     }
+}
+
+/// After `ferry enable` makes a channel: when this root carries channels over iroh and this
+/// machine already has its iroh key, write the creating agent's transports record into the
+/// new channel, so a peer that receives the channel (the fleet directory offers it) can
+/// connect at once and nobody copies a record by hand. Returns the line to show, if any.
+pub(crate) fn publish_new_channel(route: &ProjectRoute, agent: &str) -> Option<String> {
+    let root = ferryman_channel::ferry::find_root()?;
+    let config = load_config(&root);
+    if !config.enabled {
+        return None;
+    }
+    let key = ferryman_iroh::load_key(&ferryman_iroh::machine_dir().ok()?).ok()??;
+    let identity = ferryman_channel::AgentIdentity::load_existing(agent, &route.attachment)
+        .ok()??;
+    let (_, failed) = ferryman_iroh::publish_everywhere(
+        std::slice::from_ref(route),
+        &identity,
+        &key.public(),
+        config.all_relays().first().map(String::as_str),
+    );
+    Some(match failed.first() {
+        Some(why) => format!("iroh: no transports record in the new channel: {why}"),
+        None => "iroh: this machine's transports record is in the new channel".to_owned(),
+    })
+}
+
+fn cleanup(apply: bool, mut retired: Vec<String>) -> Result<()> {
+    use ferryman_ops::syncthing::{CleanupStep, plan_cleanup};
+    let root = root()?;
+    retired.extend(ferryman_ops::rootconfig::RootConfig::load(&root).syncthing_retired);
+    let channels: Vec<(String, PathBuf)> = root
+        .projects()
+        .into_iter()
+        .map(|entry| (format!("{}-ferryman", entry.project_id), entry.channel))
+        .collect();
+    let folders = ferryman_channel::syncthing_folders()?;
+    let plan = plan_cleanup(&folders, &channels, &retired);
+    if plan.is_empty() {
+        println!("nothing to clean up in Syncthing");
+    }
+    for step in &plan {
+        match step {
+            CleanupStep::RemoveFolder { id } => {
+                println!("{} folder {id}: its channel is gone", verb(apply));
+                if apply {
+                    ferryman_channel::syncthing_remove_folder(id)?;
+                }
+            }
+            CleanupStep::Unshare { id, path, devices } => {
+                println!("{} {id} from {}", verb_unshare(apply), devices.join(", "));
+                if apply {
+                    ferryman_channel::syncthing_unshare_folder_id(id, Path::new(path), devices)?;
+                }
+            }
+        }
+    }
+    if !apply && !plan.is_empty() {
+        println!("dry run: add --apply to do it");
+    }
+    Ok(())
+}
+
+fn verb(apply: bool) -> &'static str {
+    if apply { "removed" } else { "would remove" }
+}
+
+fn verb_unshare(apply: bool) -> &'static str {
+    if apply { "unshared" } else { "would unshare" }
 }
 
 fn root() -> Result<ferryman_channel::ferry::Root> {
