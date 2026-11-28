@@ -20,8 +20,9 @@ heal = "umount -l /mnt/data; mount /mnt/data"        # optional
 ```
 
 - Once a minute the worker runs every check. A check that starts failing raises one `act`
-  notice through `ferry notify` (source `health`); when it passes again, one recovery notice.
-  A check that stays down says nothing more.
+  notice through `ferry notify` (source `health`); when it passes again, one recovery notice,
+  also `act`, so it reaches the operator's chat (the ledger edits the failure message to say
+  "is back"). A check that stays down says nothing more.
 - A mount that fails its listing (stale handle, unmounted) is healed first: its `heal`
   command runs, then the mount is checked again. Only a mount that stays down is reported.
 - `ferry health` prints every check and exits 1 if any fails. `ferry health heal` only heals

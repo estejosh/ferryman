@@ -202,9 +202,11 @@ impl Health {
     pub fn evaluate(&mut self, run: &dyn Fn(&str) -> bool, now: SystemTime) {
         for (subject, problem) in check(&self.config, run, now) {
             let was_failing = self.failing.get(&subject).copied().unwrap_or(false);
+            // Both are `act`: an `info` notice goes only to the digest, and the operator must
+            // see the recovery in chat. The ledger edits the failure message to say it is back.
             let (state, level, text) = match (&problem, was_failing) {
                 (Some(p), false) => ("down", Level::Act, p.clone()),
-                (None, true) => ("up", Level::Info, format!("{subject} is back")),
+                (None, true) => ("up", Level::Act, format!("{subject} is back")),
                 _ => continue,
             };
             self.failing.insert(subject.clone(), problem.is_some());
@@ -246,6 +248,16 @@ mod tests {
             ..Config::default()
         };
         let mut h = Health::new(config, dir.path().into());
+        // What the worker's notices pass does with each notice: it must reach chat, not
+        // only the digest, or the operator never hears about it.
+        let rules = notices::Rules::default();
+        let mut ledger = notices::Ledger::default();
+        let mut chat = |n: &Notice| -> notices::Action {
+            let action = ledger.decide(n, &rules, Utc::now());
+            ledger.sent(n, Some(1), Utc::now());
+            action
+        };
+
         h.evaluate(&run, SystemTime::now());
         assert!(inbox(dir.path()).is_empty());
 
@@ -255,6 +267,7 @@ mod tests {
         let got = inbox(dir.path());
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].state, "down");
+        assert!(matches!(chat(&got[0]), notices::Action::Send { .. }));
 
         up.store(true, Ordering::SeqCst);
         h.evaluate(&run, SystemTime::now());
@@ -262,6 +275,9 @@ mod tests {
         let got = inbox(dir.path());
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].state, "up");
+        assert_eq!(got[0].level, Level::Act);
+        // Edits the failure message to say it is back: one message in chat, not two.
+        assert!(matches!(chat(&got[0]), notices::Action::Update { .. }));
     }
 
     #[test]
