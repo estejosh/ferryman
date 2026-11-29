@@ -932,7 +932,8 @@ impl Agent {
     /// The route with the roster as it is now.
     fn route(&self) -> ProjectRoute {
         let mut route = self.route.clone();
-        if let Ok(agents) = ferryman_channel::read_agent_roster(&route.communications) {
+        // Retired identities are not on the list anyone can be sent to.
+        if let Ok(agents) = ferryman_channel::read_agent_roster_visible(&route.communications) {
             route.agents = agents;
         }
         route
@@ -1356,7 +1357,12 @@ impl Agent {
                 let age = age_s(p.seen_at);
                 (
                     age,
-                    json!({ "name": p.agent, "doing": doing, "age_s": age }),
+                    json!({
+                        "name": p.agent,
+                        "label": ferryman_channel::names::display(&p.agent),
+                        "doing": doing,
+                        "age_s": age
+                    }),
                 )
             })
             .collect();
@@ -1923,7 +1929,10 @@ impl Agent {
                     .route()
                     .agents
                     .iter()
-                    .any(|a| ferryman_channel::addressed_to(who, &a.name));
+                    .any(|a| ferryman_channel::addressed_to(who, &a.name))
+                    // A retired identity takes no orders.
+                    && !ferryman_channel::names::Names::near(&self.route().communications)
+                        .is_some_and(|n| n.is_retired(who));
                 if !known {
                     return Err(bad(format!(
                         "nobody called '{who}' is on this project. ferry_join shows who is alive; leave to out for an order open to anyone"
