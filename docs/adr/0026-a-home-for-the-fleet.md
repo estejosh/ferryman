@@ -95,6 +95,11 @@ before any peer has synced. The directory is the answer for every other machine,
 when the project is not in the manifest. Rows from the manifest say `manifest`; rows from the
 directory say `directory` or `override`.
 
+When a project has joined agents that are not serving it, `ferry where` says so on stderr (so the
+path on stdout stays clean), and `ferry channel tasks` lists them as "not served" with the reason:
+no repo attached, no presence (worker not running, or the channel not carried to its machine), no
+key seated, not seen for an hour, or held. The dashboard's Agents page shows the same list.
+
 ### 5. Data
 
 Each project gets a `data/` place, `projects/<id>/data` by default, for a database, a model or a

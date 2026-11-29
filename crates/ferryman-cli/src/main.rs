@@ -12854,6 +12854,11 @@ fn channel(command: Channel) -> Result<()> {
             if tasks.is_empty() {
                 println!("no tasks yet");
             }
+            if let Some(root) = ferryman_channel::ferry::find_root() {
+                for line in fleethome::not_served_lines(&root, &route) {
+                    println!("{line}");
+                }
+            }
             for task in tasks {
                 println!(
                     "  {:<12} {:<14} {:?}",
