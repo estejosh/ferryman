@@ -1,4 +1,4 @@
-# ADR 0030: Deployment profiles (own VPS, home only, hosted)
+# ADR 0034: Deployment profiles (own VPS, home only, hosted)
 
 Status: accepted by the master (josh) with the decisions at the end (2026-10-23). Design only; no code in this PR. Builds on 0014, 0021,
 0024, 0026, 0027 (phones, relay gate, Hive rescue; on `adr-0027-phones`) and 0028 (MCP server;
