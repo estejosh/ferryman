@@ -1,4 +1,4 @@
-# ADR 0031: Remote MCP through the VPS, with login
+# ADR 0035: Remote MCP through the VPS, with login
 
 Status: proposed, for the master (josh). Design only; no code in this PR. Builds on 0014, 0021, 0023,
 0024, 0028 (local MCP; on `mcp-design`, PR #108 for the beta), 0030 (deployment profiles; on
