@@ -548,6 +548,13 @@ enum Command {
         #[command(subcommand)]
         command: gpu::GpuCommand,
     },
+    /// Run the `[health]` checks from ferry.toml and say what fails; exit 1 if any does.
+    /// `heal` only repairs stale mounts (run it before a container job); exit 1 if one
+    /// stays down.
+    Health {
+        #[arg(value_parser = ["heal"])]
+        what: Option<String>,
+    },
     /// Tell the operator something, through Ferryman: `info` goes into the day's digest,
     /// `act` and `urgent` to the operator's chat once. Tools use this instead of messaging
     /// the operator themselves.
@@ -5186,6 +5193,28 @@ async fn run(cli: Cli) -> Result<()> {
         }
         Command::License { command } => license_command(command).await?,
         Command::Notify { command } => notify::command(command)?,
+        Command::Health { what } => {
+            let root = ferryman_channel::ferry::find_root().context("no ferry root here")?;
+            let config = ferryman_ops::health::Config::load(&root.path)?;
+            let run = &ferryman_ops::health::shell;
+            let mut bad = false;
+            if what.is_some() {
+                for line in ferryman_ops::health::heal_mounts(&config, run) {
+                    println!("{line}");
+                    bad |= line.ends_with("still down");
+                }
+            } else {
+                for (name, problem) in
+                    ferryman_ops::health::check(&config, run, std::time::SystemTime::now())
+                {
+                    println!("{name}: {}", problem.as_deref().unwrap_or("ok"));
+                    bad |= problem.is_some();
+                }
+            }
+            if bad {
+                std::process::exit(1);
+            }
+        }
         Command::Gpu { command } => {
             let code = gpu::command(command)?;
             if code != 0 {
@@ -8649,6 +8678,14 @@ async fn run_fleet(
     } else {
         None
     };
+    // Services, jobs and mounts the operator named in `[health]`: one notice on failure,
+    // one on recovery.
+    let mut health = if serving_everywhere {
+        ferryman_channel::ferry::find_root()
+            .and_then(|root| ferryman_ops::health::Health::for_worker(&root.path))
+    } else {
+        None
+    };
     if let Some(iroh) = iroh {
         let mut routes: Vec<ferryman_channel::ProjectRoute> = fleet
             .served
@@ -8810,6 +8847,9 @@ async fn run_fleet(
                 .map(|(route, _)| route.clone())
                 .collect();
             mail.pass(&routes, report).await;
+        }
+        if let Some(health) = health.as_mut() {
+            tokio::task::block_in_place(|| health.pass());
         }
         if let Some(notices) = notices_pass.as_mut() {
             notices.pass(report).await;

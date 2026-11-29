@@ -4,6 +4,7 @@
 
 A slow machine can say why and answer in time. `ferry find <text>` searches the ferry root without walking build or cache folders (`target/`, `node_modules/`), stops at 1.5 seconds and says so, and never follows a symlink. The worker caps the orders it runs at once by free memory as well as by `max_parallel` (2048 MB each), and logs when that cut applies. `ferry machine why-slow` names the busy CPU, the tight memory and the duplicated programs that make a machine slow, and changes nothing (docs/MACHINE_SLOW.md).
 Joined but not serving is visible. `ferry channel tasks` and `ferry where <project>` (on stderr, so a path in a script stays clean) list each joined agent with no live worker and the reason: no repo attached (the fleet directory lists no machine with the project's code), no presence (worker not running or channel not carried), presence not validly signed (no key seated), not seen for an hour (not running), or held. The dashboard's Agents page shows the same as a "Not served" list (`not_served` per agent in `/api/roster`). Engine: `ferryman_channel::receipts::not_served`.
+Plumbing health. `[health]` in `ferry.toml` names services that must be up, scheduled jobs that must have run within a gap, and mounts that must be present; the worker checks them every minute and tells the operator once when one fails and once when it recovers. A mount's optional `heal` command runs first, and `ferry health heal` runs the same step for wrapper scripts before a container job. `ferry health` shows every check (docs/HEALTH.md).
 
 ## v0.6.4 - 2026-11-22
 
