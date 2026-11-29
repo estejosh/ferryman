@@ -10,8 +10,24 @@ use ferryman_channel::ferry::Root;
 use ferryman_ops::attach::{self, Attach};
 use ferryman_ops::{layout, machine, orders, repos, rootconfig, setup};
 
-/// `ferry root attach`.
+/// `ferry root attach`, then the served MCP identities (`[seat] agents`) are seated in every
+/// attached project, the new one included, so an MCP app finds it without a second command.
 pub fn attach_command(
+    root: &Root,
+    folder: &Path,
+    project: Option<&str>,
+    all: bool,
+    skip: &[String],
+    dry_run: bool,
+) -> Result<()> {
+    attach_only(root, folder, project, all, skip, dry_run)?;
+    if !dry_run && let Some(line) = ferryman_ops::seat::seat_served(root) {
+        println!("{line}");
+    }
+    Ok(())
+}
+
+fn attach_only(
     root: &Root,
     folder: &Path,
     project: Option<&str>,
@@ -322,6 +338,38 @@ fn fleet_setup(command: FleetCommand) -> Result<()> {
     let scan = machine::scan();
     let report = setup::setup(&root, &options, &scan, &mut setup::run_quietly)?;
     print!("{}", report.render());
+    Ok(())
+}
+
+/// `ferry mcp status`: the MCP identities this machine serves (`[seat] agents`) and the
+/// projects they are not seated in yet, with the one command that fixes it.
+pub fn mcp_status() -> Result<()> {
+    let root = ferryman_channel::ferry::find_root()
+        .context("no ferry root yet - make one with `ferry root init`")?;
+    let names = rootconfig::RootConfig::load(&root).seat_agents;
+    if names.is_empty() {
+        println!(
+            "no MCP identity is served on this machine yet. Serve one with: ferry root seat <name>"
+        );
+        return Ok(());
+    }
+    let missing = ferryman_ops::seat::unseated(&root);
+    if missing.is_empty() {
+        println!(
+            "{} is seated in every project this machine serves",
+            names.join(", ")
+        );
+        return Ok(());
+    }
+    for (project, name) in &missing {
+        println!("not seated   '{name}' in {project}");
+    }
+    let mut fix: Vec<&str> = missing.iter().map(|(_, name)| name.as_str()).collect();
+    fix.sort_unstable();
+    fix.dedup();
+    for name in fix {
+        println!("fix: ferry root seat {name}");
+    }
     Ok(())
 }
 

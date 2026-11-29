@@ -766,6 +766,17 @@ pub fn perform(request: Request) -> Result<Outcome> {
         });
     }
 
+    // Served MCP identities are seated in the project here too, as `ferry root attach` does.
+    if let Some(root) = ferryman_channel::ferry::find_root()
+        && crate::seat::seat_served(&root).is_some()
+    {
+        steps.push(Step {
+            what: "served MCP identities seated in the attached projects (ferry mcp status)",
+            path: root.manifest_path(),
+            created: false,
+        });
+    }
+
     // A test must not depend on what happens to listen on this machine.
     let omniroute_unused = !cfg!(test)
         && crate::omniroute::listening()
