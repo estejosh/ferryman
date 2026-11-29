@@ -7085,7 +7085,7 @@ fn access_command(command: AccessCommand) -> Result<()> {
                     } else {
                         "default"
                     };
-                    (format!("{source}"), level.as_str())
+                    (source.to_string(), level.as_str())
                 };
                 match &names {
                     // By alias: every named agent, then (with --all) the retired identities.
@@ -7100,7 +7100,7 @@ fn access_command(command: AccessCommand) -> Result<()> {
                             let mine: Vec<_> = a
                                 .identities
                                 .iter()
-                                .filter(|i| owned(*i))
+                                .filter(|i| owned(i))
                                 .filter_map(|i| levels.get(i).map(|l| (i, *l)))
                                 .collect();
                             if mine.is_empty() {
