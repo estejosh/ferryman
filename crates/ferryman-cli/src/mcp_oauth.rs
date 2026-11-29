@@ -23,7 +23,6 @@ pub const UNUSED_CLIENT_SECS: i64 = 3600;
 pub const ACCESS_SECS: i64 = 15 * 60;
 pub const GRANT_SECS: i64 = 90 * 24 * 3600;
 pub const CODE_SECS: i64 = 60;
-pub const PAIRING_SECS: i64 = 10 * 60;
 /// Wrong pairing codes tolerated in a window before `/authorize` locks.
 pub const LOCKOUT_FAILURES: usize = 5;
 pub const LOCKOUT_SECS: i64 = 600;
@@ -125,81 +124,36 @@ pub fn allowed_redirect(uri: &str) -> bool {
 }
 
 // ---------------------------------------------------------------------------------------
-// Pairing codes: minted by `ferry mcp pair`, read by the server. A separate small file so
-// the CLI and the running server never write the same one.
+// Pairing codes: minted by `ferry pair` (or the dashboard, or `ferry mcp pair`), read by the
+// server. They live in `ferryman_channel::mcp_pairing`, shared with the dashboard.
 
-#[derive(Serialize, Deserialize, Default)]
-struct Pairing {
-    /// `(sha256 of the code, expiry)`.
-    codes: Vec<(String, i64)>,
-}
+pub use ferryman_channel::mcp_pairing::CodeCheck;
+#[cfg(test)]
+use ferryman_channel::mcp_pairing::PAIRING_SECS;
+use ferryman_channel::mcp_pairing::write_private;
 
+#[cfg(test)]
 fn pairing_path(dir: &Path) -> PathBuf {
     dir.join("pairing.json")
 }
 
-fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, bytes).with_context(|| format!("write {}", tmp.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
-    }
-    std::fs::rename(&tmp, path)?;
-    Ok(())
-}
-
-fn read_pairing(dir: &Path) -> Pairing {
-    std::fs::read_to_string(pairing_path(dir))
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_default()
-}
-
-/// Mint a single-use pairing code valid for ten minutes. Only its hash is stored.
+/// Mint a single-use pairing code valid for ten minutes in `dir`. Only its hash is stored.
+///
+/// # Errors
+/// The state directory could not be written.
+#[cfg(test)]
 pub fn mint_pairing_code(dir: &Path, now: i64) -> Result<String> {
-    const ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
-    let mut raw = [0u8; 10];
-    rand::Rng::fill_bytes(&mut rand::rng(), &mut raw);
-    let letters: String = raw
-        .iter()
-        .map(|b| ALPHABET[usize::from(*b) % ALPHABET.len()] as char)
-        .collect();
-    let code = format!("{}-{}", &letters[..5], &letters[5..]);
-    let mut pairing = read_pairing(dir);
-    pairing.codes.retain(|(_, expires)| *expires > now);
-    pairing.codes.push((sha_hex(&code), now + PAIRING_SECS));
-    write_private(&pairing_path(dir), &serde_json::to_vec(&pairing)?)?;
-    Ok(code)
+    ferryman_channel::mcp_pairing::mint_code(dir, now)
 }
 
 /// Spend a pairing code: true once, if it is known and unexpired.
+#[cfg(test)]
+#[must_use]
 pub fn consume_pairing_code(dir: &Path, entered: &str, now: i64) -> bool {
-    let entered = entered.trim().to_ascii_uppercase();
-    let hash = sha_hex(&entered);
-    let mut pairing = read_pairing(dir);
-    let before = pairing.codes.len();
-    let mut found = false;
-    pairing.codes.retain(|(stored, expires)| {
-        if *expires <= now {
-            return false;
-        }
-        if !found && ct_eq(stored, &hash) {
-            found = true;
-            return false;
-        }
-        true
-    });
-    if (found || pairing.codes.len() != before)
-        && let Ok(bytes) = serde_json::to_vec(&pairing)
-    {
-        let _ = write_private(&pairing_path(dir), &bytes);
-    }
-    found
+    matches!(
+        ferryman_channel::mcp_pairing::spend_code(&[dir.to_path_buf()], entered, now),
+        CodeCheck::Accepted(_)
+    )
 }
 
 // ---------------------------------------------------------------------------------------

@@ -99,20 +99,44 @@ endpoint) with its own sign-in, so a cloud app can connect to this machine.
    ```
 
    It prints the connector URL, `https://mcp.example.com/mcp`.
-2. Run `ferry mcp pair`. It prints a code that works once, for ten minutes.
-3. In claude.ai, Settings, Connectors, add a custom connector and paste the connector URL.
-4. The sign-in page opens on your server. It shows which host the app will return to, the
-   identity it will get and which projects it will see. Enter the code. The app is then
-   given an identity of its own (`<app>-<machine>`, for example `claude-grouchly`), seated as
-   a **Worker** in every live project here: nothing to seat by hand. Each app that pairs gets
-   its own, and sees only its own seats. Raise one with `ferry access set` like any agent.
-   Orchestrators and the master identity are refused over HTTP.
+2. In claude.ai, Settings, Connectors, add a custom connector and paste the connector URL.
+3. The sign-in page opens on your server. It shows which host the app will return to, the
+   identity it will get and which projects it will see. Tap **Send approval to my phone**:
+   Ferryman sends you a Telegram message ("Claude wants to connect as claude-ai-josh, 20
+   projects, member. Approve / Deny"). Tap **Approve** and the page carries on by itself.
+   No phone? Open **Use a pairing code instead** and type a code from the dashboard's
+   Connect page (**Show pairing code**) or from `ferry pair`.
+4. The app is then given an identity of its own (`<app>-<machine>`, for example
+   `claude-grouchly`), seated as a **Worker** in every live project here: nothing to seat by
+   hand. Each app that connects gets its own, and sees only its own seats. Raise one with
+   `ferry access set` like any agent. Orchestrators and the master identity are refused over
+   HTTP.
+
+**One-tap approval** uses the bot `ferry telegram` uses: `TELEGRAM_BOT_TOKEN`,
+`TELEGRAM_APPROVERS` (or `TELEGRAM_APPROVER_ID`) and, for a group, `TELEGRAM_CHAT_ID`, in
+the server's environment or in the root's `secrets/.env`. Without them the page offers
+pairing codes only. A request is for exactly the login that asked (the app, its return
+address, its PKCE challenge): it lasts ten minutes, is answered once, and counts only from an
+approver in the chat it was sent to. One request per app can wait at a time, three in all,
+ten an hour. The browser waits holding a random id in a cookie, never in a URL; the code is
+issued on its first poll after Approve and never again, and only the app that started the
+login can exchange it. Deny sends the app `access_denied`. While a request waits the server
+reads the bot's button presses itself; if `ferry telegram` is running on the same bot it
+receives them instead and hands them to the server on this machine, which checks them the
+same way.
+
+**Pairing codes** work once, for ten minutes, and only their hashes are kept. `ferry pair`
+(and `ferry mcp pair`, and the dashboard) find the running server by themselves, through
+the pointer it leaves in each state directory it might be looked for in, or its systemd
+unit, so no environment variable is needed; the server also accepts a code made in any of
+those places. A code that does not work says why: expired, already used, or not one this
+Ferryman made.
 
 To bind every app to one identity you seat yourself, add `--as <name>` (and `--all-projects`);
 that identity keeps the level it already has in each project.
 
 The server answers only to the host in `--public-url`, refuses request bodies over 1 MiB
-(16 KiB on the login endpoints), and locks the login for ten minutes after five wrong codes.
+(16 KiB on the login endpoints), and locks the code login for ten minutes after five codes that did not work.
 Access tokens last 15 minutes; refresh tokens rotate, and replaying an old one revokes the
 grant; a grant ends after 90 days. Tokens are stored only as hashes in the machine state
 directory (`mcp-http/`), never synced. To revoke every connected app, stop the server and
