@@ -1305,6 +1305,17 @@ impl Bridge {
             );
             return Vec::new();
         }
+        // A login approval for `ferry mcp serve --http` on this machine: the server sent it
+        // and decides it; this bridge only passes the press on (the server checks the
+        // approver and the chat again).
+        if let Some((tap, approve)) = callback
+            .data
+            .as_deref()
+            .and_then(crate::mcp_approval::parse_callback)
+        {
+            let said = crate::mcp_telegram::hand_off(tap, approve, callback.from.id, chat);
+            return vec![toast(&callback.id, said)];
+        }
         let message_id = callback.message.as_ref().map(|m| m.message_id);
         let data = self.resolve(callback.data.as_deref().unwrap_or_default());
         let mut parts = data.splitn(4, ':');

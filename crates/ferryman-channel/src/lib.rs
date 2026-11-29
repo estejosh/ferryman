@@ -53,6 +53,7 @@ pub mod licensing;
 pub mod maillane;
 pub mod marvin;
 pub mod master;
+pub mod mcp_pairing;
 pub mod memory;
 pub mod migration;
 pub mod models;

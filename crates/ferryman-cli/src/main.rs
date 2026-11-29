@@ -14,10 +14,12 @@ mod licensor;
 mod mail;
 mod mcp;
 mod mcp_agent;
+mod mcp_approval;
 mod mcp_client;
 mod mcp_http;
 mod mcp_oauth;
 mod mcp_setup;
+mod mcp_telegram;
 mod notify;
 mod restart;
 mod route;
@@ -555,6 +557,14 @@ enum Command {
         #[command(subcommand)]
         command: notify::NotifyCommand,
     },
+    /// A one-time pairing code for connecting an app (claude.ai, ChatGPT, ...) to this
+    /// machine's Ferryman MCP server, valid ten minutes, single use.
+    ///
+    /// Finds the running `ferry mcp serve --http` by itself (the pointer it leaves when it
+    /// starts, or its systemd unit) and puts the code where it reads codes: no environment
+    /// variables needed. The usual way to connect needs no code at all: on the login page,
+    /// "Send approval to my phone" and tap Approve on Telegram.
+    Pair,
     /// Run every project from your phone: one Telegram chat, private or a group, with
     /// buttons for projects, engines, tasks, reviews and self-improve.
     ///
@@ -5128,6 +5138,7 @@ async fn run(cli: Cli) -> Result<()> {
                 std::process::exit(code);
             }
         }
+        Command::Pair => pair_code()?,
         Command::Telegram {
             agent,
             comms,
@@ -5271,14 +5282,7 @@ async fn run(cli: Cli) -> Result<()> {
                 print,
                 config,
             } => mcp_setup::run(&client, print, config)?,
-            McpCommand::Pair => {
-                let dir = mcp_http::default_state_dir()?;
-                let code = mcp_oauth::mint_pairing_code(&dir, mcp_oauth::unix_now())?;
-                println!("pairing code: {code}");
-                println!(
-                    "valid for 10 minutes, works once. Enter it on the sign-in page the app opens."
-                );
-            }
+            McpCommand::Pair => pair_code()?,
             McpCommand::List { server } => mcp_client::list(&server)?,
             McpCommand::Call {
                 server,
@@ -14802,6 +14806,41 @@ fn marvin_command(command: MarvinCommand) -> Result<()> {
             println!();
             println!("  Keep this current as you work:  ferry marvin brief --next \"...\"");
         }
+    }
+    Ok(())
+}
+
+/// `ferry pair` and `ferry mcp pair`: one code, recorded for every running MCP server here.
+fn pair_code() -> Result<()> {
+    let minted = ferryman_channel::mcp_pairing::mint_for_servers(mcp_oauth::unix_now())?;
+    println!("pairing code: {}", minted.code);
+    println!(
+        "valid for {} minutes, works once. Enter it on the sign-in page the app opens.",
+        minted.expires_in_secs / 60
+    );
+    let running: Vec<String> = minted
+        .servers
+        .iter()
+        .filter(|s| s.running)
+        .map(|s| {
+            s.record.as_ref().map_or_else(
+                || s.state_dir.display().to_string(),
+                |r| r.public_url.clone(),
+            )
+        })
+        .collect();
+    if running.is_empty() {
+        println!(
+            "no running `ferry mcp serve --http` was found on this machine; the code is kept where one would read it ({})",
+            minted
+                .servers
+                .iter()
+                .map(|s| s.state_dir.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    } else {
+        println!("for: {}", running.join(", "));
     }
     Ok(())
 }

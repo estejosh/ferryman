@@ -405,6 +405,7 @@ pub fn router(state: DashboardState) -> Router {
         .route("/api/master/init", post(master_init))
         .route("/api/master/claim-all", post(master_claim_all))
         .route("/api/head/revoke", post(head_revoke))
+        .route("/api/mcp/pairing-code", post(mcp_pairing_code))
         .route("/api/team/{name}/revoke", post(revoke_access))
         .route("/api/team/{name}/access", post(set_access))
         .route("/api/conversations", get(conversations))
@@ -3903,6 +3904,51 @@ async fn head_revoke(
     Ok(Json(json!({ "removed": removed })))
 }
 
+/// POST /api/mcp/pairing-code - a one-time code for connecting a web app (claude.ai) to this
+/// machine's `ferry mcp serve --http`, recorded wherever a running server reads codes.
+/// Only the master: a code lets an app in. The code is returned once and never logged.
+async fn mcp_pairing_code(
+    State(state): State<DashboardState>,
+    headers: HeaderMap,
+    Query(params): Query<ProjectParam>,
+) -> Result<Json<Value>, DashboardError> {
+    if state.read_only {
+        return Err((StatusCode::FORBIDDEN, "dashboard is read-only".to_string()));
+    }
+    let current = state.sessions.resolve(session_token(&headers)).ok_or((
+        StatusCode::UNAUTHORIZED,
+        "no active session; sign in again".to_string(),
+    ))?;
+    let route = state.route_for(params.project.as_deref());
+    let master = ferryman_channel::master::read_master(&route)
+        .map_err(internal)?
+        .map(|declaration| declaration.master);
+    if !master
+        .as_deref()
+        .is_some_and(|name| name.eq_ignore_ascii_case(current.name()))
+    {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "only the master makes pairing codes".to_string(),
+        ));
+    }
+    let minted = ferryman_channel::mcp_pairing::mint_for_servers(chrono::Utc::now().timestamp())
+        .map_err(internal)?;
+    let running = minted.servers.iter().any(|s| s.running);
+    let servers: Vec<String> = minted
+        .servers
+        .iter()
+        .filter(|s| s.running)
+        .filter_map(|s| s.record.as_ref().map(|r| r.public_url.clone()))
+        .collect();
+    Ok(Json(json!({
+        "code": minted.code,
+        "expires_in": minted.expires_in_secs,
+        "running": running,
+        "servers": servers,
+    })))
+}
+
 /// POST /api/master/claim-all - the signed-in person becomes master of every project in
 /// this machine's ferry root that has none.
 ///
@@ -6011,6 +6057,7 @@ mod tests {
             ),
             ("/api/team/invite", r#"{"access_days":7}"#),
             ("/api/questions/q1/answer", r#"{"answer":"Renew"}"#),
+            ("/api/mcp/pairing-code", "{}"),
         ] {
             let response = post(&app, path, body, None).await;
             assert_eq!(
@@ -6027,6 +6074,91 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(index.status(), StatusCode::OK, "the sign-in page is public");
+    }
+
+    /// "Show pairing code": only the master, and the code lands where a running login
+    /// server on this machine reads codes.
+    #[tokio::test]
+    async fn only_the_master_gets_a_pairing_code_and_the_server_can_spend_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = Arc::new(test_route(dir.path()));
+        let setup = state(&first, false);
+        let setup_app = router(setup.clone());
+        let token = signed_in(&setup_app, &setup).await;
+        let alice = setup.sessions.resolve(&token).unwrap();
+        ferryman_channel::register_agent(
+            &first,
+            &ferryman_channel::AgentRoute {
+                name: "alice".into(),
+                role: "operator".into(),
+                capabilities: Vec::new(),
+                public_key: Some(alice.public_key_hex()),
+                encryption_key: None,
+            },
+        )
+        .unwrap();
+        let mut known = test_route(dir.path());
+        known.agents = ferryman_channel::read_agent_roster(&known.communications).unwrap();
+        let route = Arc::new(known);
+        ferryman_channel::master::initialize_master(&route, &alice, "alice").unwrap();
+
+        // The dashboard as it starts with alice on the roster, as master.
+        let dashboard_state = state(&route, false);
+        let app = router(dashboard_state.clone());
+        let login = |name: &'static str, password: &'static str| {
+            let app = app.clone();
+            async move {
+                let response = post(
+                    &app,
+                    "/api/auth/login",
+                    &format!(r#"{{"name":"{name}","password":"{password}"}}"#),
+                    None,
+                )
+                .await;
+                let body = response.into_body().collect().await.unwrap().to_bytes();
+                let value: Value = serde_json::from_slice(&body).unwrap();
+                value["token"].as_str().unwrap().to_string()
+            }
+        };
+        let token = login("alice", "hunter2-secret").await;
+        // Someone signed in who is not the master gets no code.
+        dashboard_state
+            .operators
+            .create("bob", "hunter3-secret")
+            .unwrap();
+        let bob = login("bob", "hunter3-secret").await;
+        let refused = post(&app, "/api/mcp/pairing-code", "{}", Some(&bob)).await;
+        assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+
+        // Codes go to this test's own state, never the real machine's.
+        ferryman_channel::licensing::use_machine_state_dir_per_thread(dir.path().join("state"));
+        // A login server that is running here, with its own state directory.
+        let server_dir = dir.path().join("elsewhere").join("mcp-http");
+        ferryman_channel::mcp_pairing::announce(&ferryman_channel::mcp_pairing::ServerRecord {
+            state_dir: server_dir.clone(),
+            public_url: "https://ferryman.example".into(),
+            pid: std::process::id(),
+            started: 0,
+        });
+
+        let response = post(&app, "/api/mcp/pairing-code", "{}", Some(&token)).await;
+        let status = response.status();
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        let code = value["code"].as_str().unwrap();
+        assert_eq!(code.len(), 11);
+        assert_eq!(value["expires_in"], 600);
+        assert_eq!(value["running"], true);
+        assert_eq!(value["servers"], json!(["https://ferryman.example"]));
+        assert_eq!(
+            ferryman_channel::mcp_pairing::spend_code(
+                std::slice::from_ref(&server_dir),
+                code,
+                Utc::now().timestamp()
+            ),
+            ferryman_channel::mcp_pairing::CodeCheck::Accepted(server_dir)
+        );
     }
 
     /// A read-only dashboard must still be openable.

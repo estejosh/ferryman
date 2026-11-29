@@ -277,6 +277,20 @@ pub fn use_machine_state_dir_per_thread(base: PathBuf) {
         .set(std::env::temp_dir().join(format!("ferryman-test-machine-{}", std::process::id())));
 }
 
+/// True when tests (or an embedding program) pinned the machine state directory, so code
+/// that looks for other state directories in the environment must not.
+#[must_use]
+pub fn machine_state_dir_is_forced() -> bool {
+    #[cfg(test)]
+    {
+        true
+    }
+    #[cfg(not(test))]
+    {
+        MACHINE_STATE_DIR.get().is_some()
+    }
+}
+
 /// The per-user directory that holds what belongs to this *machine* rather than to any
 /// one project: its device id, and its signing key.
 ///
