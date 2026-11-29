@@ -460,6 +460,12 @@ pub fn admin_tools() -> Vec<Value> {
             &["hits", "next"],
         ),
         tool(
+            "ferry_find",
+            "Fast search over the ferry root for a file name or text; skips build folders.",
+            &json!({"type":"object","properties":{"text":text("name part or text")},"required":["text"]}),
+            &["hits", "stopped_early"],
+        ),
+        tool(
             "ferry_status",
             "Channel summary: task counts by state, agents, ledger length.",
             &json!({"type":"object","properties":{}}),
@@ -1032,6 +1038,7 @@ impl Agent {
             "ferry_ask_human" => self.ask_human(args),
             "ferry_get" if self.admin => self.get(args),
             "ferry_search" if self.admin => self.search(args),
+            "ferry_find" if self.admin => self.find(args),
             "ferry_status" if self.admin => self.status(),
             "ferry_update" if self.admin => self.update(args),
             other => Err(bad(format!("unknown tool: {other}"))),
@@ -2443,6 +2450,27 @@ impl Agent {
             data["next"] = json!(format!("o{}", offset + shown));
         }
         Ok(Reply::new(format!("{total} hit(s)"), data))
+    }
+
+    fn find(&self, args: &Value) -> Result<Reply> {
+        let text = need(args, "text", "ferry_find")?;
+        let root = ferryman_channel::ferry::find_root()
+            .ok_or_else(|| anyhow!("no ferry root found"))?;
+        let out = ferryman_ops::find::search(
+            &root.path,
+            text,
+            8,
+            ferryman_ops::find::DEFAULT_BUDGET,
+        );
+        let hits: Vec<Value> = out
+            .hits
+            .iter()
+            .map(|h| json!({ "at": format!("{}:{}", h.path.display(), h.line.unwrap_or(0)), "text": short(&h.text, 140) }))
+            .collect();
+        Ok(Reply::new(
+            format!("{} hit(s)", hits.len()),
+            json!({ "hits": hits, "stopped_early": out.stopped_early }),
+        ))
     }
 
     fn status(&self) -> Result<Reply> {
