@@ -636,6 +636,9 @@ function enterApp() {
   forgetPhrase();
   showApp();
   refresh().catch(() => {});
+  // The picker's list comes from /api/fleet, and only boot() fetched it: a person who had
+  // just signed in got an empty dropdown until a reload.
+  loadProjects();
 }
 
 function showPhrase(phrase) {
