@@ -35,7 +35,7 @@
 //! The loop at the bottom performs them over HTTP. The tests drive the same `Bridge` with
 //! a fake that assigns message ids, so nothing here needs the network to be tested.
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use chrono::{DateTime, Utc};
 use ferryman_channel::policy::{self, Policy};
 use ferryman_channel::{AgentIdentity, ProjectRoute, TaskState, delegation, questions};
@@ -282,6 +282,11 @@ pub struct Bridge {
     routes: Vec<ProjectRoute>,
     state: State,
     state_path: Option<PathBuf>,
+    /// The ferry root, when this bridge may drive Charon's switch and limits (it adds the
+    /// Charon button). Set by `run`; tests set it themselves.
+    charon_root: Option<PathBuf>,
+    /// Charon's last `/status` answer, refreshed by `run` before it handles presses.
+    charon_status: Option<Value>,
 }
 
 fn button(label: impl Into<String>, data: impl Into<String>) -> (String, String) {
@@ -310,6 +315,8 @@ impl Bridge {
             routes,
             state,
             state_path,
+            charon_root: None,
+            charon_status: None,
         }
     }
 
@@ -668,18 +675,65 @@ impl Bridge {
     }
 
     fn menu(&self, chat: i64) -> (String, Vec<Row>) {
+        let mut rows = vec![
+            vec![button("Projects", "projects"), button("Engines", "engines")],
+            vec![button("Tasks", "tasks"), button("Self-improve", "improve")],
+            vec![button("Focus", "focus")],
+        ];
+        if self.charon_root.is_some() {
+            rows[2].push(button("Charon", "charon"));
+        }
         (
             format!(
                 "Ferryman - working in {}.\nSend any message to give it an order. Do not send \
                  credentials here.",
                 self.current(chat)
             ),
+            rows,
+        )
+    }
+
+    /// Charon's card: spend against limits, the switch, and the buttons that move them.
+    /// Only reachable by an approver (`on_callback` checks) and only where there is a root.
+    fn charon_view(&self) -> (String, Vec<Row>) {
+        let Some(root) = &self.charon_root else {
+            return (
+                "No ferry root here to drive Charon from.".into(),
+                vec![menu_row()],
+            );
+        };
+        let stop = if ferryman_channel::charon::is_stopped(root) {
+            button("Start Charon", "cgo")
+        } else {
+            button("Stop Charon", "cstop")
+        };
+        (
+            ferryman_channel::charon::summary(root, self.charon_status.as_ref()).join("\n"),
             vec![
-                vec![button("Projects", "projects"), button("Engines", "engines")],
-                vec![button("Tasks", "tasks"), button("Self-improve", "improve")],
-                vec![button("Focus", "focus")],
+                vec![stop],
+                vec![
+                    button("Raise today +$1", "craised"),
+                    button("Raise month +$10", "craisem"),
+                ],
+                vec![button("Refresh", "charon"), button("Menu", "menu")],
             ],
         )
+    }
+
+    fn charon_act(&self, verb: &str) -> String {
+        use ferryman_channel::charon as c;
+        let Some(root) = &self.charon_root else {
+            return "No ferry root".into();
+        };
+        let done = match verb {
+            "cstop" => c::set_stopped(root, true).map(|_| "Charon stopped".to_string()),
+            "cgo" => c::set_stopped(root, false).map(|_| "Charon started".to_string()),
+            "craised" => c::raise(root, "per_day_usd", c::RAISE_DAY_USD)
+                .map(|v| format!("Today's limit is ${v:.2}")),
+            _ => c::raise(root, "per_month_usd", c::RAISE_MONTH_USD)
+                .map(|v| format!("Month's limit is ${v:.2}")),
+        };
+        done.unwrap_or_else(|why| excerpt(&format!("{why:#}"), 190))
     }
 
     fn projects_view(&mut self, chat: i64) -> (String, Vec<Row>) {
@@ -1316,6 +1370,11 @@ impl Bridge {
         let view: Option<(String, Vec<Row>)> = match verb.as_str() {
             "menu" => Some(self.menu(chat)),
             "projects" => Some(self.projects_view(chat)),
+            "charon" => Some(self.charon_view()),
+            "cstop" | "cgo" | "craised" | "craisem" => {
+                toast = self.charon_act(&verb);
+                Some(self.charon_view())
+            }
             "engines" => Some(self.engines_view(chat, now)),
             "pim" | "pre" => Some(self.pick_view(&project, verb == "pre", now)),
             "sim" | "sre" | "prec" => {
@@ -2552,10 +2611,11 @@ impl Http {
             .timeout(Duration::from_secs(LONG_POLL_SECS + 20))
             .send()
             .await
-            .with_context(|| format!("call Telegram's {method}"))?
+            // The URL carries the bot token; never let it reach the journal.
+            .map_err(|e| anyhow!("call Telegram's {method}: {}", e.without_url()))?
             .json()
             .await
-            .with_context(|| format!("read Telegram's reply to {method}"))?;
+            .map_err(|e| anyhow!("read Telegram's reply to {method}: {}", e.without_url()))?;
         if !response.ok {
             bail!(
                 "telegram {method}: {}",
@@ -2580,6 +2640,19 @@ impl Http {
             .await?;
         Ok(serde_json::from_value(result).unwrap_or_default())
     }
+}
+
+/// Charon's `/status`, if it answers here (it does only on its own machine).
+async fn charon_status(client: &reqwest::Client) -> Option<Value> {
+    client
+        .get(ferryman_channel::charon::STATUS_URL)
+        .timeout(Duration::from_secs(2))
+        .send()
+        .await
+        .ok()?
+        .json()
+        .await
+        .ok()
 }
 
 fn keyboard(buttons: &[Row]) -> Value {
@@ -2764,6 +2837,7 @@ pub async fn run(
         );
     }
     let mut bridge = Bridge::new(config, identity, routes.clone(), state_path);
+    bridge.charon_root = ferryman_channel::ferry::find_root().map(|root| root.path);
     let http = Http {
         client: reqwest::Client::new(),
         token,
@@ -2772,6 +2846,9 @@ pub async fn run(
     loop {
         match http.updates(bridge.state.offset).await {
             Ok(updates) => {
+                if !updates.is_empty() && bridge.charon_root.is_some() {
+                    bridge.charon_status = charon_status(&http.client).await;
+                }
                 for update in updates {
                     let actions = bridge.handle(update, Utc::now());
                     perform(&http, &mut bridge, actions).await;
@@ -3054,6 +3131,61 @@ mod tests {
         let other = bridge.handle(text(JOSH_TG, GROUP, 2, "/status"), now);
         assert!(texts(&other)[0].starts_with("Use the buttons"));
         assert_eq!(buttons(&other).len(), 5, "and the menu with it");
+    }
+
+    /// Josh stops, starts and raises Charon from his phone; nobody else's tap counts.
+    #[test]
+    fn the_charon_buttons_stop_start_and_raise_for_josh_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        std::fs::create_dir_all(root.join("fleet")).unwrap();
+        std::fs::write(
+            root.join("fleet/names.toml"),
+            "[[agent]]
+alias = \"Charon\"
+[agent.limits]
+per_day_usd = 2.0
+per_month_usd = 50.0
+",
+        )
+        .unwrap();
+        let (mut bridge, _, _) = bridge(dir.path());
+        let now = Utc::now();
+        let menu = bridge.handle(text(JOSH_TG, GROUP, 1, "/menu"), now);
+        assert!(
+            !buttons(&menu).iter().any(|(l, _)| l == "Charon"),
+            "no root, no button"
+        );
+        bridge.charon_root = Some(root.clone());
+        bridge.charon_status =
+            Some(json!({"today_usd": 0.4, "month_usd": 9.0, "last_wake": "10:00"}));
+        let menu = bridge.handle(text(JOSH_TG, GROUP, 2, "/menu"), now);
+        let view = press_labelled(&mut bridge, &menu, "Charon", 3);
+        assert!(
+            texts(&view)[0].contains("Today: $0.40 of $2.00"),
+            "{:?}",
+            texts(&view)
+        );
+
+        let view = press_labelled(&mut bridge, &view, "Stop Charon", 4);
+        assert!(ferryman_channel::charon::is_stopped(&root));
+        assert!(buttons(&view).iter().any(|(l, _)| l == "Start Charon"));
+        let view = press_labelled(&mut bridge, &view, "Start Charon", 5);
+        assert!(!ferryman_channel::charon::is_stopped(&root));
+        let view = press_labelled(&mut bridge, &view, "Raise today +$1", 6);
+        press_labelled(&mut bridge, &view, "Raise month +$10", 7);
+        assert_eq!(
+            ferryman_channel::charon::limit(&root, "per_day_usd"),
+            Some(3.0)
+        );
+        assert_eq!(
+            ferryman_channel::charon::limit(&root, "per_month_usd"),
+            Some(60.0)
+        );
+
+        // A stranger's tap, even on a real button, changes nothing.
+        bridge.handle(press(999, GROUP, 8, "cstop"), now);
+        assert!(!ferryman_channel::charon::is_stopped(&root));
     }
 
     #[test]
