@@ -293,6 +293,9 @@ pub struct AgentConfig {
     /// How far past `timeout` a claimed run may go on before its claim is read as stale
     /// and released with a note.
     pub claim_grace: Duration,
+    /// How often, while a pass is busy running orders, the worker looks at its own held
+    /// claims for a run that has died. Zero turns the look off.
+    pub watchdog: Duration,
 }
 
 /// The most orders one worker may run at once, whatever `max_parallel` says.
@@ -607,6 +610,7 @@ impl AgentConfig {
                 ),
             },
             claim_grace: Duration::from_secs(number("claim_grace_secs", 120)?),
+            watchdog: Duration::from_secs(number("watchdog_secs", 60)?),
             claim_window: match fields.get("claim_window").map(String::as_str) {
                 None | Some("") => None,
                 Some(value) => Some(crate::governor::Window::parse(value)?),
@@ -2657,10 +2661,13 @@ fn release_stale_runs(
         let Some(why) = stale_reason(task, &config.agent, limit, now, process_alive) else {
             continue;
         };
+        // A pid can be recycled: a live pid is only killed when it is plausibly this
+        // engine, the same test the startup path applies. Otherwise it is left alone.
         if let Some(beat) = ferryman_channel::read_heartbeat(route, id, &config.agent)
             .ok()
             .flatten()
             && process_alive(beat.pid)
+            && may_kill_orphan(beat.pid, &config.command)
         {
             kill_pid(beat.pid);
         }
@@ -3036,6 +3043,62 @@ pub fn plan(route: &ProjectRoute, config: &AgentConfig) -> Result<Plan> {
         },
         would_do,
     })
+}
+
+/// [`work_once`], with a watchdog beside it. `work_once` only looks at its own claims at
+/// the top of a pass, so a run that dies (or hangs) inside the pass left the claim held
+/// and every other order unclaimed until the worker was restarted. While the pass runs,
+/// every `watchdog` this releases the claims no live run is behind.
+pub async fn work_once_watched(
+    route: &ProjectRoute,
+    config: &AgentConfig,
+    report: &dyn Progress,
+) -> Result<usize> {
+    if config.watchdog.is_zero() {
+        return work_once(route, config, report).await;
+    }
+    let identity = AgentIdentity::load_or_create(&config.agent, &route.attachment)?;
+    let watch = tokio::spawn(watch_dead_runs(
+        route.clone(),
+        config.clone(),
+        identity,
+        config.watchdog,
+    ));
+    let out = work_once(route, config, report).await;
+    watch.abort();
+    out
+}
+
+/// The watchdog, as a task of its own. It must not share a future with the pass: a pass
+/// that blocks its thread, or waits on something that never returns, would stop a watchdog
+/// polled from inside it. Spawned, it runs on another thread and keeps looking. It is
+/// aborted when the pass finishes, and never cancels the pass itself.
+async fn watch_dead_runs(
+    route: ProjectRoute,
+    config: AgentConfig,
+    identity: AgentIdentity,
+    every: Duration,
+) {
+    let mut tick = tokio::time::interval(every);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tick.tick().await;
+        if let Ok(all) = ferryman_channel::list_tasks(&route) {
+            release_stale_runs(&route, &config, &identity, &all, &TracingProgress);
+        }
+    }
+}
+
+/// Reports to the log: the watchdog runs beside the pass, not inside its output.
+struct TracingProgress;
+
+impl Progress for TracingProgress {
+    fn info(&self, message: &str) {
+        tracing::info!("{message}");
+    }
+    fn warn(&self, message: &str) {
+        tracing::warn!("{message}");
+    }
 }
 
 #[tracing::instrument(name = "work_once", skip(route, config, report), fields(agent = %config.agent, project = %route.project_id))]
@@ -10040,6 +10103,92 @@ engine.coder.model = "big-coder"
             stale_reason(&task, "wisp", limit, later, |_| true)
                 .is_some_and(|why| why.contains("timeout plus grace"))
         );
+    }
+
+    /// A heartbeat naming a process that is not there, on a claim `wisp` holds.
+    fn dead_run_for_wisp(route: &ProjectRoute, order: &str) {
+        ferryman_channel::claim_order(route, order, "wisp").unwrap();
+        ferryman_channel::write_heartbeat(
+            route,
+            &ferryman_channel::Heartbeat {
+                order_id: order.into(),
+                agent: "wisp".into(),
+                run: "r1".into(),
+                pid: u32::MAX - 1,
+                at: chrono::Utc::now(),
+            },
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_run_that_died_mid_pass_is_released_by_the_watchdog() {
+        hermetic_machine();
+        let comms = tempfile::tempdir().unwrap();
+        let (route, config) = channel_with_order_for_wisp(comms.path(), "t-dead", NO_ENGINE);
+        dead_run_for_wisp(&route, "t-dead");
+        let wisp = AgentIdentity::from_seed("wisp", [7; 32]);
+        // A pass that never ends on its own: the watchdog must still look.
+        let _ = tokio::time::timeout(
+            Duration::from_millis(150),
+            watch_dead_runs(route.clone(), config, wisp, Duration::from_millis(20)),
+        )
+        .await;
+        let task = ferryman_channel::read_task(&route, "t-dead").unwrap();
+        assert!(task.released("wisp"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_watchdog_still_looks_when_the_pass_blocks_its_thread() {
+        hermetic_machine();
+        let comms = tempfile::tempdir().unwrap();
+        let (route, config) = channel_with_order_for_wisp(comms.path(), "t-block", NO_ENGINE);
+        dead_run_for_wisp(&route, "t-block");
+        let wisp = AgentIdentity::from_seed("wisp", [7; 32]);
+        let dog = tokio::spawn(watch_dead_runs(
+            route.clone(),
+            config,
+            wisp,
+            Duration::from_millis(20),
+        ));
+        // The pass holds its thread and never yields, as a synchronous hang would.
+        std::thread::sleep(Duration::from_millis(250));
+        dog.abort();
+        let task = ferryman_channel::read_task(&route, "t-block").unwrap();
+        assert!(task.released("wisp"));
+    }
+
+    #[test]
+    fn a_stale_heartbeat_on_a_live_unrelated_pid_releases_the_claim_and_kills_nothing() {
+        hermetic_machine();
+        let comms = tempfile::tempdir().unwrap();
+        let (route, mut config) =
+            channel_with_order_for_wisp(comms.path(), "t-recycled", NO_ENGINE);
+        ferryman_channel::claim_order(&route, "t-recycled", "wisp").unwrap();
+        // Our own pid is alive and is not the engine: a recycled pid looks like this.
+        // If the identity check were missing, this test would kill its own process.
+        ferryman_channel::write_heartbeat(
+            &route,
+            &ferryman_channel::Heartbeat {
+                order_id: "t-recycled".into(),
+                agent: "wisp".into(),
+                run: "r1".into(),
+                pid: std::process::id(),
+                at: chrono::Utc::now() - chrono::Duration::hours(1),
+            },
+        )
+        .unwrap();
+        config.timeout = Duration::from_millis(5);
+        config.claim_grace = Duration::ZERO;
+        let wisp = AgentIdentity::from_seed("wisp", [7; 32]);
+        let tasks = ferryman_channel::list_tasks(&route).unwrap();
+
+        assert_eq!(
+            release_stale_runs(&route, &config, &wisp, &tasks, &crate::Silent),
+            1
+        );
+        let task = ferryman_channel::read_task(&route, "t-recycled").unwrap();
+        assert!(task.released("wisp"));
     }
 
     #[test]
