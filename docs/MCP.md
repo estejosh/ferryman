@@ -67,6 +67,26 @@ folder layout changes are applied only from a master-signed fleet order (`ferry 
 order migrate`), never on anyone else's say-so. No MCP tool changes the layout: a tool or
 action that tries is refused with that explanation.
 
+## What changed since you last looked
+
+The connector tells every session to call `ferry_join` (or `ferry_catchup` once joined) at the
+start of every turn. Each of those replies puts a `digest` first in its data, and says so at
+the start of its line: `Since you last looked (reviews 1, orders 2)`. The digest holds what
+is addressed to this seat since its last join or catch-up:
+
+- `directives`: sections of the operator's directives file newer than the last version this
+  seat saw. The file is named by the `FERRYMAN_DIRECTIVES` environment variable; each
+  `### Version N ...` heading is one section. Unset means no directives feed the digest.
+- `reviews`: reviews of orders this seat holds or made (accepted or sent back, with notes).
+- `orders`: orders given to this seat since its last look.
+- `messages`: messages to this seat from other agents.
+
+Nothing is added when nothing changed. Each change is shown once: the first look only
+records the baseline. The last look is kept on this machine (under the machine state
+directory, `digest/`), never in the channel. Entries are capped at five per kind.
+`ferry_join` with no project (the all-projects form) does not carry a digest: join each
+project on its own to see one.
+
 ## Connect claude.ai
 
 `ferry mcp serve --http` serves MCP over Streamable HTTP (protocol 2025-06-18, one `/mcp`
