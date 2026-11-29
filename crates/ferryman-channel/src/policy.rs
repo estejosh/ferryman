@@ -3156,7 +3156,7 @@ fn ask_rollback_of<T: Signed>(route: &ProjectRoute, identity: &AgentIdentity) ->
         &format!(
             "{}'s {} looks wrong: {notice}. This machine keeps using the last one you \
              signed. If you did not do this, find who can write the channel; to settle it, \
-             sign it again as the master (dashboard Teammates page, or `ferry engines \
+             sign it again as the master (dashboard Engines page, or `ferry engines \
              policy set`).",
             route.project_id,
             T::LABEL
@@ -3718,7 +3718,7 @@ pub fn ask_hold(
         &format!(
             "Self-improve {} work in {} is on hold: {why}.\n\nNothing fell back to an engine \
              the policy blocks. Accept the recommended engine policy, change it (dashboard \
-             Teammates page, or Engines on the phone), or keep holding.",
+             Engines page, or Engines on the phone), or keep holding.",
             role.as_str(),
             route.project_id
         ),

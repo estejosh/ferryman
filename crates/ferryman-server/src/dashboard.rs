@@ -5908,6 +5908,45 @@ fn state_value(state: &TaskState) -> Value {
 
 #[cfg(test)]
 mod tests {
+    /// The text of the page script between two markers, so a check can say where a thing sits.
+    fn script_between(from: &str, to: &str) -> &'static str {
+        let html = super::DASHBOARD_HTML;
+        let start = html.find(from).unwrap_or_else(|| panic!("no {from}"));
+        let end = start + html[start..].find(to).unwrap_or_else(|| panic!("no {to}"));
+        &html[start..end]
+    }
+
+    #[test]
+    fn the_engine_policy_panel_lives_open_on_engines_and_teammates_only_links_to_it() {
+        let engines = script_between("pages.engines = async", "pages.focus = async");
+        assert!(engines.contains("policyPanel(ep)"), "Engines lost the panel");
+        let teammates = script_between("pages.teammates = async", "function wireTeammates");
+        assert!(!teammates.contains("policyPanel("), "Teammates still draws the panel");
+        assert!(teammates.contains("tm-to-engines"), "Teammates lost its link");
+        // The sign buttons are wired on every render, so the Engines page's copy works too.
+        let render = script_between("async function render()", "$$(\"#nav-main");
+        assert!(render.contains("wirePolicy()"), "Engines' policy buttons are never wired");
+        // The sign buttons sit after the closed Advanced fold, so they are never hidden.
+        let panel = script_between("function policyPanel(ep)", "/* Two keys before");
+        // Between the Advanced summary and the sign buttons there must be two closes: the
+        // "What auto recommends" fold and the Advanced fold itself.
+        let adv = panel.find("<summary>Advanced").expect("Advanced fold");
+        for id in ["id=\"ep-save\"", "id=\"ep-accept\""] {
+            let at = panel.find(id).unwrap_or_else(|| panic!("no {id}"));
+            assert!(at > adv && panel[adv..at].matches("</details>").count() == 2, "{id} sits inside the Advanced fold");
+        }
+        // The one line in force comes before any detail.
+        assert!(panel.find("policyInForce(ep)").unwrap() < panel.find("<summary>Advanced").unwrap());
+    }
+
+    #[test]
+    fn a_redraw_waits_while_a_press_on_the_page_is_under_way() {
+        let busy = script_between("function pageIsBusy()", "async function boot");
+        assert!(busy.contains("pointerHeld"), "pageIsBusy ignores a press in progress");
+        let main = script_between("let pointerHeld", "function pageIsBusy()");
+        assert!(main.contains("\"pointerdown\"") && main.contains("\"pointerup\""));
+    }
+
     #[test]
     fn the_picker_lists_every_channel_in_the_comms_folder() {
         // A ferry root with two projects: the manifest names each one's repo and channel,
