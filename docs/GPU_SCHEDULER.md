@@ -74,6 +74,45 @@ lock, so the worker and any number of `ferry gpu` commands see one line. There i
 daemon. Whoever touches the lane turns it; the all-projects worker also turns it once per
 pass, which is what stops an idle tenant when nobody is asking.
 
+## The old doors
+
+Josh, 22 Nov 2026: the lane is the only line. The other two doors on beastly are thin clients of it.
+Built and installed 24 Nov 2026; sources in [`tools/gpu-lease`](../tools/gpu-lease).
+
+- `gpu_lease.py run|waiting|status` (`X:\ferry\tools\gpu-lease`): same command line and exit
+  codes as before, now `ferry gpu run` underneath. Its own queue and lock files are gone.
+- NATV's arbiter (`C:\NATV-ops\gpu_arbiter.py`): `_acquire` calls `ferry gpu acquire` (held while
+  the caller's pid lives), `_release` calls `ferry gpu release`, and its queue and `status`
+  read the lane. `comfy_start_gated.py` already goes through `gpu()`, so ComfyUI starts only
+  when the lane grants. Backups: `*.bak-20261124-lane`.
+- `ferry gpu status` lists every holder and waiter whichever door they came in by.
+
+**Priority.** The old doors give the card to the lower number first; the lane to the higher.
+Door priority `N` is lane priority `-N` (comfy 40 is -40, music 60 is -60). Same order.
+
+**Aging.** The arbiter added one point per 10 minutes; the lane adds one per `age_secs`
+(60 by default). Matching it needs `age_secs = 600` under `[gpu]`, which changes the order for
+everyone on the lane. Not set: Josh or Ash decides.
+
+**Cutover is between jobs.** Replacing the files touches no running process. A job already
+holding the old arbiter's owner file keeps it: a new arbiter caller takes its lane grant, then
+waits for that owner to end before it starts. The arbiter daemon started before the change
+still runs the old code until it is restarted between jobs.
+
+**Arbiter features with no lane equivalent.** Kept as housekeeping around a lane grant, not as a
+second decider: the `gpu take`/`give` hold file (callers wait while it exists), the pause
+file, the owner and supervisor locks, evicting ComfyUI and Ollama, stopping llama-server for
+heavy tenants, the foreign-VRAM auto-hold in the daemon, and the cooperative-tenant yield.
+Moving any of these into the lane (as `[gpu.tenants]` start/stop commands) is a later order.
+
+**Open questions for Josh.** `idleish-art` and `idle-ish-cutscene` appear in the lane; games are
+outside the line, so say if they should stop queueing. `[gpu.tenants]` is empty on purpose
+until a tenant's start and stop commands are chosen. The arbiter path was compile-checked and
+its `status` runs, but a grant through it was not exercised, since that evicts the live ComfyUI.
+
+Tests: `python -m unittest test_gpu_lease` in `tools/gpu-lease` (priority mapping, exit-code
+pass-through, a lease shows in status, width 1 is never exceeded, already-in-line and no-turn).
+
 ## Not in this slice
 
 The dashboard panel, `ferry doctor` rows, stopping unmanaged holders after a grace period
