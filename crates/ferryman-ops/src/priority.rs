@@ -43,7 +43,7 @@ pub const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
 /// everywhere, and neither is worth an error.
 #[cfg(unix)]
 pub fn lower(pid: u32) {
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
 
     let quiet = |program: &str, args: &[&str]| {
         let _ = ferryman_channel::proc::command(program)
@@ -82,7 +82,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_spawned_child_really_ends_up_at_a_lower_priority() {
-        use std::process::{Command, Stdio};
+        use std::process::Stdio;
 
         let mut child = match ferryman_channel::proc::command("sleep")
             .arg("5")
