@@ -2607,9 +2607,14 @@ impl Agent {
                 ferryman_channel::questions::ask(
                     &route, &identity, &id, ASK_KIND, &text, &options, None,
                 )?;
+                let number = ferryman_channel::register::token_of(
+                    &route,
+                    ferryman_channel::register::Kind::Communication,
+                    &id,
+                );
                 Ok(Reply::new(
-                    format!("asked the human ({id})"),
-                    json!({ "id": id, "state": "pending" }),
+                    format!("asked the human ({})", number.as_deref().unwrap_or(&id)),
+                    json!({ "id": id, "number": number, "state": "pending" }),
                 ))
             }
             "status" => {

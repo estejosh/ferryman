@@ -5469,18 +5469,21 @@ fn hand_in(
             },
         )
     });
+    // What a person reads is the order's number (FO12), never the long id.
+    let _ = ferryman_channel::register::number_orders(route);
+    let shown = ferryman_channel::register::label(route, id);
     match written {
         Ok(folder) => {
             payload["handin"] = json!(folder.display().to_string());
             report.info(&format!(
-                "  {id}: handed in {branch} at {}",
+                "  {shown}: handed in {branch} at {}",
                 folder.display()
             ));
         }
         Err(e) => {
             payload["handin_failed"] = json!(format!("{e:#}"));
             report.warn(&format!(
-                "  {id}: kept {branch} here but could not hand it in: {e:#}"
+                "  {shown}: kept {branch} here but could not hand it in: {e:#}"
             ));
         }
     }

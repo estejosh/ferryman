@@ -390,6 +390,7 @@ pub fn router(state: DashboardState) -> Router {
         .route("/api/tasks/{id}", get(task_detail))
         .route("/api/tasks/{id}/review", post(review_task))
         .route("/api/orders", post(new_order))
+        .route("/api/register/take", post(register_take))
         .route("/api/orders/{id}/files/{name}", put(upload_order_file))
         .route("/api/route/simulate", get(route_simulate))
         .route("/api/stats", get(stats))
@@ -4073,11 +4074,16 @@ async fn tasks(
     // Which open or claimed orders are heading for the same files as which, once for the
     // whole list rather than once per card.
     let overlaps = ferryman_channel::overlap::overlap_map(&current, &tasks);
+    // Orders are numbered when listed, so a number is there the first time anyone looks.
+    let _ = ferryman_channel::register::number_orders(&route);
+    let numbers = ferryman_channel::register::read(&route).unwrap_or_default();
     let items = tasks
         .iter()
         .map(|task| {
             json!({
                 "id": task.order.id,
+                "number": ferryman_channel::register::order_token(&numbers, &task.order.id),
+                "title": ferryman_channel::register::order_title(&task.order),
                 "state": state_value(&task.state()),
                 // How far an unfinished order has got (sent, delivered, read, claimed,
                 // done), from signed receipts; null once it is finished.
@@ -4193,7 +4199,21 @@ async fn task_detail(
 ) -> Result<Json<Value>, DashboardError> {
     let route = state.route_for(params.project.as_deref());
     let current = with_current_roster(&route);
+    // The path may carry a register number (`FO12`, `12`) in place of the long id.
+    let id = ferryman_channel::register::resolve_order(&route, &id);
     let task = ferryman_channel::read_task(&route, &id).map_err(internal)?;
+    let numbers = ferryman_channel::register::read(&route).unwrap_or_default();
+    let number = ferryman_channel::register::order_token(&numbers, &task.order.id);
+    let history: Vec<Value> = numbers
+        .iter()
+        .find(|r| r.kind == ferryman_channel::register::Kind::Order && r.reference == task.order.id)
+        .map(|record| {
+            ferryman_channel::register::history(&route, record)
+                .into_iter()
+                .map(|e| json!({ "at": e.at.to_rfc3339(), "text": e.text, "sig": e.signature }))
+                .collect()
+        })
+        .unwrap_or_default();
     let results = task
         .results
         .iter()
@@ -4232,6 +4252,8 @@ async fn task_detail(
         .collect::<Vec<_>>();
     Ok(Json(json!({
         "id": task.order.id,
+        "number": number,
+        "history": history,
         "order": {
             "issued_by": task.order.issued_by,
             "assigned_to": task.order.assigned_to,
@@ -5635,6 +5657,43 @@ struct NewOrderBody {
 /// files they attached. The same path `ferry channel order --file` takes: the files are
 /// hashed into the channel, the list goes into the payload where the order's signature
 /// covers it, and a refusal (a cap, a secret-looking file) leaves nothing behind.
+#[derive(Deserialize)]
+struct TakeBody {
+    kind: String,
+    #[serde(rename = "ref")]
+    reference: String,
+    title: String,
+}
+
+/// POST /api/register/take: an outside system takes a number (`FR12`) with the operator's
+/// token; it quotes the number in its own messages.
+async fn register_take(
+    State(state): State<DashboardState>,
+    Query(params): Query<ProjectParam>,
+    headers: HeaderMap,
+    Json(body): Json<TakeBody>,
+) -> Result<Json<Value>, DashboardError> {
+    let route = state.route_for(params.project.as_deref());
+    if state.read_only {
+        return Err((StatusCode::FORBIDDEN, "dashboard is read-only".to_string()));
+    }
+    state.sessions.resolve(session_token(&headers)).ok_or((
+        StatusCode::UNAUTHORIZED,
+        "no active session; sign in again".to_string(),
+    ))?;
+    let kind = ferryman_channel::register::Kind::parse(&body.kind).ok_or((
+        StatusCode::BAD_REQUEST,
+        format!("{} is not a register kind", body.kind),
+    ))?;
+    let record =
+        ferryman_channel::register::take_or_ask(&route, kind, &body.reference, &body.title)
+            .map_err(|error| (StatusCode::CONFLICT, format!("{error:#}")))?;
+    Ok(Json(match record {
+        Some(record) => json!({ "number": record.token(), "title": record.title }),
+        None => json!({ "number": null, "pending": true, "title": body.title }),
+    }))
+}
+
 async fn new_order(
     State(state): State<DashboardState>,
     Query(params): Query<ProjectParam>,
@@ -6148,6 +6207,88 @@ mod tests {
             .expect("worker appears as an agent");
         assert!(builder["owner"].is_null());
         assert_eq!(builder["access"], "unconfigured");
+    }
+
+    #[tokio::test]
+    async fn api_tasks_show_register_numbers_and_the_detail_takes_the_number() {
+        let dir = tempfile::tempdir().unwrap();
+        let route = Arc::new(test_route(dir.path()));
+        let josh = ferryman_channel::AgentIdentity::from_seed("josh", [7u8; 32]);
+        let file = ferryman_channel::register::path(&route);
+        for id in ["task-a", "task-b", "task-c"] {
+            ferryman_channel::issue_order(&route, &order(id)).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            ferryman_channel::register::take_at(
+                &file,
+                &josh,
+                ferryman_channel::register::Kind::Order,
+                id,
+                "t",
+            )
+            .unwrap();
+        }
+        let state = state(&route, false);
+        let app = router(state.clone());
+        let token = signed_in(&app, &state).await;
+        let tasks = get_json(&app, "/api/tasks", Some(&token)).await;
+        let mut numbers: Vec<String> = tasks
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["number"].as_str().unwrap().to_string())
+            .collect();
+        numbers.sort();
+        assert_eq!(numbers, ["FO1", "FO2", "FO3"]);
+        let detail = get_json(&app, "/api/tasks/FO2", Some(&token)).await;
+        assert_eq!(detail["id"], "task-b");
+        assert_eq!(detail["number"], "FO2");
+        assert!(detail["history"].as_array().unwrap().len() >= 2);
+    }
+
+    #[tokio::test]
+    async fn three_orders_show_fo_numbers_in_the_dashboard_and_in_the_cli_labels() {
+        let dir = tempfile::tempdir().unwrap();
+        let route = Arc::new(test_route(dir.path()));
+        let josh = ferryman_channel::AgentIdentity::from_seed("josh", [7u8; 32]);
+        let file = ferryman_channel::register::path(&route);
+        let ids = ["task-a", "task-b", "task-c"];
+        for id in ids {
+            ferryman_channel::issue_order(&route, &order(id)).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            ferryman_channel::register::take_at(
+                &file,
+                &josh,
+                ferryman_channel::register::Kind::Order,
+                id,
+                "t",
+            )
+            .unwrap();
+        }
+        let state = state(&route, false);
+        let app = router(state.clone());
+        let token = signed_in(&app, &state).await;
+        // Dashboard JSON: the list carries the numbers (`id` stays for machines).
+        let tasks = get_json(&app, "/api/tasks", Some(&token)).await;
+        let mut dashboard: Vec<String> = tasks
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["number"].as_str().unwrap().to_string())
+            .collect();
+        dashboard.sort();
+        assert_eq!(dashboard, ["FO1", "FO2", "FO3"]);
+        // CLI print sites label the same orders the same way.
+        let labels: Vec<String> = ids
+            .iter()
+            .map(|id| ferryman_channel::register::label(&route, id))
+            .collect();
+        assert_eq!(labels, ["FO1", "FO2", "FO3"]);
+        // A number that is not issued yet says so rather than showing the id.
+        ferryman_channel::issue_order(&route, &order("task-d")).unwrap();
+        assert_eq!(
+            ferryman_channel::register::label(&route, "task-d"),
+            "number pending"
+        );
     }
 
     #[tokio::test]
