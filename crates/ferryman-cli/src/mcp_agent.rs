@@ -374,9 +374,9 @@ pub fn core_tools() -> Vec<Value> {
         ),
         tool(
             "ferry_ask_machine",
-            "Ask another machine's worker a read-only question, answered with no model within 30 seconds. question is one of: where <name>, repo <name>, doing.",
+            "Ask another machine's worker a read-only question (no model, 30s).",
             &json!({"type":"object","properties":{
-                "machine":text("the machine, or the agent name that serves it, from the alive list in join"),
+                "machine":text("machine or its agent, from join's alive list"),
                 "question":text("where <name> | repo <name> | doing")},"required":["machine","question"]}),
             &["machine", "answer"],
         ),
@@ -409,7 +409,7 @@ pub fn core_tools() -> Vec<Value> {
             "Start here. Returns your name, level, your seats (projects, with what each is about), who leads and, on the first call, the guide. More than fit: call again with since = next.",
             &json!({"type":"object","properties":{
                 "since":text("the next cursor from the last join, for the next page of projects"),
-                "directives_seen":{"type":"integer","description":"the directives version you last read; join returns what changed since"}}}),
+                "directives_seen":{"type":"integer","description":"directives version last read; join says what changed"}}}),
             &[
                 "agent",
                 "level",
@@ -2790,14 +2790,10 @@ impl Agent {
 
     fn find(&self, args: &Value) -> Result<Reply> {
         let text = need(args, "text", "ferry_find")?;
-        let root = ferryman_channel::ferry::find_root()
-            .ok_or_else(|| anyhow!("no ferry root found"))?;
-        let out = ferryman_ops::find::search(
-            &root.path,
-            text,
-            8,
-            ferryman_ops::find::DEFAULT_BUDGET,
-        );
+        let root =
+            ferryman_channel::ferry::find_root().ok_or_else(|| anyhow!("no ferry root found"))?;
+        let out =
+            ferryman_ops::find::search(&root.path, text, 8, ferryman_ops::find::DEFAULT_BUDGET);
         let hits: Vec<Value> = out
             .hits
             .iter()

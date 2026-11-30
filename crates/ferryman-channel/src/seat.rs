@@ -215,12 +215,28 @@ mod tests {
             },
         )
         .unwrap();
-        let seat = create(&route, "reports-chat", "Reports for the chat session.", false).unwrap();
+        let seat = create(
+            &route,
+            "reports-chat",
+            "Reports for the chat session.",
+            false,
+        )
+        .unwrap();
         let roster = crate::read_agent_roster(&route.communications).unwrap();
         route.agents = roster.clone();
-        assert!(roster.iter().any(|a| a.name == "reports-chat" && a.role == SEAT_ROLE));
-        assert_eq!(charter(&route, "reports-chat").unwrap().text, "Reports for the chat session.");
-        assert!(charter(&route, "worker-a").is_none(), "a worker has no seat charter");
+        assert!(
+            roster
+                .iter()
+                .any(|a| a.name == "reports-chat" && a.role == SEAT_ROLE)
+        );
+        assert_eq!(
+            charter(&route, "reports-chat").unwrap().text,
+            "Reports for the chat session."
+        );
+        assert!(
+            charter(&route, "worker-a").is_none(),
+            "a worker has no seat charter"
+        );
 
         let mut order = Order {
             id: "o-report".into(),

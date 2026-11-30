@@ -258,7 +258,10 @@ pub fn default_base(repo: &Path, head: &str) -> Result<String> {
 #[must_use]
 pub fn is_main_checkout(repo: &Path) -> bool {
     let git_dir = git_text(repo, &["rev-parse", "--path-format=absolute", "--git-dir"]);
-    let common = git_text(repo, &["rev-parse", "--path-format=absolute", "--git-common-dir"]);
+    let common = git_text(
+        repo,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    );
     matches!((git_dir, common), (Ok(dir), Ok(common)) if dir == common)
 }
 

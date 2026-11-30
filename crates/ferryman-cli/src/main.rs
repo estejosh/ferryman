@@ -7195,8 +7195,7 @@ fn seat_command(command: SeatCommand) -> Result<()> {
             may_assign,
         } => {
             let route = access_route(&project)?;
-            let identity =
-                ferryman_channel::seat::create(&route, &alias, &charter, may_assign)?;
+            let identity = ferryman_channel::seat::create(&route, &alias, &charter, may_assign)?;
             println!(
                 "seat {name} made on {project} (key {key}). It is a Worker until the master \
                  approves: ferry seat approve {name} --project {project}\n\
@@ -11796,8 +11795,10 @@ fn secret_command(route: &ferryman_channel::ProjectRoute, command: SecretCommand
                 .collect();
             check_secret_recipients(route, &add)?;
             let identity = signing_identity(route, &me)?;
-            let Some(holder) =
-                ferryman_channel::secrets::EncryptionIdentity::load_existing(&me, &route.attachment)?
+            let Some(holder) = ferryman_channel::secrets::EncryptionIdentity::load_existing(
+                &me,
+                &route.attachment,
+            )?
             else {
                 bail!("'{me}' has no encryption key, so it cannot read '{name}' to reseal it");
             };

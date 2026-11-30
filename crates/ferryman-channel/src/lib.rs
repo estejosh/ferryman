@@ -71,8 +71,8 @@ pub mod recipient;
 pub mod register;
 pub mod release;
 pub mod router;
-pub mod secrets;
 pub mod seat;
+pub mod secrets;
 pub mod seed;
 pub mod skills;
 pub mod source;
@@ -5856,7 +5856,12 @@ pub fn syncthing_folders() -> Result<Vec<SyncthingFolder>> {
     let Some(config) = syncthing_get(&base, "/rest/config", &key)? else {
         return Ok(Vec::new());
     };
-    let text = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
+    let text = |v: &Value, k: &str| {
+        v.get(k)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string()
+    };
     Ok(config
         .get("folders")
         .and_then(Value::as_array)
@@ -9704,14 +9709,34 @@ mod serverless_tests {
         git(&workspace, &["init", "-q"]);
         git(
             &workspace,
-            &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "init"],
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "init",
+            ],
         );
         let worktree = temp.path().join("wt");
         git(
             &workspace,
-            &["worktree", "add", "-q", "-b", "wt-branch", worktree.to_str().unwrap()],
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "wt-branch",
+                worktree.to_str().unwrap(),
+            ],
         );
-        assert_eq!(discover_attachment(&worktree), Some(workspace.join(".ferryman")));
+        assert_eq!(
+            discover_attachment(&worktree),
+            Some(workspace.join(".ferryman"))
+        );
     }
 
     #[test]
