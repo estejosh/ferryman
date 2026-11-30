@@ -4442,6 +4442,19 @@ async fn roster(
     let presence = ferryman_channel::receipts::list_presence(&route).map_err(internal)?;
     let absent =
         ferryman_channel::receipts::absent_at(&route.agents, &presence, chrono::Utc::now());
+    // Joined agents with no live worker, and why (the head's "not served" list).
+    let not_served = ferryman_channel::receipts::not_served(&route, chrono::Utc::now(), {
+        // The fleet directory names the machines that have the repo; without a root, assume one.
+        ferryman_channel::ferry::find_root().map_or(1, |root| {
+            ferryman_channel::fleethome::resolve_all(&root, "")
+                .iter()
+                .filter(|w| {
+                    w.project == route.project_id
+                        && w.path(ferryman_channel::fleethome::Kind::Code).is_some()
+                })
+                .count()
+        })
+    });
     // The master-signed access level of each agent (Worker, Member, Orchestrator), and
     // whether this project enforces it. Shown only; changing one is `ferry access set`.
     let levels = ferryman_channel::access::levels(&route.communications, &route.project_id);
@@ -4487,6 +4500,10 @@ async fn roster(
                 "runs": runs,
                 "presence": seen,
                 "absent": absent.iter().any(|a| a.agent.eq_ignore_ascii_case(&agent.name)),
+                "not_served": not_served
+                    .iter()
+                    .find(|n| n.agent.eq_ignore_ascii_case(&agent.name))
+                    .map(|n| n.reason.clone()),
             })
         })
         .collect();

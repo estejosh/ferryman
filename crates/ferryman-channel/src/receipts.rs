@@ -702,6 +702,47 @@ pub fn record_directives_seen(
     write_task_file(&path, &presence)
 }
 
+/// One joined agent that is not serving a project, and why. See [`not_served`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NotServed {
+    pub agent: String,
+    pub reason: String,
+}
+
+/// Joined agents (not operators) with no live worker in this channel, each with the reason.
+/// `attached` is how many machines the fleet directory lists as having the project's repo;
+/// with none, a silent agent is blamed on the missing repo first. Everything else comes
+/// from presence, so it needs nothing about any particular fleet.
+#[must_use]
+pub fn not_served(route: &ProjectRoute, now: DateTime<Utc>, attached: usize) -> Vec<NotServed> {
+    let presence = list_presence(route).unwrap_or_default();
+    let mut out = Vec::new();
+    for agent in route.agents.iter().filter(|a| a.role != "operator") {
+        let seen = presence
+            .iter()
+            .find(|(p, _)| p.agent.eq_ignore_ascii_case(&agent.name));
+        let reason = match seen {
+            None if attached == 0 => "no repo attached: no machine has this project's code".to_string(),
+            None => "no presence: its worker is not running here, or the channel is not carried to its machine".to_string(),
+            Some((p, check)) if *check != SignatureCheck::Valid => {
+                format!("presence on {} is not validly signed: no key seated", p.machine)
+            }
+            Some((p, _)) if now.signed_duration_since(p.seen_at) > Duration::seconds(PRESENCE_ABSENT_AFTER_SECS) => {
+                format!("worker on {} not seen since {}: not running", p.machine, p.seen_at.format("%Y-%m-%d %H:%M"))
+            }
+            Some((p, _)) if p.paused || p.held.is_some() => {
+                format!("worker on {} is held: {}", p.machine, p.held.as_deref().unwrap_or("paused"))
+            }
+            Some(_) => continue,
+        };
+        out.push(NotServed {
+            agent: agent.name.clone(),
+            reason,
+        });
+    }
+    out
+}
+
 /// Every worker's presence in this channel, newest first, one per agent.
 ///
 /// Conflict copies are read too, and for each agent the newest *valid* record wins; an
@@ -1252,6 +1293,31 @@ mod tests {
     use super::*;
     use crate::{Order, TaskResult, issue_order, list_tasks, read_task, route_for};
     use serde_json::json;
+
+    #[test]
+    fn joined_agent_with_no_repo_or_worker_is_listed_not_served() {
+        let (_t, route, fang, _nebra, _op) = channel();
+        let now = Utc::now();
+        refresh_presence(&route, &fang, "m1", "0", None, false, now).unwrap();
+        // fang serves; nebra joined but never showed up, and no machine has the repo.
+        let out = not_served(&route, now, 0);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].agent, "nebra");
+        assert!(out[0].reason.starts_with("no repo attached"));
+        // With a repo somewhere the reason is the silent worker instead.
+        assert!(
+            not_served(&route, now, 1)[0]
+                .reason
+                .starts_with("no presence")
+        );
+        // A worker not seen for hours is not running.
+        let late = now + Duration::hours(3);
+        assert!(
+            not_served(&route, late, 1)
+                .iter()
+                .any(|n| n.agent == "fang" && n.reason.contains("not running"))
+        );
+    }
 
     fn identity(name: &str, seed: u8) -> AgentIdentity {
         AgentIdentity::from_seed(name, [seed; 32])
