@@ -4531,6 +4531,11 @@ async fn run(cli: Cli) -> Result<()> {
             if let Some(root) = ferryman_channel::ferry::find_root() {
                 fleethome::publish_quiet(&root);
             }
+            if let Some(line) = lane::publish_new_channel(&outcome.route, &outcome.agent)
+                && !as_json
+            {
+                println!("  {line}");
+            }
             // A project enrolled here gets Ferryman's own clone in `repos/<project>`, so the
             // layout holds from the first command and no agent has to remember to make it.
             if !no_enrol {
