@@ -237,6 +237,37 @@ pub fn available_memory_mb() -> Option<u64> {
     (available > 0).then_some(available / 1024 / 1024)
 }
 
+/// Memory one running order is assumed to need, for [`parallel_width`].
+// ponytail: one figure for every engine. Per-engine figures when a lean and a heavy engine
+// share a machine.
+pub const MEMORY_PER_ORDER_MB: u64 = 2048;
+
+/// How many orders may run at once, given the memory that is free. Counting alone let a
+/// machine start as many as `max_parallel` said whatever the memory, so it could run out
+/// and slow to a crawl. Returns the width, and why when free memory cut the request.
+/// Never below one: a tight machine still runs one order (the claim gate above is what
+/// keeps it from starting any).
+#[must_use]
+pub fn parallel_width(requested: usize, available_mb: Option<u64>) -> (usize, Option<String>) {
+    // Unknown memory is not a reason to run fewer, same as `judge`.
+    let Some(available) = available_mb else {
+        return (requested, None);
+    };
+    let fits = usize::try_from(available / MEMORY_PER_ORDER_MB)
+        .unwrap_or(usize::MAX)
+        .max(1);
+    if fits >= requested {
+        return (requested, None);
+    }
+    (
+        fits,
+        Some(format!(
+            "{available} MB of memory free fits {fits} order(s) at {MEMORY_PER_ORDER_MB} MB \
+             each, so running {fits} at once instead of {requested}"
+        )),
+    )
+}
+
 /// How busy the machine is right now: total CPU use across every core, 0 to 100.
 ///
 /// Two readings are needed for a rate, so this takes a quarter of a second. It is only
@@ -645,5 +676,32 @@ mod tests {
             drift < kernel_mb / 5 + 64,
             "available memory should track the kernel: ours {ours} MB, kernel {kernel_mb} MB"
         );
+    }
+}
+
+#[cfg(test)]
+mod width_tests {
+    use super::*;
+
+    #[test]
+    fn free_memory_caps_the_width_and_says_so() {
+        // 5 GB free fits two orders at 2 GB each; four were asked for.
+        let (width, why) = parallel_width(4, Some(5 * 1024));
+        assert_eq!(width, 2);
+        assert!(
+            why.expect("a cut is explained")
+                .contains("running 2 at once instead of 4")
+        );
+    }
+
+    #[test]
+    fn enough_memory_or_unknown_memory_leaves_the_width_alone() {
+        assert_eq!(parallel_width(3, Some(64 * 1024)), (3, None));
+        assert_eq!(parallel_width(3, None), (3, None));
+    }
+
+    #[test]
+    fn a_tight_machine_still_runs_one_order() {
+        assert_eq!(parallel_width(4, Some(100)).0, 1);
     }
 }

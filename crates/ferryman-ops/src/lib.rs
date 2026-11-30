@@ -26,6 +26,7 @@ pub mod doctor;
 pub mod enable;
 pub mod engines;
 pub mod eval;
+pub mod find;
 pub mod fleet;
 pub mod fleethome;
 pub mod governor;
@@ -55,6 +56,7 @@ pub mod suggest;
 pub mod syncthing;
 pub mod telemetry;
 pub mod watchdog;
+pub mod why_slow;
 
 /// Where a long-running operation reports what it is doing.
 ///
