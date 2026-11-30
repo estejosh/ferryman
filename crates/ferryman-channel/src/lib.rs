@@ -9733,9 +9733,15 @@ mod serverless_tests {
                 worktree.to_str().unwrap(),
             ],
         );
+        // Compare the same file, not the same spelling of its path: git reports the
+        // common dir as macOS resolves it (`/private/var/...` for `/var/...`) and with
+        // Windows' long directory names (`runneradmin`, not `RUNNER~1`).
+        let found = discover_attachment(&worktree).expect("the main checkout's channel");
         assert_eq!(
-            discover_attachment(&worktree),
-            Some(workspace.join(".ferryman"))
+            fs::canonicalize(&found).unwrap(),
+            fs::canonicalize(workspace.join(".ferryman")).unwrap(),
+            "{}",
+            found.display()
         );
     }
 

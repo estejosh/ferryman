@@ -7646,6 +7646,9 @@ mod tests {
         ferryman_channel::licensing::use_machine_state_dir_per_thread(
             std::env::temp_dir().join(format!("ferryman-ops-selftest-{}", std::process::id())),
         );
+        // Enough for every order a test asks to run at once, whatever the CI runner's
+        // free memory is. The memory cap itself has its own tests with explicit figures.
+        crate::governor::set_available_memory_mb_for_this_thread(Some(64 * 1024));
         let dir = ferryman_channel::licensing::machine_state_dir().unwrap();
         assert!(
             dir.starts_with(std::env::temp_dir()),
