@@ -550,6 +550,11 @@ enum Command {
         #[command(subcommand)]
         command: License,
     },
+    /// The operator's directives file: what changed since the version you last read.
+    Directives {
+        #[command(subcommand)]
+        command: DirectivesCommand,
+    },
     /// The machine's one line for the GPU: run a command with the card, hand it to a script
     /// that starts its own server, see who holds it and who waits.
     Gpu {
@@ -2680,11 +2685,12 @@ fn print_order_progress(route: &ferryman_channel::ProjectRoute) -> Result<()> {
             format!("  UNVERIFIED ({check:?})")
         };
         println!(
-            "  {:<14} on {:<14} seen {:>4} ago  v{:<8} {state}{verified}",
+            "  {:<14} on {:<14} seen {:>4} ago  v{:<8} directives {:<4} {state}{verified}",
             seen.agent,
             seen.machine,
             short_age(now.signed_duration_since(seen.seen_at)),
             seen.ferry_version,
+            seen.directives_seen.map_or("-".into(), |n| n.to_string()),
         );
     }
     for absent in receipts::absent_at(&route.agents, &presence, now) {
@@ -5143,6 +5149,9 @@ async fn run(cli: Cli) -> Result<()> {
         }
         Command::License { command } => license_command(command).await?,
         Command::Notify { command } => notify::command(command)?,
+        Command::Directives {
+            command: DirectivesCommand::Since { version, json },
+        } => directives_since(version, json)?,
         Command::Gpu { command } => {
             let code = gpu::command(command)?;
             if code != 0 {
@@ -8928,6 +8937,53 @@ impl Propagation {
 
 /// Put the fleet folder in the lane when it has appeared since the lane started. The worker
 /// goes on the folder's roster first so its transports record can be written there.
+#[derive(clap::Subcommand, Debug, Clone)]
+enum DirectivesCommand {
+    /// Print the entries newer than VERSION, the current version, and the knowledge file's
+    /// dated additions since. Reads the files `[directives]` names in the root's ferry.toml.
+    Since {
+        version: u32,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+fn directives_since(version: u32, json: bool) -> Result<()> {
+    let root = ferryman_channel::ferry::find_root().ok_or_else(|| {
+        anyhow::anyhow!("no ferry root found; run this where `ferry root show` works")
+    })?;
+    let s = ferryman_ops::directives::since_for(&root, version).ok_or_else(|| {
+        anyhow::anyhow!(
+            "no readable directives file: set `[directives] file` in the root's ferry.toml"
+        )
+    })?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&s)?);
+        return Ok(());
+    }
+    println!(
+        "Version: {}",
+        s.current.map_or("?".into(), |n| n.to_string())
+    );
+    for e in &s.entries {
+        println!(
+            "
+{}",
+            e.body
+        );
+    }
+    if !s.knowledge.is_empty() {
+        println!(
+            "
+Knowledge added since:"
+        );
+        for l in &s.knowledge {
+            println!("{l}");
+        }
+    }
+    Ok(())
+}
+
 fn follow_fleet_home(
     reevaluate: &Reevaluate,
     lane: &lane::LiveLane,

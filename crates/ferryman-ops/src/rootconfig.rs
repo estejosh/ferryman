@@ -23,6 +23,12 @@
 //! # Never cloned, served or enrolled on this machine, whatever the channel says.
 //! exclude = ["pc-secrets", "phonehome"]
 //!
+//! [directives]
+//! # The operator's directives and knowledge files (relative to the root, or absolute), read
+//! # by `ferry directives since <N>` and `ferry_join`. Nothing is assumed when absent.
+//! file = "DIRECTIVES.md"
+//! knowledge = "KNOWLEDGE.md"
+//!
 //! [seat]
 //! # Identities this machine serves to apps (an MCP connector, say). Each one whose key this
 //! # machine already holds is put in every project it serves, as a new project arrives
@@ -66,6 +72,10 @@ pub struct RootConfig {
     pub swarm_exclude: Vec<String>,
     /// `[seat] agents`: identities this machine serves to apps, canonical names.
     pub seat_agents: Vec<String>,
+    /// `[directives] file`: the operator's directives file, for `ferry directives since`.
+    pub directives_file: Option<PathBuf>,
+    /// `[directives] knowledge`: the operator's knowledge file, same place.
+    pub knowledge_file: Option<PathBuf>,
     /// What was wrong with the file, if anything.
     pub notes: Vec<String>,
 }
@@ -171,6 +181,15 @@ impl RootConfig {
                     config.seat_agents.push(name);
                 }
             }
+        }
+        if let Some(d) = table.get("directives").and_then(toml::Value::as_table) {
+            let at = |key: &str| {
+                d.get(key)
+                    .and_then(toml::Value::as_str)
+                    .map(|p| root.path.join(p))
+            };
+            config.directives_file = at("file");
+            config.knowledge_file = at("knowledge");
         }
         config
     }

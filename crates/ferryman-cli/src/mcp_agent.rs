@@ -378,7 +378,8 @@ pub fn core_tools() -> Vec<Value> {
             "ferry_join",
             "Start here. Returns your name, level, your seats (projects, with what each is about), who leads and, on the first call, the guide. More than fit: call again with since = next.",
             &json!({"type":"object","properties":{
-                "since":text("the next cursor from the last join, for the next page of projects")}}),
+                "since":text("the next cursor from the last join, for the next page of projects"),
+                "directives_seen":{"type":"integer","description":"the directives version you last read; join returns what changed since"}}}),
             &[
                 "agent",
                 "level",
@@ -388,6 +389,7 @@ pub fn core_tools() -> Vec<Value> {
                 "mine_open",
                 "queue",
                 "update",
+                "directives",
                 "how",
                 "projects",
                 "total",
@@ -1310,6 +1312,9 @@ impl Agent {
         if let Some(update) = self.update_field(&route) {
             data["update"] = update;
         }
+        if let Some(d) = self.directives_field(_args) {
+            data["directives"] = d;
+        }
         if !self.guided.swap(true, std::sync::atomic::Ordering::Relaxed) {
             data["guide"] = json!(INSTRUCTIONS);
         }
@@ -1326,6 +1331,47 @@ impl Agent {
             ),
             data,
         ))
+    }
+
+    /// The operator's directives version and, when this session's last-seen version is
+    /// older, what changed since (short form). The last-seen version is `directives_seen`
+    /// from the call, else what this agent recorded in its presence; joining records the
+    /// current version there, so the head can see who is behind.
+    fn directives_field(&self, args: &Value) -> Option<Value> {
+        let root = ferryman_channel::ferry::find_root()?;
+        let route = self.route();
+        let seen = args
+            .get("directives_seen")
+            .and_then(Value::as_u64)
+            .and_then(|n| u32::try_from(n).ok())
+            .or_else(|| ferryman_channel::receipts::directives_seen(&route, &self.me));
+        let s = ferryman_ops::directives::since_for(&root, seen.unwrap_or(u32::MAX))?;
+        let current = s.current?;
+        if let Ok(identity) = self.identity() {
+            let _ = ferryman_channel::receipts::record_directives_seen(
+                &route,
+                &identity,
+                current,
+                Utc::now(),
+            );
+        }
+        let mut out = json!({ "version": current, "seen": seen });
+        if seen.is_none() {
+            out["note"] = json!(
+                "last-seen version unknown: read the directives once, then pass directives_seen on ferry_join"
+            );
+        } else if !s.entries.is_empty() {
+            out["since"] = json!(ferryman_ops::directives::short(&s));
+            out["knowledge"] = json!(
+                s.knowledge
+                    .iter()
+                    .take(5)
+                    .map(|l| short(l, 160))
+                    .collect::<Vec<_>>()
+            );
+            out["more"] = json!("`ferry directives since <seen>` prints the full entries");
+        }
+        Some(out)
     }
 
     fn help(&self) -> Result<Reply> {
@@ -1360,7 +1406,7 @@ impl Agent {
                 let age = age_s(p.seen_at);
                 (
                     age,
-                    json!({ "name": p.agent, "doing": doing, "age_s": age }),
+                    json!({ "name": p.agent, "doing": doing, "age_s": age, "directives": p.directives_seen }),
                 )
             })
             .collect();
@@ -2926,7 +2972,7 @@ impl AllProjects {
             .and_then(|v| v.as_str().map(String::from));
         let open = self.open();
         if name == "ferry_join" && project.is_none() {
-            return self.join_all(&open, arg_str(&args, "since"));
+            return self.join_all(&open, arg_str(&args, "since"), &args);
         }
         if name == "ferry_help" && project.is_none() {
             return Ok(self.help_all(&open));
@@ -2985,7 +3031,12 @@ impl AllProjects {
 
     /// Every seat, a page at a time: what fits under the cap, then `next`. Nothing is
     /// dropped without a cursor to the rest.
-    fn join_all(&self, open: &[(ProjectRoute, Level)], since: Option<&str>) -> Result<Value> {
+    fn join_all(
+        &self,
+        open: &[(ProjectRoute, Level)],
+        since: Option<&str>,
+        args: &Value,
+    ) -> Result<Value> {
         let offset = parse_offset(since)?.min(open.len());
         let total = open.len();
         let counts = level_counts(open);
@@ -3014,6 +3065,12 @@ impl AllProjects {
                 && let Some(update) = agent.update_field(route)
             {
                 data["update"] = update;
+            }
+            if let Some((route, _)) = open.first()
+                && let Ok(agent) = Agent::new(route.clone(), &self.me, self.admin)
+                && let Some(d) = agent.directives_field(args)
+            {
+                data["directives"] = d;
             }
             if !self.guided.swap(true, std::sync::atomic::Ordering::Relaxed) {
                 data["guide"] = json!(INSTRUCTIONS);
