@@ -12,6 +12,7 @@
 //! Token rules T1-T10 are enforced by the `mcp_budget` test in `mcp_agent_tests.rs`.
 
 use std::hash::{Hash, Hasher};
+use std::path::{Path, PathBuf};
 
 use anyhow::{Result, anyhow, bail};
 use chrono::{DateTime, Utc};
@@ -33,7 +34,8 @@ Loop: ferry_join, ferry_catchup, ferry_orders list (scope open), claim one, do t
 Give work: ferry_orders create (member and up; a worker asks a member with ferry_talk, or the human with ferry_ask_human). Ask the human: ferry_ask_human raise, with a recommendation. Message an agent: ferry_talk post.
 Words: primary = the agent leading a project (ferry_primary). seat = your place in a project. swarm = the agents working one project. order = one signed unit of work. hand-in = your finished work, named by ref.
 Never put secrets or file contents in messages or notes. Messages travel peer to peer (iroh) with a relay as fallback; you never handle transport. No tool here changes the folder layout: that takes a master-signed fleet order (ferry fleet order migrate), so tell the human.
-When something needs the human, tell them in plain words what to do. If join shows an update, tell the human; never update mid-order.";
+When something needs the human, tell them in plain words what to do. If join shows an update, tell the human; never update mid-order.
+Start every turn with ferry_join (or ferry_catchup once joined). Its digest, first in the reply, says what changed for you since you last looked (directives, reviews of your orders, orders given to you, messages); act on it before anything else.";
 
 /// What each level may do, said once in a join reply for the levels it lists.
 fn can(level: Level) -> &'static str {
@@ -861,6 +863,46 @@ fn message_text(message: &Message) -> String {
     }
 }
 
+/// The operator's directives file, from `FERRYMAN_DIRECTIVES`. Unset means no directives
+/// feed the digest: nothing about any fleet is named in code.
+fn directive_file() -> Option<PathBuf> {
+    std::env::var_os("FERRYMAN_DIRECTIVES").map(PathBuf::from)
+}
+
+/// `(version, heading)` for each `### Version N ...` section of a directives file, newest
+/// first as written. Missing or unreadable means none.
+fn directive_sections(path: Option<&Path>) -> Vec<(u64, String)> {
+    let Some(text) = path.and_then(|p| std::fs::read_to_string(p).ok()) else {
+        return Vec::new();
+    };
+    text.lines()
+        .filter_map(|line| {
+            let rest = line.strip_prefix("### Version ")?;
+            let number: String = rest.chars().take_while(char::is_ascii_digit).collect();
+            Some((number.parse().ok()?, short(rest, 120)))
+        })
+        .collect()
+}
+
+/// Where a seat's last look is kept: on this machine, never in the channel.
+fn digest_path(project: &str, me: &str) -> Option<PathBuf> {
+    let name: String = format!("{project}-{me}")
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    Some(
+        ferryman_channel::licensing::machine_state_dir()?
+            .join("digest")
+            .join(format!("{name}.json")),
+    )
+}
+
 fn age_s(at: DateTime<Utc>) -> i64 {
     (Utc::now() - at).num_seconds().max(0)
 }
@@ -1046,9 +1088,9 @@ impl Agent {
             }
         }
         match name {
-            "ferry_join" => self.join(args),
+            "ferry_join" => self.with_digest(self.join(args)),
             "ferry_help" => self.help(),
-            "ferry_catchup" => self.catchup(args),
+            "ferry_catchup" => self.with_digest(self.catchup(args)),
             "ferry_orders" => self.orders(args),
             "ferry_talk" => self.talk(args),
             "ferry_primary" => self.primary(args),
@@ -1449,6 +1491,119 @@ impl Agent {
                 .assigned_to
                 .as_deref()
                 .is_some_and(|a| ferryman_channel::addressed_to(a, &self.me))
+    }
+
+    // -- digest: what changed for this seat since it last looked ------------------------
+
+    /// Puts the digest first in a join or catch-up reply, and says so in the line. Nothing
+    /// is added when nothing changed.
+    fn with_digest(&self, reply: Result<Reply>) -> Result<Reply> {
+        let mut reply = reply?;
+        if !self.seated() {
+            return Ok(reply);
+        }
+        if let Some((line, digest)) = self.digest() {
+            reply.text = format!("{line}. {}", reply.text);
+            reply.data["digest"] = digest;
+        }
+        Ok(reply)
+    }
+
+    /// Everything addressed to this seat since its last look: directive sections newer than
+    /// it last saw, reviews of orders it holds or made, orders given to it, and messages to
+    /// it. Recorded as seen when returned, so each change is shown once. The first look only
+    /// sets the baseline (nothing is old yet).
+    fn digest(&self) -> Option<(String, Value)> {
+        let route = self.route();
+        let path = digest_path(&route.project_id, &self.me)?;
+        let now = Utc::now();
+        let directives = directive_sections(directive_file().as_deref());
+        let latest = directives.iter().map(|(n, _)| *n).max().unwrap_or(0);
+        let seen: Option<Value> = std::fs::read(&path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+        let since = seen
+            .as_ref()
+            .and_then(|v| v["at"].as_str()?.parse::<DateTime<Utc>>().ok());
+        let seen_directive = seen
+            .as_ref()
+            .and_then(|v| v["directives"].as_u64())
+            .unwrap_or(latest);
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(
+            &path,
+            json!({ "at": now.to_rfc3339(), "directives": latest }).to_string(),
+        );
+        let since = since?;
+
+        let mut reviews = Vec::new();
+        let mut orders = Vec::new();
+        for task in ferryman_channel::list_tasks(&route).unwrap_or_default() {
+            if self.is_mine(&task) {
+                for review in task.reviews.iter().filter(|r| r.reviewed_at > since) {
+                    reviews.push(json!({
+                        "order": task.order.id,
+                        "verdict": if review.accepted { "accepted" } else { "changes" },
+                        "by": review.reviewer,
+                        "notes": review.notes.as_deref().map(|n| short(n, 160)),
+                    }));
+                }
+            }
+            let given = task
+                .order
+                .assigned_to
+                .as_deref()
+                .is_some_and(|a| ferryman_channel::addressed_to(a, &self.me));
+            if given && task.order.created_at > since {
+                orders
+                    .push(json!({ "order": task.order.id, "title": title_of(&task, TITLE_CHARS) }));
+            }
+        }
+        let messages: Vec<Value> = ferryman_channel::list_messages(&route)
+            .unwrap_or_default()
+            .iter()
+            .filter(|m| {
+                m.created_at > since
+                    && !is_me(&m.sender, &self.me)
+                    && ferryman_channel::addressed_to(&m.recipient, &self.me)
+            })
+            .map(|m| json!({ "from": m.sender, "text": short(&message_text(m), 160) }))
+            .collect();
+        let new_directives: Vec<Value> = directives
+            .iter()
+            .filter(|(n, _)| *n > seen_directive)
+            .map(|(n, what)| json!({ "version": n, "what": what }))
+            .collect();
+
+        let (counts, parts): (Vec<usize>, Vec<&str>) = (
+            vec![
+                new_directives.len(),
+                reviews.len(),
+                orders.len(),
+                messages.len(),
+            ],
+            vec!["directive versions", "reviews", "orders", "messages"],
+        );
+        let total: usize = counts.iter().sum();
+        if total == 0 {
+            return None;
+        }
+        let said: Vec<String> = counts
+            .iter()
+            .zip(&parts)
+            .filter(|(n, _)| **n > 0)
+            .map(|(n, p)| format!("{p} {n}"))
+            .collect();
+        let line = format!("Since you last looked ({})", said.join(", "));
+        let digest = json!({
+            "directives": { "latest": latest, "new": new_directives.into_iter().take(5).collect::<Vec<_>>() },
+            "reviews": reviews.into_iter().take(5).collect::<Vec<_>>(),
+            "orders": orders.into_iter().take(5).collect::<Vec<_>>(),
+            "messages": messages.into_iter().take(5).collect::<Vec<_>>(),
+        });
+        Some((line, digest))
     }
 
     // -- catchup ----------------------------------------------------------------------
