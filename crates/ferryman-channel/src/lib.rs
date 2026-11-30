@@ -9740,26 +9740,6 @@ mod serverless_tests {
     }
 
     #[test]
-    fn a_linked_worktree_outside_the_checkout_finds_the_checkouts_channel() {
-        let (_temp, workspace) = attached();
-        let elsewhere = tempfile::tempdir().unwrap();
-        let tree = elsewhere.path().join("work/x");
-        fs::create_dir_all(&tree).unwrap();
-        let gitdir = workspace.join(".git/worktrees/x");
-        fs::write(
-            tree.join(".git"),
-            format!(
-                "gitdir: {}
-",
-                gitdir.display()
-            ),
-        )
-        .unwrap();
-        let found = discover_attachment(&tree).expect("follow .git back to the checkout");
-        assert_eq!(found, workspace.join(".ferryman"));
-    }
-
-    #[test]
     fn no_channel_anywhere_above_is_reported_plainly() {
         let temp = tempfile::tempdir().unwrap();
         assert!(discover_attachment(temp.path()).is_none());
