@@ -67,6 +67,7 @@ pub mod quantly;
 pub mod questions;
 pub mod readcache;
 pub mod receipts;
+pub mod recipient;
 pub mod release;
 pub mod router;
 pub mod secrets;
