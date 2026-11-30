@@ -11,11 +11,12 @@
     "fresh": 760,
     "with_cursor": 844
   },
-  "core_tools_list": 1655,
+  "core_tools_list": 1778,
   "instructions": 513,
   "note": "Estimated tokens at 3.3 characters each. Regenerate with UPDATE_MCP_BUDGET=1 cargo test -p ferryman-cli mcp_budget",
   "tool_definitions": {
     "ferry_ask_human": 224,
+    "ferry_ask_machine": 165,
     "ferry_catchup": 190,
     "ferry_help": 97,
     "ferry_join": 217,

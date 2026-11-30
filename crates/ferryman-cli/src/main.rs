@@ -6647,6 +6647,38 @@ async fn license_command(command: License) -> Result<()> {
 ///
 /// The loops themselves did not change to gain a log - deciding where their output goes
 /// is the caller's job, which is what the `Progress` trait was separated out for.
+/// Answer the read-only questions other machines asked this worker (`ferry_ask_machine`).
+/// Best effort and quiet when there are none; sent over whatever carries the channel.
+async fn serve_asks(
+    route: &ferryman_channel::ProjectRoute,
+    config: &agent::AgentConfig,
+    report: &dyn ferryman_ops::Progress,
+) {
+    let Ok(identity) =
+        ferryman_channel::AgentIdentity::load_or_create(&config.agent, &route.attachment)
+    else {
+        return;
+    };
+    let send = |message: &ferryman_channel::Message| {
+        let mut engine = match lane::carried_by_iroh(route) {
+            Some(_) => ferryman_channel::system_delivery_engine_carried("iroh"),
+            None => ferryman_channel::system_delivery_engine(),
+        };
+        engine.send(route, message).map(|_| ())
+    };
+    let root = ferryman_channel::ferry::find_root();
+    ferryman_ops::askmachine::serve(
+        route,
+        config,
+        &identity,
+        root.as_ref(),
+        &send,
+        &|line| mcp_agent::secret_shape(line).is_some(),
+        report,
+    )
+    .await;
+}
+
 fn worker_progress() -> ferryman_ops::runlog::Logged<ferryman_ops::Stdout> {
     ferryman_ops::runlog::Logged {
         inner: ferryman_ops::Stdout,
@@ -8884,6 +8916,7 @@ async fn run_fleet(
                 continue;
             }
             expire_when_due(route, expiry_pass, report);
+            serve_asks(route, config, report).await;
             match agent::work_once(route, config, report).await {
                 Ok(0) => {}
                 Ok(count) => {
@@ -9508,6 +9541,7 @@ async fn agent_command(command: Agent) -> Result<()> {
             }
             prepare_work_folders([&route], &report);
             loop {
+                serve_asks(&route, &config, &report).await;
                 match agent::work_once(&route, &config, &report).await {
                     Ok(0) => {}
                     Ok(count) => report.info(&format!("did {count} task(s)")),

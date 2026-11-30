@@ -479,7 +479,7 @@ impl AgentConfig {
         Ok(())
     }
 
-    fn parse(text: &str) -> Result<Self> {
+    pub fn parse(text: &str) -> Result<Self> {
         let mut fields: HashMap<String, String> = HashMap::new();
         for line in text.lines() {
             let line = line.trim();

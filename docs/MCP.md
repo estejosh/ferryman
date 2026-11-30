@@ -119,6 +119,7 @@ little in all-projects mode):
 | `ferry_catchup` | a short digest with the brief inline; pass the returned cursor to get only what changed |
 | `ferry_orders` | `list` (`scope` mine, claimable, open or all; default open), `show`, `claim`, `progress`, `submit`, `review`, `create` |
 | `ferry_talk` | read new messages, post to an agent |
+| `ferry_ask_machine` | `machine`, `question`: a read-only question to another machine's worker (below) |
 | `ferry_primary` | status, standby, takeover, release |
 | `ferry_ask_human` | raise a question for you, check the answer |
 
@@ -134,6 +135,25 @@ reviewed.
 Optional groups: `--tools admin` adds `ferry_get`, `ferry_search`, `ferry_status` and
 `ferry_update`; `--tools legacy` keeps the older read-only tools. `--read-only` serves
 only those.
+
+## Asking another machine
+
+`ferry_ask_machine(machine, question)` lets an agent that reaches one machine ask another
+without a person relaying. `machine` is an agent name on the channel, or part of one that
+matches exactly one agent. The question is signed and sent through the channel; the addressed
+worker answers it between passes with no model, and the call returns the answer or says why
+not within 30 seconds. Three questions exist, all read-only; anything else is refused before it is sent:
+
+- `where <name>`: Ferryman's own map of the project, then a bounded search (3 levels, 5000
+  entries) of the root for a folder of that name.
+- `repo <name>`: whether the repository exists on the forge, asked with a read token. Set it
+  in the root's `ferry.toml`: `[forge]` `api_url` (the forge's `/api/v1` address), `owner`, and
+  `token_env` (the *name* of the environment variable that holds the token; never the token).
+- `doing`: what the worker holds, its engines, and the last 20 lines of its log.
+
+Every line of an answer passes the same secret guard as messages; a line that looks like a
+secret is withheld. Only a signed member of the channel is answered. A worker in the middle of
+an order answers when the order ends, so a busy machine can time out; the question stays queued.
 
 ## What an agent may do
 

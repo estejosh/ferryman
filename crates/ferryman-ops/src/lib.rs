@@ -17,6 +17,7 @@
 
 pub mod adversary;
 pub mod agent;
+pub mod askmachine;
 pub mod attach;
 pub mod buildgate;
 pub mod console;

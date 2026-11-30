@@ -76,6 +76,14 @@ pub const ASK_KIND: &str = "ask";
 const ASK_APPROVE: &str = "approve";
 const ASK_REJECT: &str = "reject";
 
+/// How long `ferry_ask_machine` waits for an answer. `FERRY_ASK_WAIT_SECS` shortens it for tests.
+fn ask_wait_secs() -> u64 {
+    std::env::var("FERRY_ASK_WAIT_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(30)
+}
+
 /// Per-response cap in tokens, T4/T10.
 #[must_use]
 pub fn cap_tokens(tool: &str) -> usize {
@@ -334,7 +342,7 @@ fn tool(name: &str, description: &str, input: &Value, output: &[&str]) -> Value 
     })
 }
 
-/// The seven core tools, sorted by name. Every argument is explained where it is declared.
+/// The eight core tools, sorted by name. Every argument is explained where it is declared.
 #[must_use]
 pub fn core_tools() -> Vec<Value> {
     let text = |what: &str| json!({ "type": "string", "description": what });
@@ -349,6 +357,14 @@ pub fn core_tools() -> Vec<Value> {
                 "reasoning":text("why, at most 1200 characters"),
                 "id":text("an ask id from raise, for status")},"required":["action"]}),
             &["id", "state", "note", "asks"],
+        ),
+        tool(
+            "ferry_ask_machine",
+            "Ask another machine's worker a read-only question, answered with no model within 30 seconds. question is one of: where <name>, repo <name>, doing.",
+            &json!({"type":"object","properties":{
+                "machine":text("the machine, or the agent name that serves it, from the alive list in join"),
+                "question":text("where <name> | repo <name> | doing")},"required":["machine","question"]}),
+            &["machine", "answer"],
         ),
         tool(
             "ferry_catchup",
@@ -1037,6 +1053,7 @@ impl Agent {
             "ferry_talk" => self.talk(args),
             "ferry_primary" => self.primary(args),
             "ferry_ask_human" => self.ask_human(args),
+            "ferry_ask_machine" => self.ask_machine(args),
             "ferry_get" if self.admin => self.get(args),
             "ferry_search" if self.admin => self.search(args),
             "ferry_find" if self.admin => self.find(args),
@@ -2138,12 +2155,23 @@ impl Agent {
         to: &str,
         text: &str,
     ) -> Result<String> {
+        self.send_kind(route, identity, to, "text/plain", json!({ "text": text }))
+    }
+
+    fn send_kind(
+        &self,
+        route: &ProjectRoute,
+        identity: &AgentIdentity,
+        to: &str,
+        kind: &str,
+        payload: Value,
+    ) -> Result<String> {
         let mut message = Message::new(
             route.project_id.clone(),
             self.me.clone(),
             to,
-            "text/plain",
-            json!({ "text": text }),
+            kind,
+            payload,
             false,
             None,
         );
@@ -2190,6 +2218,93 @@ impl Agent {
                 Ok(Reply::new(format!("sent to {to}"), json!({ "id": id })))
             }
             other => Err(bad(format!("unknown action '{other}'"))),
+        }
+    }
+
+    /// The agent a `machine` argument means: an exact name, else the one agent whose name
+    /// holds it.
+    fn machine_agent(route: &ProjectRoute, me: &str, machine: &str) -> Result<String> {
+        let machine = machine.to_ascii_lowercase();
+        let others: Vec<&str> = route
+            .agents
+            .iter()
+            .filter(|a| a.role != "bridge" && !a.name.contains("telegram") && !is_me(&a.name, me))
+            .map(|a| a.name.as_str())
+            .collect();
+        if let Some(exact) = others.iter().find(|n| n.eq_ignore_ascii_case(&machine)) {
+            return Ok((*exact).to_string());
+        }
+        let hits: Vec<&&str> = others
+            .iter()
+            .filter(|n| n.to_ascii_lowercase().contains(&machine))
+            .collect();
+        match hits.as_slice() {
+            [one] => Ok((**one).to_string()),
+            [] => Err(bad(format!("no agent on this channel matches '{machine}'"))),
+            many => Err(bad(format!(
+                "'{machine}' matches {}; name one of them",
+                many.iter().map(|n| **n).collect::<Vec<_>>().join(", ")
+            ))),
+        }
+    }
+
+    /// Send a typed read-only question and wait up to 30 seconds for the worker's answer.
+    fn ask_machine(&self, args: &Value) -> Result<Reply> {
+        self.require_work("ask a machine")?;
+        let route = self.route();
+        let question = need(args, "question", "ferry_ask_machine")?;
+        ferryman_ops::askmachine::parse(question).map_err(|e| bad(e.to_string()))?;
+        let to = Self::machine_agent(
+            &route,
+            &self.me,
+            need(args, "machine", "ferry_ask_machine")?,
+        )?;
+        let identity = self.identity()?;
+        let id = self.send_kind(
+            &route,
+            &identity,
+            &to,
+            ferryman_ops::askmachine::ASK,
+            json!({ "q": question }),
+        )?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(ask_wait_secs());
+        loop {
+            let found = ferryman_channel::list_messages(&route)?
+                .into_iter()
+                .find(|m| {
+                    m.payload_reference == ferryman_ops::askmachine::ANSWER
+                        && m.recipient.eq_ignore_ascii_case(&self.me)
+                        && m.sender.eq_ignore_ascii_case(&to)
+                        && m.payload["re"] == id
+                        && matches!(
+                            ferryman_channel::verify_message(m, &route.agents),
+                            SignatureCheck::Valid
+                        )
+                });
+            if let Some(m) = found {
+                let _ = ferryman_channel::record_acknowledgement(
+                    &route,
+                    &Acknowledgement {
+                        message_id: m.id.clone(),
+                        project_id: route.project_id.clone(),
+                        recipient: m.recipient.clone(),
+                        processed_at: Utc::now(),
+                        idempotency_key: m.idempotency_key.clone(),
+                    },
+                );
+                let answer = m.payload["text"].as_str().unwrap_or_default().to_string();
+                return Ok(Reply::new(
+                    answer.clone(),
+                    json!({ "machine": to, "answer": answer }),
+                ));
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(bad(format!(
+                    "{to} did not answer within {} s. Its worker answers between orders, so it may be busy on one, paused, or not running; the question stays queued and is answered when it next looks",
+                    ask_wait_secs()
+                )));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(300));
         }
     }
 
