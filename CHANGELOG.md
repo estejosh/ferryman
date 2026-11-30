@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+Every chat session gets its own seat. `ferry seat create <alias> --project <p>` makes an identity, key and charter for one chat session; `ferry seat approve` is the master's one tap (Worker until then, Member after). The MCP connector signs as the seat (`ferry mcp serve --as`), and `ferry channel order|claim|submit` take `--as`. An order addressed to a seat, or filed by a seat with no address, is offered to that seat alone and never to a worker; `ferry_join` returns the seat's charter (docs/SEATS.md). A seat hands an order to another name only when its charter says `--may-assign`; the check runs when the order is filed. `ferry work hand-in` refuses the shared main checkout and finds the channel from a linked worktree.
+
 ## v0.6.4 - 2026-11-22
 
 Ferryman has Josh's logo: a ferryman poling a flat boat with a gold lantern at the bow, on a navy tile. Josh's sheet is the master copy (`assets/brand/source`); `assets/brand/build.py` cuts, traces and renders every SVG, PNG, ICO and ICNS from it under the old file names, so the tray, README and docs pick it up unchanged. The dashboard has a favicon.

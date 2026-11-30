@@ -70,6 +70,7 @@ pub mod receipts;
 pub mod release;
 pub mod router;
 pub mod secrets;
+pub mod seat;
 pub mod seed;
 pub mod skills;
 pub mod source;
@@ -1539,6 +1540,8 @@ pub fn issue_order(route: &ProjectRoute, order: &Order) -> Result<PathBuf> {
     if !is_safe_component(&order.id) {
         bail!("order id must be a path-safe identifier")
     }
+    // A seat's charter decides whether it may hand work to another name.
+    seat::check_filing(route, order)?;
     // A master whose git anchor has stopped verifying directs no NEW work (ADR 0022).
     // This is the acquisition case rather than the dramatic one: the repository has
     // moved, the outgoing master's fleet is still running, and the thing that has to
@@ -1570,6 +1573,14 @@ pub fn claim_order(route: &ProjectRoute, order_id: &str, agent: &str) -> Result<
     }
     if !is_safe_component(order_id) {
         bail!("order id must be a path-safe identifier")
+    }
+    // A seat's own orders are the seat's: no other name claims them, whatever the caller
+    // (CLI, MCP, a worker's loop). Gated here, where every claim routes through.
+    if let Ok(task) = read_task(route, order_id)
+        && let Some(seat) = seat::held_for_seat(&task.order, task.assignee(), &seat::names(route))
+        && seat != canonical_agent_name(agent)
+    {
+        bail!("{order_id} is {seat}'s order, a seat's; only that seat may claim it")
     }
     let claim = Claim {
         order_id: order_id.to_string(),
@@ -2115,6 +2126,8 @@ pub fn work_for(route: &ProjectRoute, agent: &str) -> Result<Vec<Task>> {
 /// directory twice to answer both would double the cost of a pass for nothing.
 pub fn work_among(route: &ProjectRoute, agent: &str, tasks: Vec<Task>) -> Result<Vec<Task>> {
     let mut out = Vec::new();
+    let seats = seat::names(route);
+    let me = canonical_agent_name(agent);
     for task in tasks {
         // The same trust boundary the loop enforces before it acts. This was missing
         // here, and the gap had a name: `ferry agent run --dry-run` printed
@@ -2136,10 +2149,18 @@ pub fn work_among(route: &ProjectRoute, agent: &str, tasks: Vec<Task>) -> Result
         }
         match task.state() {
             TaskState::Open | TaskState::Offered { .. } => {
-                if task
-                    .assignee()
-                    .is_none_or(|assignee| addressed_to(assignee, agent))
-                {
+                // A seat's own orders (addressed to it, or filed by it unaddressed) are
+                // offered to that seat alone, and a seat is offered nothing else.
+                let eligible = match seat::held_for_seat(&task.order, task.assignee(), &seats) {
+                    Some(seat) => seat == me,
+                    None => {
+                        !seats.contains(&me)
+                            && task
+                                .assignee()
+                                .is_none_or(|assignee| addressed_to(assignee, agent))
+                    }
+                };
+                if eligible {
                     out.push(task);
                 }
             }
@@ -4098,7 +4119,26 @@ pub fn discover_attachment(start: &Path) -> Option<PathBuf> {
         }
         current = directory.parent();
     }
-    None
+    // A linked worktree is not under the main checkout's folder, and `.ferryman` is
+    // gitignored so it is not in the worktree either. The channel is the main checkout's.
+    let common = git_common_dir(start)?;
+    let candidate = common.parent()?.join(".ferryman");
+    candidate.join("bridge.toml").is_file().then_some(candidate)
+}
+
+/// The repository's common git directory (`.git` of the main checkout), when `start` is in
+/// a git repository. Linked worktrees all report the same one.
+fn git_common_dir(start: &Path) -> Option<PathBuf> {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(start)
+        .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
+        .output()
+        .ok()?;
+    output
+        .status
+        .success()
+        .then(|| PathBuf::from(String::from_utf8_lossy(&output.stdout).trim()))
 }
 
 /// Read the route an attachment describes.
@@ -9551,6 +9591,34 @@ mod serverless_tests {
         fs::create_dir_all(&deep).unwrap();
         let found = discover_attachment(&deep).expect("walk upwards like git does");
         assert_eq!(found, workspace.join(".ferryman"));
+    }
+
+    /// What went wrong: `ferry work hand-in` run from a worktree found no channel, because a
+    /// linked worktree has no `.ferryman` of its own. The main checkout's channel is the one.
+    #[test]
+    fn a_linked_worktree_finds_the_channel_of_its_main_checkout() {
+        let (temp, workspace) = attached();
+        let git = |dir: &Path, args: &[&str]| {
+            let ok = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(args)
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok, "git {args:?} in {}", dir.display());
+        };
+        git(&workspace, &["init", "-q"]);
+        git(
+            &workspace,
+            &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "init"],
+        );
+        let worktree = temp.path().join("wt");
+        git(
+            &workspace,
+            &["worktree", "add", "-q", "-b", "wt-branch", worktree.to_str().unwrap()],
+        );
+        assert_eq!(discover_attachment(&worktree), Some(workspace.join(".ferryman")));
     }
 
     #[test]

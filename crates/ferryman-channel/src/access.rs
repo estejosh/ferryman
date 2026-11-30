@@ -60,6 +60,10 @@ pub const DIR: &str = "access";
 /// this role is a Worker unless the master has signed a grant that says otherwise.
 pub const APP_ROLE: &str = "mcp-app";
 
+/// The role a chat session's own seat registers under (`ferry seat create`). Like
+/// [`APP_ROLE`] it can only lower a level: a Worker until the master signs a grant.
+pub const SEAT_ROLE: &str = "seat";
+
 /// What an agent may do in a project.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -308,7 +312,7 @@ fn resolve_levels(channel: &Path, project_id: &str, names: &[String]) -> BTreeMa
     let grants = grants(channel, project_id);
     let apps: BTreeSet<String> = roster
         .iter()
-        .filter(|agent| agent.role == APP_ROLE)
+        .filter(|agent| agent.role == APP_ROLE || agent.role == SEAT_ROLE)
         .map(|agent| canonical_agent_name(&agent.name))
         .collect();
     let restrict = grants.values().any(|grant| grant.level == Level::Worker);

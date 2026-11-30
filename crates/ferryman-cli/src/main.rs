@@ -327,6 +327,14 @@ enum Command {
         #[command(subcommand)]
         command: AccessCommand,
     },
+    /// A seat: one identity, key and charter for one chat session (an AI app) on one
+    /// project, so its orders are its own and no worker takes them. `create` makes it;
+    /// `approve` is the master's one tap. The MCP connector signs as the seat
+    /// (`ferry mcp serve --as <alias>`), and the CLI with `--as <alias>`.
+    Seat {
+        #[command(subcommand)]
+        command: SeatCommand,
+    },
     /// The Syncthing that Ferryman runs for itself: start it, stop it, see it.
     ///
     /// Separate from any Syncthing you already use for your own files. Its home is
@@ -1528,7 +1536,7 @@ enum Channel {
         /// Who is issuing it. Defaults to this machine's name. Give the name this
         /// agent joined under, or the order is signed by an identity the roster
         /// does not know and every reader reports it as UnknownSigner.
-        #[arg(long, value_parser = agent_name)]
+        #[arg(long, visible_alias = "as", value_parser = agent_name)]
         agent: Option<String>,
         /// Task id, e.g. t-4f2a.
         #[arg(long)]
@@ -1701,7 +1709,7 @@ enum Channel {
     Claim {
         #[arg(long)]
         workspace: Option<PathBuf>,
-        #[arg(long, value_parser = agent_name)]
+        #[arg(long, visible_alias = "as", value_parser = agent_name)]
         agent: Option<String>,
         id: String,
     },
@@ -1709,7 +1717,7 @@ enum Channel {
     Submit {
         #[arg(long)]
         workspace: Option<PathBuf>,
-        #[arg(long, value_parser = agent_name)]
+        #[arg(long, visible_alias = "as", value_parser = agent_name)]
         agent: Option<String>,
         /// The result. Use --result-file for anything longer than a line.
         #[arg(
@@ -4698,6 +4706,7 @@ async fn run(cli: Cli) -> Result<()> {
         Command::Work { command } => work_command(command)?,
         Command::Team { command } => team_command(command).await?,
         Command::Access { command } => access_command(command)?,
+        Command::Seat { command } => seat_command(command)?,
         Command::Contract { command } => contract_command(command)?,
         Command::Adversary { command } => adversary::command(command).await?,
         Command::Route { command } => route::command(command).await?,
@@ -6930,6 +6939,68 @@ fn access_route(project: &str) -> Result<ferryman_channel::ProjectRoute> {
             )
         })?;
     Ok(entry.route(&root)?.0)
+}
+
+/// `ferry seat` - one identity, key and charter for one chat session on one project.
+#[derive(Subcommand, Clone)]
+enum SeatCommand {
+    /// Make a seat for a chat session. Until the master approves it, it is a Worker.
+    Create {
+        /// The seat's name, e.g. reports-chat.
+        #[arg(value_parser = agent_name)]
+        alias: String,
+        /// The project id filed in the ferry root.
+        #[arg(long)]
+        project: String,
+        /// What the seat is for and may touch. Defaults to a plain reports-and-asks charter.
+        #[arg(long, default_value = "")]
+        charter: String,
+        /// Let the seat hand an order to another name (`--to`). Off by default: a seat files
+        /// its own reports and asks.
+        #[arg(long)]
+        may_assign: bool,
+    },
+    /// The master's one tap: make the seat a Member, so it may file orders.
+    Approve {
+        #[arg(value_parser = agent_name)]
+        alias: String,
+        #[arg(long)]
+        project: String,
+    },
+}
+
+fn seat_command(command: SeatCommand) -> Result<()> {
+    match command {
+        SeatCommand::Create {
+            alias,
+            project,
+            charter,
+            may_assign,
+        } => {
+            let route = access_route(&project)?;
+            let identity =
+                ferryman_channel::seat::create(&route, &alias, &charter, may_assign)?;
+            println!(
+                "seat {name} made on {project} (key {key}). It is a Worker until the master \
+                 approves: ferry seat approve {name} --project {project}\n\
+                 Use it: ferry mcp serve --as {name}, or --as {name} on ferry channel \
+                 order/claim/submit.",
+                name = identity.name(),
+                key = &identity.public_key_hex()[..12],
+            );
+        }
+        SeatCommand::Approve { alias, project } => {
+            let route = access_route(&project)?;
+            let Some(master) = ferryman_channel::master::read_master(&route)?.map(|d| d.master)
+            else {
+                bail!("{project} has no master yet; claim it with 'ferry root master'");
+            };
+            let identity = signing_identity(&route, &master)?;
+            ferryman_channel::seat::approve(&route, &identity, &alias)?;
+            println!("seat {alias} is now a Member of {project} (signed by {master})");
+        }
+    }
+    Ok(())
 }
 
 /// `ferry access` - who may do what in a project.
@@ -9995,6 +10066,14 @@ fn work_command(command: WorkCommand) -> Result<()> {
             workspace,
         } => {
             let checkout = here(workspace)?;
+            if handin::is_main_checkout(&checkout) {
+                bail!(
+                    "{} is the shared checkout, on branch {}. A hand-in cuts the branch you \
+                     are on, so hand in from your own work worktree, not from here",
+                    checkout.display(),
+                    handin::branch_of(&checkout)
+                );
+            }
             let route = ferryman_channel::route_for(&checkout)?;
             let agent = ferryman_ops::identity::resolve(None, &route.attachment)?;
             let identity = signing_identity(&route, &agent)?;

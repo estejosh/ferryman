@@ -1303,6 +1303,10 @@ impl Agent {
             "queue": { "snifrig": ferryman_ops::heavy::snifrig_on_path().is_some() },
             "next": "ferry_catchup",
         });
+        if let Some(charter) = ferryman_channel::seat::charter(&route, &self.me) {
+            data["charter"] = json!(charter.text);
+            data["may_assign"] = json!(charter.may_assign);
+        }
         if let Some(update) = self.update_field(&route) {
             data["update"] = update;
         }
@@ -1366,6 +1370,10 @@ impl Agent {
 
     fn is_mine(&self, task: &Task) -> bool {
         task.holder().is_some_and(|h| is_me(h, &self.me))
+            // A seat's own unaddressed order (a report) is kept for it alone.
+            || (task.order.assigned_to.is_none()
+                && is_me(&task.order.issued_by, &self.me)
+                && ferryman_channel::seat::is_seat(&self.route, &self.me))
             || task
                 .order
                 .assigned_to
@@ -2014,6 +2022,9 @@ impl Agent {
                 "created {id}, {}",
                 match &to {
                     Some(who) => format!("addressed to {who}"),
+                    None if ferryman_channel::seat::is_seat(route, &self.me) => {
+                        "kept for this seat (add `to` to hand it to a worker)".to_string()
+                    }
                     None => "open to anyone".to_string(),
                 }
             ),
