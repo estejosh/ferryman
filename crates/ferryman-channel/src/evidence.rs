@@ -50,7 +50,7 @@ use std::{
     hash::{Hash, Hasher},
     io::Read,
     path::Path,
-    process::{Command, Stdio},
+    process::Stdio,
     time::{Duration, Instant},
 };
 
@@ -286,7 +286,7 @@ pub struct Before {
 }
 
 fn git(dir: &Path, args: &[&str]) -> Option<String> {
-    let out = Command::new("git")
+    let out = crate::proc::command("git")
         .arg("-C")
         .arg(dir)
         .args(args)
@@ -303,7 +303,7 @@ fn git(dir: &Path, args: &[&str]) -> Option<String> {
 /// was already dirty.
 fn dirty_map(dir: &Path) -> BTreeMap<String, u64> {
     let exclude = format!(":(exclude){CHANNEL_DIR}");
-    let Some(listing) = Command::new("git")
+    let Some(listing) = crate::proc::command("git")
         .arg("-C")
         .arg(dir)
         .args([
@@ -655,7 +655,7 @@ pub fn run_check(dir: &Path, argv: &[String], limit: Duration) -> CheckRun {
     let Some((name, args)) = argv.split_first() else {
         return failed("no command".to_string());
     };
-    let mut child = match Command::new(program(name))
+    let mut child = match crate::proc::command(program(name))
         .args(args)
         .current_dir(dir)
         .stdin(Stdio::null())

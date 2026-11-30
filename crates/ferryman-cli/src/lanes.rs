@@ -294,7 +294,7 @@ pub(crate) fn command(command: LanesCommand) -> Result<()> {
             let cwd = std::env::current_dir()?;
             let gitdir = PathBuf::from(
                 String::from_utf8_lossy(
-                    &std::process::Command::new("git")
+                    &ferryman_channel::proc::command("git")
                         .arg("-C")
                         .arg(&cwd)
                         .args(["rev-parse", "--absolute-git-dir"])
@@ -354,7 +354,7 @@ pub(crate) fn command(command: LanesCommand) -> Result<()> {
         }
         LanesCommand::Leave { session } => {
             let cwd = std::env::current_dir()?;
-            let out = std::process::Command::new("git")
+            let out = ferryman_channel::proc::command("git")
                 .arg("-C")
                 .arg(&cwd)
                 .args(["rev-parse", "--absolute-git-dir"])

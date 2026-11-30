@@ -45,7 +45,6 @@ use std::{
     fmt::Write as _,
     fs,
     path::{Path, PathBuf},
-    process::Command,
 };
 
 use anyhow::{Context, Result, bail};
@@ -148,7 +147,7 @@ pub(crate) fn task_title(task: &Task) -> String {
 
 /// TODO and FIXME lines in the files git tracks, by file, most first.
 fn todo_counts(workspace: &Path) -> Option<(usize, Vec<(String, usize)>)> {
-    let listed = Command::new("git")
+    let listed = ferryman_channel::proc::command("git")
         .arg("-C")
         .arg(workspace)
         .args(["ls-files", "-z"])
@@ -3706,7 +3705,7 @@ mod tests {
     // --- auto-merge: low-risk work, after both keys, by the worker that built it -------
 
     fn git(dir: &Path, args: &[&str]) -> String {
-        let out = Command::new("git")
+        let out = ferryman_channel::proc::command("git")
             .arg("-C")
             .arg(dir)
             .args([
@@ -3966,7 +3965,7 @@ mod tests {
     }
 
     fn is_ancestor(repo: &Path, commit: &str, of: &str) -> bool {
-        Command::new("git")
+        ferryman_channel::proc::command("git")
             .arg("-C")
             .arg(repo)
             .args(["merge-base", "--is-ancestor", commit, of])

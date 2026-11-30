@@ -20,7 +20,6 @@ use std::{
     collections::BTreeSet,
     fs,
     path::{Path, PathBuf},
-    process::Command,
 };
 
 use chrono::{DateTime, Utc};
@@ -113,7 +112,7 @@ fn diff(workspace: &Path, evidence: &Evidence) -> Option<String> {
     if before == after {
         return None;
     }
-    let output = Command::new("git")
+    let output = ferryman_channel::proc::command("git")
         .arg("-C")
         .arg(workspace)
         .args(["diff", "--no-color", before, after])

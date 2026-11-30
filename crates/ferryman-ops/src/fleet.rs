@@ -131,7 +131,7 @@ pub(crate) fn keeps_keys_out_of_git(attachment: &Path, agent: &str) -> bool {
         return true;
     };
     let key = format!(".ferryman/keys/{}.key", canonical_agent_name(agent));
-    match std::process::Command::new("git")
+    match ferryman_channel::proc::command("git")
         .arg("-C")
         .arg(workspace)
         .args(["check-ignore", "-q", "--"])

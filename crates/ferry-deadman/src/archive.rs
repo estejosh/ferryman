@@ -134,14 +134,14 @@ fn custom_archive_command(cmd: &ArchiveCmd) -> Result<std::process::Command> {
             #[cfg(windows)]
             {
                 use std::os::windows::process::CommandExt;
-                let mut process = std::process::Command::new("cmd");
+                let mut process = crate::proc::command("cmd");
                 process.arg("/C");
                 process.raw_arg(line);
                 Ok(process)
             }
             #[cfg(not(windows))]
             {
-                let mut process = std::process::Command::new("sh");
+                let mut process = crate::proc::command("sh");
                 process.arg("-c").arg(line);
                 Ok(process)
             }
@@ -150,7 +150,7 @@ fn custom_archive_command(cmd: &ArchiveCmd) -> Result<std::process::Command> {
             let (program, args) = argv
                 .split_first()
                 .ok_or_else(|| Error::BadInput("archive.command must not be empty".into()))?;
-            let mut process = std::process::Command::new(program);
+            let mut process = crate::proc::command(program);
             process.args(args);
             Ok(process)
         }

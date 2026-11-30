@@ -231,7 +231,7 @@ fn not_a_project_top_under(workspace: &Path, home: Option<&Path>) -> Option<Stri
             workspace.display()
         ));
     }
-    let output = std::process::Command::new("git")
+    let output = ferryman_channel::proc::command("git")
         .arg("-C")
         .arg(workspace)
         .args(["rev-parse", "--show-toplevel"])
@@ -831,7 +831,7 @@ pub(crate) mod tests_support {
     /// repository, and a folder under TEMP can sit inside one (a stray `.git` in the home
     /// folder does that), so a test that wants an enabled workspace makes the repository.
     pub(crate) fn own_repo(dir: &Path) {
-        let init = std::process::Command::new("git")
+        let init = ferryman_channel::proc::command("git")
             .arg("-C")
             .arg(dir)
             .args(["init", "-q"])
@@ -1049,7 +1049,7 @@ mod tests {
     #[test]
     fn enabling_outside_git_writes_no_gitignore() {
         let dir = raw_tempdir();
-        let inside_a_repo = std::process::Command::new("git")
+        let inside_a_repo = ferryman_channel::proc::command("git")
             .arg("-C")
             .arg(&dir)
             .args(["rev-parse", "--show-toplevel"])
@@ -1301,7 +1301,7 @@ mod tests {
         hermetic_machine();
         let git = |args: &[&str], at: &Path| {
             assert!(
-                std::process::Command::new("git")
+                ferryman_channel::proc::command("git")
                     .arg("-C")
                     .arg(at)
                     .args(args)

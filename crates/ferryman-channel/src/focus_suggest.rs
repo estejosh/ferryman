@@ -20,7 +20,6 @@
 //! the ferry root. The list is theirs and lives on their machine; none is built in.
 
 use std::path::Path;
-use std::process::Command;
 
 use chrono::{DateTime, Duration, Utc};
 use serde::Serialize;
@@ -173,7 +172,7 @@ fn git_activity(workspace: &Path, now: DateTime<Utc>) -> (Option<usize>, Option<
         return (None, None);
     }
     let git = |args: &[&str]| -> Option<String> {
-        let out = Command::new("git")
+        let out = crate::proc::command("git")
             .arg("-C")
             .arg(workspace)
             .args(args)

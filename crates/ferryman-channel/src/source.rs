@@ -92,13 +92,13 @@ pub fn shell_command(command: &str) -> Command {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        let mut shell = Command::new("cmd");
+        let mut shell = crate::proc::command("cmd");
         shell.raw_arg("/C").raw_arg(command);
         shell
     }
     #[cfg(not(windows))]
     {
-        let mut shell = Command::new("sh");
+        let mut shell = crate::proc::command("sh");
         shell.arg("-c").arg(command);
         shell
     }

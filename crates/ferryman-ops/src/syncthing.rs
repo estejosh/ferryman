@@ -126,7 +126,7 @@ fn install_binary() -> Result<PathBuf> {
         );
     };
     eprintln!("installing Syncthing: {program} {}", args.join(" "));
-    let status = Command::new(program)
+    let status = ferryman_channel::proc::command(program)
         .args(&args)
         .status()
         .with_context(|| format!("run {program}"))?;
@@ -174,7 +174,7 @@ fn install_linux_release() -> Result<PathBuf> {
     );
     eprintln!("installing Syncthing for this user: {url}");
     let archive = into.join("syncthing.tar.gz");
-    let fetched = Command::new("curl")
+    let fetched = ferryman_channel::proc::command("curl")
         .args(["-fsSL", "-o"])
         .arg(&archive)
         .arg(&url)
@@ -187,7 +187,7 @@ fn install_linux_release() -> Result<PathBuf> {
     }
     // --strip-components=1 because the archive holds one versioned directory, and the
     // version changes with every release - so the path cannot be written down here.
-    let unpacked = Command::new("tar")
+    let unpacked = ferryman_channel::proc::command("tar")
         .args(["-xzf"])
         .arg(&archive)
         .args(["--strip-components=1", "-C"])
@@ -237,7 +237,7 @@ pub fn start() -> Result<SyncthingHealth> {
         // probing (its default) picks free GUI and listen ports, which is what lets a
         // second instance coexist with a person's own Syncthing on the same machine.
         // The default folder it creates is removed after the first start, below.
-        let generated = Command::new(&binary)
+        let generated = ferryman_channel::proc::command(&binary)
             .arg("generate")
             .arg("--home")
             .arg(&home)
@@ -334,7 +334,7 @@ pub fn run_foreground() -> Result<std::process::ExitStatus> {
     };
     if !home.join("config.xml").is_file() {
         std::fs::create_dir_all(&home).with_context(|| format!("create {}", home.display()))?;
-        let generated = Command::new(&binary)
+        let generated = ferryman_channel::proc::command(&binary)
             .arg("generate")
             .arg("--home")
             .arg(&home)
@@ -355,7 +355,7 @@ pub fn run_foreground() -> Result<std::process::ExitStatus> {
     while managed_running() {
         thread::sleep(Duration::from_secs(10));
     }
-    let mut command = Command::new(&binary);
+    let mut command = ferryman_channel::proc::command(&binary);
     serve_args(&mut command, &home);
     command.stdin(Stdio::null());
     #[cfg(windows)]
@@ -394,7 +394,7 @@ fn spawn_detached(binary: &Path, home: &Path) -> Result<()> {
                     .join(crate::setup::SYNCTHING_UNIT)
             })
             .is_some_and(|file| file.is_file())
-            && Command::new("systemctl")
+            && ferryman_channel::proc::command("systemctl")
                 .args(["--user", "start", crate::setup::SYNCTHING_UNIT])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
@@ -404,7 +404,7 @@ fn spawn_detached(binary: &Path, home: &Path) -> Result<()> {
         {
             return Ok(());
         }
-        let mut run = Command::new("systemd-run");
+        let mut run = ferryman_channel::proc::command("systemd-run");
         run.args([
             "--user",
             "--collect",
@@ -427,7 +427,7 @@ fn spawn_detached(binary: &Path, home: &Path) -> Result<()> {
         }
     }
     let attempt = |breakaway: bool| -> std::io::Result<std::process::Child> {
-        let mut command = Command::new(binary);
+        let mut command = ferryman_channel::proc::command(binary);
         serve_args(&mut command, home);
         command
             .stdin(Stdio::null())

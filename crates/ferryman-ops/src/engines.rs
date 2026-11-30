@@ -1744,7 +1744,7 @@ pub fn trust(state: &EngineState) -> Option<ferryman_channel::receipts::EngineTr
 }
 
 fn git_in(dir: &Path, args: &[&str]) -> Option<String> {
-    let out = std::process::Command::new("git")
+    let out = ferryman_channel::proc::command("git")
         .arg("-C")
         .arg(dir)
         .args(args)

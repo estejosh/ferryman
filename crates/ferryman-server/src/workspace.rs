@@ -1,7 +1,6 @@
 use std::{
     env, fs,
     path::{Path, PathBuf},
-    process::Command,
 };
 
 use anyhow::{Context, Result, bail};
@@ -25,7 +24,7 @@ pub fn provision_private_repository(
     let directory = project_directory(root, project_id)?;
     fs::create_dir_all(directory.join(".ferryman/agents"))?;
     if !directory.join(".git").exists() {
-        let status = Command::new("git")
+        let status = ferryman_channel::proc::command("git")
             .args(["init", "-b", "main"])
             .current_dir(&directory)
             .status()
@@ -34,7 +33,7 @@ pub fn provision_private_repository(
             bail!("git init failed for {}", directory.display())
         }
     }
-    let remote = Command::new("git")
+    let remote = ferryman_channel::proc::command("git")
         .args(["remote"])
         .current_dir(&directory)
         .output()

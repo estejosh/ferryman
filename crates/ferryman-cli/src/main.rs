@@ -5405,13 +5405,15 @@ async fn run(cli: Cli) -> Result<()> {
             if !no_open && !read_only {
                 let url = format!("http://{addr}");
                 let opened = if cfg!(windows) {
-                    std::process::Command::new("cmd")
+                    ferryman_channel::proc::command("cmd")
                         .args(["/C", "start", "", &url])
                         .spawn()
                 } else if cfg!(target_os = "macos") {
-                    std::process::Command::new("open").arg(&url).spawn()
+                    ferryman_channel::proc::command("open").arg(&url).spawn()
                 } else {
-                    std::process::Command::new("xdg-open").arg(&url).spawn()
+                    ferryman_channel::proc::command("xdg-open")
+                        .arg(&url)
+                        .spawn()
                 };
                 if opened.is_err() {
                     println!("  (could not open a browser here - visit the address above)");
@@ -5960,7 +5962,7 @@ enum DashboardOutcome {
 /// plenty of people commit under nothing else.
 #[must_use]
 fn git_configured_email() -> Option<String> {
-    let output = std::process::Command::new("git")
+    let output = ferryman_channel::proc::command("git")
         .args(["config", "--no-includes", "--get", "user.email"])
         .output()
         .ok()?;
@@ -8468,7 +8470,7 @@ async fn accept_invite(code: &str, into: Option<PathBuf>, email: Option<String>)
         }
     };
     let exe = std::env::current_exe().context("find ferry")?;
-    let mut cmd = std::process::Command::new(exe);
+    let mut cmd = ferryman_channel::proc::command(exe);
     cmd.arg("enable")
         .arg("--workspace")
         .arg(&workspace)
@@ -14967,7 +14969,7 @@ fn release_command(command: ReleaseCommand) -> Result<()> {
 
 /// The commit a workspace is sitting on, short form.
 fn head_commit(workspace: &std::path::Path) -> Result<String> {
-    let output = std::process::Command::new("git")
+    let output = ferryman_channel::proc::command("git")
         .args([
             "-C",
             &workspace.display().to_string(),
