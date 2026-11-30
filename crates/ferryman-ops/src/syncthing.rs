@@ -326,20 +326,31 @@ pub fn recorded_pid_in(home: &Path) -> Option<u32> {
 
 /// Wait for an instance that is already running on this home to answer, and return it.
 fn adopt(pid: u32) -> Result<SyncthingHealth> {
+    wait_for_managed(START_DEADLINE, || {
+        syncthing_health().ok().filter(|health| health.managed)
+    })
+    .with_context(|| {
+        format!(
+            "Syncthing (pid {pid}) is already running on this home but did not answer within {}s; \
+             not starting a second one on the same home",
+            START_DEADLINE.as_secs()
+        )
+    })
+}
+
+/// Poll `probe` every half second until it answers or `deadline` passes.
+fn wait_for_managed(
+    deadline: Duration,
+    mut probe: impl FnMut() -> Option<SyncthingHealth>,
+) -> Result<SyncthingHealth> {
     let started = Instant::now();
-    while started.elapsed() < START_DEADLINE {
+    while started.elapsed() < deadline {
         thread::sleep(Duration::from_millis(500));
-        if let Ok(health) = syncthing_health()
-            && health.managed
-        {
+        if let Some(health) = probe() {
             return Ok(health);
         }
     }
-    bail!(
-        "Syncthing (pid {pid}) is already running on this home but did not answer within {}s; \
-         not starting a second one on the same home",
-        START_DEADLINE.as_secs()
-    )
+    bail!("no answer within {}s", deadline.as_secs())
 }
 
 /// Whether the managed Syncthing should be running on this machine right now. Always, unless
@@ -790,5 +801,26 @@ mod guard_tests {
         assert_eq!(recorded_pid_in(dir.path()), None);
         std::fs::remove_file(pidfile(dir.path())).unwrap();
         assert_eq!(recorded_pid_in(dir.path()), None);
+    }
+
+    #[test]
+    fn adoption_waits_for_a_slow_instance_and_gives_up_past_the_deadline() {
+        let managed = || SyncthingHealth {
+            config_path: None,
+            managed: true,
+            api_base: String::new(),
+            my_id: None,
+            peers: Vec::new(),
+        };
+        // An instance that answers on the third probe is adopted, not replaced.
+        let mut probes = 0;
+        let got = wait_for_managed(Duration::from_secs(20), || {
+            probes += 1;
+            (probes >= 3).then(managed)
+        });
+        assert!(got.is_ok());
+        assert_eq!(probes, 3);
+        // One that never answers is given up on once the deadline has passed.
+        assert!(wait_for_managed(Duration::ZERO, || None).is_err());
     }
 }
