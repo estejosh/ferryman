@@ -213,6 +213,7 @@ async fn status(json: bool) -> Result<()> {
                 "relay_problem": relay.as_ref().and_then(|r| r.as_ref().err().map(|e| format!("{e:#}"))),
                 "alert_after_minutes": config.alert_after_minutes,
                 "alerts": alerts,
+                "syncthing": ferryman_ops::syncthing::mode().map(|mode| mode.reason),
                 "notes": config.notes,
                 "worker": lane,
             }))?
@@ -235,6 +236,9 @@ async fn status(json: bool) -> Result<()> {
             "off ([iroh] enabled = true in ferry.toml turns it on)"
         }
     );
+    if let Some(mode) = ferryman_ops::syncthing::mode() {
+        println!("syncthing     {}", mode.reason);
+    }
     println!(
         "relays        {}{}",
         config.describe_relays(),

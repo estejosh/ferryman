@@ -83,6 +83,7 @@ relays = ["https://relay-two.example"]          # more of ours, after the primar
 relay_cert_sha256 = "49:32:...:C0:D1"           # pins OUR relays (self-signed certificate)
 fallback_public_relays = true                   # off unless you say so
 alert_after_minutes = 15                        # see "Is the lane healthy?"
+syncthing_fallback_after_minutes = 10                # Syncthing runs only while iroh is down this long
 ```
 
 - **Our relays** (those in `ferry.toml`) are pinned: each must present the one certificate in `relay_cert_sha256`
@@ -223,6 +224,19 @@ It is shown:
   today: the Telegram bridge only relays orders and results.
 
 The alert state is in `lane-alerts.json` in the machine state directory (machine-local).
+
+## Syncthing only while iroh is down
+
+iroh is the transport for channels; Syncthing is the fallback. With `[iroh] enabled = true`,
+the managed Syncthing runs only while iroh has been unhealthy for `syncthing_fallback_after_minutes`
+(default 10), and stops (through its own endpoint, never a kill) once iroh has been healthy for
+the same period. "Healthy" is the reading `ferry lane iroh status` shows: a fresh lane status and
+either a connected relay or a peer that synced within the period.
+
+Two cases keep Syncthing on regardless: `[iroh] enabled = false` (as before), and a machine that
+has never completed an iroh exchange, so a new machine can still bootstrap. `ferry lane iroh
+status`, `ferry doctor` and the `ferry syncthing run` supervisor all say which mode the machine
+is in and why. The timers are in `syncthing-fallback.json` in the machine state directory.
 
 ## Who may connect
 

@@ -11,7 +11,7 @@
 
 use std::{
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::{Child, Command, Stdio},
     thread,
     time::{Duration, Instant},
 };
@@ -21,6 +21,9 @@ use ferryman_channel::{SyncthingHealth, syncthing_health, syncthing_managed_home
 
 /// How long to wait for a freshly started Syncthing to answer its API.
 const START_DEADLINE: Duration = Duration::from_secs(20);
+
+/// How often the supervisor (`ferry syncthing run`) re-reads whether Syncthing is wanted.
+const SUPERVISE_EVERY: Duration = Duration::from_secs(10);
 
 /// Where the `syncthing` binary is, if anywhere.
 ///
@@ -252,6 +255,11 @@ pub fn start() -> Result<SyncthingHealth> {
             );
         }
     }
+    // One instance per home. A Syncthing started earlier that is alive but not answering
+    // yet is waited for, never joined by a second one on the same home.
+    if let Some(pid) = recorded_pid_in(&home) {
+        return adopt(pid);
+    }
     spawn_detached(&binary, &home)?;
     let started = Instant::now();
     while started.elapsed() < START_DEADLINE {
@@ -302,13 +310,54 @@ pub fn pidfile(home: &Path) -> PathBuf {
 /// still running. A pidfile naming a dead process reads as `None`.
 #[must_use]
 pub fn recorded_pid() -> Option<u32> {
-    let home = syncthing_managed_home()?;
-    let pid = std::fs::read_to_string(pidfile(&home))
+    recorded_pid_in(&syncthing_managed_home()?)
+}
+
+/// [`recorded_pid`] for a given home.
+#[must_use]
+pub fn recorded_pid_in(home: &Path) -> Option<u32> {
+    let pid = std::fs::read_to_string(pidfile(home))
         .ok()?
         .trim()
         .parse::<u32>()
         .ok()?;
     crate::agent::process_alive(pid).then_some(pid)
+}
+
+/// Wait for an instance that is already running on this home to answer, and return it.
+fn adopt(pid: u32) -> Result<SyncthingHealth> {
+    let started = Instant::now();
+    while started.elapsed() < START_DEADLINE {
+        thread::sleep(Duration::from_millis(500));
+        if let Ok(health) = syncthing_health()
+            && health.managed
+        {
+            return Ok(health);
+        }
+    }
+    bail!(
+        "Syncthing (pid {pid}) is already running on this home but did not answer within {}s; \
+         not starting a second one on the same home",
+        START_DEADLINE.as_secs()
+    )
+}
+
+/// Whether the managed Syncthing should be running on this machine right now. Always, unless
+/// `[iroh]` is on and iroh is healthy: then it is the fallback and stays down (see
+/// `ferryman_iroh::fallback`). Without a ferry root, Syncthing stays on, as before.
+#[must_use]
+pub fn wanted() -> bool {
+    mode().is_none_or(|decision| decision.want)
+}
+
+/// The decision behind [`wanted`], with its reason, when there is a ferry root to decide for.
+#[must_use]
+pub fn mode() -> Option<ferryman_iroh::fallback::Decision> {
+    let root = ferryman_channel::ferry::find_root()?;
+    Some(ferryman_iroh::fallback::decide(
+        &root.path,
+        chrono::Utc::now(),
+    ))
 }
 
 fn serve_args(command: &mut Command, home: &Path) {
@@ -320,11 +369,14 @@ fn serve_args(command: &mut Command, home: &Path) {
         .arg("--no-restart");
 }
 
-/// Run the managed Syncthing in the foreground until it exits, for a service manager to
-/// supervise (`ferry syncthing run`). The worker's service and this one are separate
-/// processes under separate supervision, so stopping or restarting the worker never takes
-/// the sync with it. Returns Syncthing's exit status.
-pub fn run_foreground() -> Result<std::process::ExitStatus> {
+/// Supervise the managed Syncthing for a service manager (`ferry syncthing run`). The worker's
+/// service and this one are separate processes under separate supervision, so stopping or
+/// restarting the worker never takes the sync with it.
+///
+/// It keeps Syncthing running exactly while [`wanted`] says so: started when iroh has been
+/// down for the fallback period, and stopped through Syncthing's own endpoint (never a kill)
+/// once iroh has been healthy for it. It never returns on its own.
+pub fn run_foreground() -> Result<()> {
     let Some(home) = syncthing_managed_home() else {
         bail!("cannot work out where the managed Syncthing should live on this platform");
     };
@@ -349,25 +401,48 @@ pub fn run_foreground() -> Result<std::process::ExitStatus> {
             );
         }
     }
-    // Two Syncthings on one home fight over its lock and its database. If one was already
-    // started detached (by `ferry syncthing start`, or by a worker before this service
-    // existed), this one waits behind it and takes over only when it is gone.
-    while managed_running() {
-        thread::sleep(Duration::from_secs(10));
+    // Two Syncthings on one home fight over its lock and its database, so this never starts
+    // one while the managed one answers (a detached one from a worker counts).
+    let mut child: Option<Child> = None;
+    loop {
+        let exited = match child.as_mut() {
+            None => true,
+            Some(running) => running.try_wait().ok().flatten().is_some(),
+        };
+        if exited {
+            child = None;
+        }
+        if wanted() {
+            if child.is_none() && !managed_running() {
+                match spawn_serve(&binary, &home) {
+                    Ok(started) => {
+                        let _ = std::fs::write(pidfile(&home), started.id().to_string());
+                        child = Some(started);
+                    }
+                    Err(error) => eprintln!("could not start syncthing: {error}"),
+                }
+            }
+        } else if managed_running()
+            && let Err(error) = ferryman_channel::syncthing_shutdown()
+        {
+            eprintln!("could not stop syncthing: {error:#}");
+        }
+        thread::sleep(SUPERVISE_EVERY);
     }
-    let mut command = Command::new(&binary);
-    serve_args(&mut command, &home);
+}
+
+/// Start the managed Syncthing as a child of this supervisor (not detached), so it is stopped
+/// with it.
+fn spawn_serve(binary: &Path, home: &Path) -> std::io::Result<Child> {
+    let mut command = Command::new(binary);
+    serve_args(&mut command, home);
     command.stdin(Stdio::null());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         command.creation_flags(0x0800_0000);
     }
-    let mut child = command
-        .spawn()
-        .with_context(|| format!("start {}", binary.display()))?;
-    let _ = std::fs::write(pidfile(&home), child.id().to_string());
-    child.wait().context("wait for syncthing")
+    command.spawn()
 }
 
 /// Start Syncthing so that it outlives this process, and say how.
@@ -697,5 +772,23 @@ mod repoint_tests {
         repoint_channel(&attachment, &attachment.join("ferryman"), &syncs).unwrap();
         let bridge = std::fs::read_to_string(attachment.join("bridge.toml")).unwrap();
         assert!(bridge.contains(&format!("communications = \"{}\"", syncs.display())));
+    }
+}
+
+#[cfg(test)]
+mod guard_tests {
+    use super::*;
+
+    #[test]
+    fn a_live_recorded_instance_is_found_and_a_dead_one_is_not() {
+        let dir = tempfile::tempdir().unwrap();
+        // This test process is alive, so its pid stands for the instance on this home.
+        std::fs::write(pidfile(dir.path()), std::process::id().to_string()).unwrap();
+        assert_eq!(recorded_pid_in(dir.path()), Some(std::process::id()));
+        // A pid no process has is not an instance, so a start may proceed.
+        std::fs::write(pidfile(dir.path()), "4000000000").unwrap();
+        assert_eq!(recorded_pid_in(dir.path()), None);
+        std::fs::remove_file(pidfile(dir.path())).unwrap();
+        assert_eq!(recorded_pid_in(dir.path()), None);
     }
 }

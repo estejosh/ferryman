@@ -4600,6 +4600,7 @@ async fn run(cli: Cli) -> Result<()> {
             };
             if fix
                 && ferryman_channel::syncthing_managed_configured()
+                && ferryman_ops::syncthing::wanted()
                 && !ferryman_ops::syncthing::managed_running()
             {
                 match ferryman_ops::syncthing::start() {
@@ -4877,12 +4878,7 @@ async fn run(cli: Cli) -> Result<()> {
                     health.peers.iter().filter(|p| p.connected).count()
                 );
             }
-            ManagedSyncthingAction::Run => {
-                let status = ferryman_ops::syncthing::run_foreground()?;
-                if !status.success() {
-                    bail!("syncthing exited with {status}");
-                }
-            }
+            ManagedSyncthingAction::Run => ferryman_ops::syncthing::run_foreground()?,
             ManagedSyncthingAction::Stop => {
                 ferryman_ops::syncthing::stop()?;
                 println!("asked the managed syncthing to shut down");
@@ -8254,6 +8250,7 @@ async fn accept_invite(code: &str, into: Option<PathBuf>, email: Option<String>)
 /// Best-effort and quiet on success; a person's own Syncthing is never touched.
 fn keep_syncthing_up(report: &impl ferryman_ops::Progress) {
     if !ferryman_channel::syncthing_managed_configured()
+        || !ferryman_ops::syncthing::wanted()
         || ferryman_ops::syncthing::managed_running()
     {
         return;

@@ -51,6 +51,7 @@
 //! [iroh]: https://www.iroh.computer
 
 pub mod config;
+pub mod fallback;
 pub mod health;
 pub mod lane;
 pub mod manifest;

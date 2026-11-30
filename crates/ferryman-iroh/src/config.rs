@@ -68,6 +68,10 @@ pub const DEFAULT_QUIC_PORT: u16 = 443;
 /// the lane says so, when `alert_after_minutes` is unset.
 pub const DEFAULT_ALERT_MINUTES: u64 = 15;
 
+/// Minutes iroh must be down before Syncthing starts as the fallback, and healthy again
+/// before it stops, when `syncthing_fallback_after_minutes` is unset.
+pub const DEFAULT_FALLBACK_MINUTES: u64 = 10;
+
 /// Which relays the lane may use, decided from the configuration alone.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RelayPlan {
@@ -117,6 +121,9 @@ pub struct IrohConfig {
     pub relay_quic_port: u16,
     /// Minutes before a silent peer or an unreachable relay is raised as a warning.
     pub alert_after_minutes: u64,
+    /// Minutes iroh must be unhealthy before Syncthing starts as a fallback, and healthy
+    /// again before it stops (see `fallback`).
+    pub syncthing_fallback_after_minutes: u64,
     /// Days a honoured tombstone is kept before compaction drops it and records how far
     /// back the channel's deletions reach.
     pub tombstone_days: u32,
@@ -148,6 +155,7 @@ impl Default for IrohConfig {
             relay_token_file: None,
             relay_quic_port: DEFAULT_QUIC_PORT,
             alert_after_minutes: DEFAULT_ALERT_MINUTES,
+            syncthing_fallback_after_minutes: DEFAULT_FALLBACK_MINUTES,
             tombstone_days: ferryman_channel::tombstone::DEFAULT_TOMBSTONE_DAYS,
             intermittent_peers: Vec::new(),
             fleet_relays: Vec::new(),
@@ -316,6 +324,18 @@ impl IrohConfig {
                 None => config
                     .notes
                     .push("[iroh] alert_after_minutes is not a positive number".into()),
+            }
+        }
+        if let Some(minutes) = section.get("syncthing_fallback_after_minutes") {
+            match minutes
+                .as_integer()
+                .and_then(|m| u64::try_from(m).ok())
+                .filter(|m| *m > 0)
+            {
+                Some(minutes) => config.syncthing_fallback_after_minutes = minutes,
+                None => config.notes.push(
+                    "[iroh] syncthing_fallback_after_minutes is not a positive number".into(),
+                ),
             }
         }
         if let Some(days) = section.get("tombstone_days") {

@@ -29,6 +29,19 @@ use chrono::{DateTime, Duration, Utc};
 
 use crate::lane::{ERROR_GRACE, PeerStatus, Status};
 
+/// Whether the lane is working, as the Syncthing fallback decides it (see `fallback`):
+/// its status was written within `within` (so a lane that is not running is not healthy),
+/// and either a relay is connected or some peer had a good exchange within `within`.
+#[must_use]
+pub fn exchange_healthy(status: &Status, now: DateTime<Utc>, within: Duration) -> bool {
+    let fresh = status.updated.is_some_and(|at| now - at < within);
+    let recent_sync = status
+        .peers
+        .values()
+        .any(|peer| peer.last_sync.is_some_and(|at| now - at < within));
+    fresh && (status.relay_connected || recent_sync)
+}
+
 /// One finding: a stable key, a short title, and a sentence saying what and since when.
 pub type Finding = (String, String, String);
 

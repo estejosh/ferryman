@@ -558,6 +558,8 @@ pub fn act(facts: &Facts, action: Action) -> Vec<String> {
     let mut done = Vec::new();
     match action {
         Action::Nothing | Action::AlertOnly => {}
+        // Healthy iroh is the transport; Syncthing being down is then the intent, not a fault.
+        Action::StartSyncthing if !crate::syncthing::wanted() => {}
         Action::StartSyncthing => match crate::syncthing::start() {
             Ok(health) => done.push(format!("started Syncthing at {}", health.api_base)),
             Err(error) => done.push(format!("could not start Syncthing: {error:#}")),
