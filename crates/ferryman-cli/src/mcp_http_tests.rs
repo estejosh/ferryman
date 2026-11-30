@@ -134,6 +134,14 @@ fn all_projects_calls_need_a_project_and_keep_the_per_project_checks() {
     );
     let unknown = local.call("ferry_catchup", &json!({ "project": "nope" }));
     assert_eq!(unknown["isError"], true);
+    // No such project at all: say so, and say not to post the work elsewhere.
+    let why = unknown["structuredContent"]["reason"].as_str().unwrap();
+    assert!(why.contains("no project 'nope' in this fleet"), "{why}");
+    assert!(why.contains("ferry_ask_human"), "{why}");
+    // The project exists but this identity has no seat there (gamma over HTTP).
+    let unseated = all(&fleet, true).call("ferry_catchup", &json!({ "project": "gamma" }));
+    let why = unseated["structuredContent"]["reason"].as_str().unwrap();
+    assert!(why.contains("not seated in project 'gamma'"), "{why}");
     // A worker in alpha still cannot create an order; a member in beta can post.
     let worker = local.call(
         "ferry_orders",
