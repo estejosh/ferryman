@@ -435,7 +435,7 @@ impl Drop for Hold {
 }
 
 /// Run a command through the platform shell, waiting for it. True when it succeeded.
-fn shell(command: &str) -> bool {
+pub fn shell(command: &str) -> bool {
     let (program, flag) = if cfg!(windows) {
         ("cmd", "/C")
     } else {

@@ -1,5 +1,5 @@
 {
-  "admin_tools_list": 391,
+  "admin_tools_list": 487,
   "caps": {
     "admin_tools_list": 700,
     "catchup_busy": 1000,
@@ -11,29 +11,30 @@
     "fresh": 760,
     "with_cursor": 844
   },
-  "core_tools_list": 1613,
-  "instructions": 513,
+  "core_tools_list": 1782,
+  "instructions": 588,
   "note": "Estimated tokens at 3.3 characters each. Regenerate with UPDATE_MCP_BUDGET=1 cargo test -p ferryman-cli mcp_budget",
   "tool_definitions": {
     "ferry_ask_human": 224,
+    "ferry_ask_machine": 132,
     "ferry_catchup": 190,
     "ferry_help": 97,
-    "ferry_join": 175,
+    "ferry_join": 212,
     "ferry_orders": 584,
     "ferry_primary": 135,
     "ferry_talk": 208
   },
   "typical_responses": {
-    "ferry_ask_human raise": 50,
+    "ferry_ask_human raise": 49,
     "ferry_ask_human status": 48,
     "ferry_catchup": 784,
-    "ferry_join": 737,
+    "ferry_join": 812,
     "ferry_orders claim": 48,
-    "ferry_orders list": 572,
+    "ferry_orders list": 576,
     "ferry_orders show": 140,
     "ferry_primary status": 74,
     "ferry_talk post": 41,
-    "ferry_talk read": 587,
-    "ferry_talk read flood": 585
+    "ferry_talk read": 591,
+    "ferry_talk read flood": 589
   }
 }

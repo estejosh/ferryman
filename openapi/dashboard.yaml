@@ -1058,6 +1058,11 @@ paths:
       summary: Per-engine acceptance rate and estimated cost, merged into one table
       responses:
         '200': {description: engine stats}
+  /api/register/take:
+    post:
+      summary: An outside system takes a register number (kind, ref, title); null number with pending true when the allocator has not served it yet
+      responses:
+        '200': {description: the number, or pending}
   /api/ledger:
     get:
       summary: Most recent ledger entries, newest first, with integrity flag

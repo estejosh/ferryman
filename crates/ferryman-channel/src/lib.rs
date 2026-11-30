@@ -67,12 +67,16 @@ pub mod quantly;
 pub mod questions;
 pub mod readcache;
 pub mod receipts;
+pub mod recipient;
+pub mod register;
 pub mod release;
 pub mod router;
+pub mod seat;
 pub mod secrets;
 pub mod seed;
 pub mod skills;
 pub mod source;
+pub mod stuck;
 pub mod suggestions;
 pub mod syncscope;
 pub mod tamper;
@@ -1539,6 +1543,8 @@ pub fn issue_order(route: &ProjectRoute, order: &Order) -> Result<PathBuf> {
     if !is_safe_component(&order.id) {
         bail!("order id must be a path-safe identifier")
     }
+    // A seat's charter decides whether it may hand work to another name.
+    seat::check_filing(route, order)?;
     // A master whose git anchor has stopped verifying directs no NEW work (ADR 0022).
     // This is the acquisition case rather than the dramatic one: the repository has
     // moved, the outgoing master's fleet is still running, and the thing that has to
@@ -1571,11 +1577,29 @@ pub fn claim_order(route: &ProjectRoute, order_id: &str, agent: &str) -> Result<
     if !is_safe_component(order_id) {
         bail!("order id must be a path-safe identifier")
     }
+    // A seat's own orders are the seat's: no other name claims them, whatever the caller
+    // (CLI, MCP, a worker's loop). Gated here, where every claim routes through.
+    if let Ok(task) = read_task(route, order_id)
+        && let Some(seat) = seat::held_for_seat(&task.order, task.assignee(), &seat::names(route))
+        && seat != canonical_agent_name(agent)
+    {
+        bail!("{order_id} is {seat}'s order, a seat's; only that seat may claim it")
+    }
+    // An order addressed to someone else is not this agent's to claim, whatever its
+    // own loop believes: a written claim would hold the order (see `Task::holder`) and the
+    // addressee, a head on the same machine, would never see it.
     let claim = Claim {
         order_id: order_id.to_string(),
         agent: agent.to_string(),
         claimed_at: Utc::now(),
     };
+    if let Ok(task) = read_task(route, order_id)
+        && let Some(assignee) = task.assignee()
+        && !addressed_to_in(assignee, agent, &route.agents)
+    {
+        // Not written: the order stays with its addressee, as before.
+        return Ok(claim);
+    }
     let path = agent_task_dir(route, order_id, agent).join(format!("claim.{agent}.json"));
     // Re-claiming keeps the ORIGINAL timestamp: refreshing it would let a latecomer
     // win a race it already lost by simply claiming again.
@@ -2104,6 +2128,25 @@ pub fn addressed_to(assignee: &str, agent: &str) -> bool {
             .any(|part| part.eq_ignore_ascii_case(assignee))
 }
 
+/// [`addressed_to`], knowing who is on the roster, so two identities on one machine stay apart.
+///
+/// An exact name always wins: an order to a name the roster holds is for that identity
+/// alone, even when the name is also a segment of another agent's name (a head called
+/// after the machine it runs on must not be claimed by the worker on that machine). And an
+/// agent whose roster role is `head` is not reached by a machine address: "send it to
+/// <machine>" means the machine's workers.
+#[must_use]
+pub fn addressed_to_in(assignee: &str, agent: &str, roster: &[AgentRoute]) -> bool {
+    if agent.eq_ignore_ascii_case(assignee) {
+        return true;
+    }
+    let named = |name: &str| roster.iter().find(|a| a.name.eq_ignore_ascii_case(name));
+    if named(assignee).is_some() || named(agent).is_some_and(|a| a.role == "head") {
+        return false;
+    }
+    addressed_to(assignee, agent)
+}
+
 pub fn work_for(route: &ProjectRoute, agent: &str) -> Result<Vec<Task>> {
     work_among(route, agent, list_tasks(route)?)
 }
@@ -2114,7 +2157,10 @@ pub fn work_for(route: &ProjectRoute, agent: &str) -> Result<Vec<Task>> {
 /// it writes whether or not it may work, and for the work itself. Reading every task
 /// directory twice to answer both would double the cost of a pass for nothing.
 pub fn work_among(route: &ProjectRoute, agent: &str, tasks: Vec<Task>) -> Result<Vec<Task>> {
+    let roster = &route.agents;
     let mut out = Vec::new();
+    let seats = seat::names(route);
+    let me = canonical_agent_name(agent);
     for task in tasks {
         // The same trust boundary the loop enforces before it acts. This was missing
         // here, and the gap had a name: `ferry agent run --dry-run` printed
@@ -2136,10 +2182,18 @@ pub fn work_among(route: &ProjectRoute, agent: &str, tasks: Vec<Task>) -> Result
         }
         match task.state() {
             TaskState::Open | TaskState::Offered { .. } => {
-                if task
-                    .assignee()
-                    .is_none_or(|assignee| addressed_to(assignee, agent))
-                {
+                // A seat's own orders (addressed to it, or filed by it unaddressed) are
+                // offered to that seat alone, and a seat is offered nothing else.
+                let eligible = match seat::held_for_seat(&task.order, task.assignee(), &seats) {
+                    Some(seat) => seat == me,
+                    None => {
+                        !seats.contains(&me)
+                            && task
+                                .assignee()
+                                .is_none_or(|assignee| addressed_to_in(assignee, agent, roster))
+                    }
+                };
+                if eligible {
                     out.push(task);
                 }
             }
@@ -4098,7 +4152,26 @@ pub fn discover_attachment(start: &Path) -> Option<PathBuf> {
         }
         current = directory.parent();
     }
-    None
+    // A linked worktree is not under the main checkout's folder, and `.ferryman` is
+    // gitignored so it is not in the worktree either. The channel is the main checkout's.
+    let common = git_common_dir(start)?;
+    let candidate = common.parent()?.join(".ferryman");
+    candidate.join("bridge.toml").is_file().then_some(candidate)
+}
+
+/// The repository's common git directory (`.git` of the main checkout), when `start` is in
+/// a git repository. Linked worktrees all report the same one.
+fn git_common_dir(start: &Path) -> Option<PathBuf> {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(start)
+        .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
+        .output()
+        .ok()?;
+    output
+        .status
+        .success()
+        .then(|| PathBuf::from(String::from_utf8_lossy(&output.stdout).trim()))
 }
 
 /// Read the route an attachment describes.
@@ -5761,6 +5834,71 @@ fn folder_device_ids(folder_id: &str) -> Result<Vec<String>> {
         }
     }
     Ok(ids)
+}
+
+/// A folder in Syncthing's config: its id, path, and the devices it is shared with (this
+/// machine excluded).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncthingFolder {
+    pub id: String,
+    pub path: String,
+    pub devices: Vec<String>,
+}
+
+/// Every folder Syncthing has configured. Empty when Syncthing cannot be reached.
+pub fn syncthing_folders() -> Result<Vec<SyncthingFolder>> {
+    let Some(key) = syncthing_api_key() else {
+        return Ok(Vec::new());
+    };
+    let base = syncthing_api_base();
+    let me = syncthing_get(&base, "/rest/system/status", &key)?
+        .and_then(|s| s.get("myID").and_then(Value::as_str).map(str::to_string));
+    let Some(config) = syncthing_get(&base, "/rest/config", &key)? else {
+        return Ok(Vec::new());
+    };
+    let text = |v: &Value, k: &str| {
+        v.get(k)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string()
+    };
+    Ok(config
+        .get("folders")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(|folder| SyncthingFolder {
+            id: text(folder, "id"),
+            path: text(folder, "path"),
+            devices: folder
+                .get("devices")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .map(|d| text(d, "deviceID"))
+                .filter(|id| Some(id) != me.as_ref())
+                .collect(),
+        })
+        .collect())
+}
+
+/// Stop sharing the folder `folder_id` (at `path`) with `retired`, keeping every other
+/// device it is shared with.
+pub fn syncthing_unshare_folder_id(
+    folder_id: &str,
+    path: &Path,
+    retired: &[String],
+) -> Result<SyncthingSetup> {
+    let remaining: Vec<String> = folder_device_ids(folder_id)?
+        .into_iter()
+        .filter(|id| !retired.contains(id))
+        .collect();
+    register_folder(
+        folder_id,
+        path,
+        &format!("{folder_id} ferryman channel"),
+        &peers_for_ids(&remaining)?,
+    )
 }
 
 /// Resolve device ids to peers, keeping the names Syncthing already knows and
@@ -9553,6 +9691,54 @@ mod serverless_tests {
         assert_eq!(found, workspace.join(".ferryman"));
     }
 
+    /// What went wrong: `ferry work hand-in` run from a worktree found no channel, because a
+    /// linked worktree has no `.ferryman` of its own. The main checkout's channel is the one.
+    #[test]
+    fn a_linked_worktree_finds_the_channel_of_its_main_checkout() {
+        let (temp, workspace) = attached();
+        let git = |dir: &Path, args: &[&str]| {
+            let ok = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(args)
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok, "git {args:?} in {}", dir.display());
+        };
+        git(&workspace, &["init", "-q"]);
+        git(
+            &workspace,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "init",
+            ],
+        );
+        let worktree = temp.path().join("wt");
+        git(
+            &workspace,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "wt-branch",
+                worktree.to_str().unwrap(),
+            ],
+        );
+        assert_eq!(
+            discover_attachment(&worktree),
+            Some(workspace.join(".ferryman"))
+        );
+    }
+
     #[test]
     fn no_channel_anywhere_above_is_reported_plainly() {
         let temp = tempfile::tempdir().unwrap();
@@ -10487,6 +10673,61 @@ mod work_over_files_tests {
         // Stale stays display-only: still held, not up for grabs.
         assert!(work_for(&route, "wisp").unwrap().is_empty());
         assert_eq!(work_for(&route, "fang").unwrap().len(), 1);
+    }
+
+    /// A head and a worker share a machine. Orders to the head, by name or by a machine
+    /// address, must never reach the worker's claim loop, and the worker must not be able
+    /// to claim them even by hand.
+    #[test]
+    fn an_order_to_the_head_is_invisible_to_the_worker_on_the_same_machine() {
+        let (_t, mut route, mut ids) = signed_channel();
+        let mut add = |name: &str, role: &str| {
+            let id = AgentIdentity::load_or_create(name, &route.attachment).unwrap();
+            route.agents.push(AgentRoute {
+                name: name.into(),
+                role: role.into(),
+                capabilities: Vec::new(),
+                public_key: Some(id.public_key_hex()),
+                encryption_key: None,
+            });
+            ids.insert(name.into(), id);
+        };
+        // The head is named after its machine, which is a segment of the worker's name.
+        add("alpha", "head");
+        add("worker-alpha", "worker");
+        add("beta-head", "head");
+        add("worker-beta", "worker");
+        assert_ne!(
+            ids["alpha"].public_key_hex(),
+            ids["worker-alpha"].public_key_hex()
+        );
+
+        issue_order(
+            &route,
+            &signed(&ids, order("to-head", Some("alpha"), false)),
+        )
+        .unwrap();
+        assert!(work_for(&route, "worker-alpha").unwrap().is_empty());
+        assert_eq!(work_for(&route, "alpha").unwrap().len(), 1);
+        claim_order(&route, "to-head", "worker-alpha").unwrap();
+        assert_eq!(
+            read_task(&route, "to-head").unwrap().holder(),
+            Some("alpha")
+        );
+        claim_order(&route, "to-head", "alpha").unwrap();
+        assert_eq!(
+            read_task(&route, "to-head").unwrap().holder(),
+            Some("alpha")
+        );
+
+        // A machine address reaches the machine's workers, not its head.
+        issue_order(
+            &route,
+            &signed(&ids, order("to-machine", Some("beta"), false)),
+        )
+        .unwrap();
+        assert!(work_for(&route, "beta-head").unwrap().is_empty());
+        assert_eq!(work_for(&route, "worker-beta").unwrap().len(), 1);
     }
 
     #[test]

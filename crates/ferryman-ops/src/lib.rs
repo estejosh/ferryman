@@ -17,19 +17,23 @@
 
 pub mod adversary;
 pub mod agent;
+pub mod askmachine;
 pub mod attach;
 pub mod buildgate;
 pub mod console;
 pub mod digest;
+pub mod directives;
 pub mod doctor;
 pub mod enable;
 pub mod engines;
 pub mod eval;
+pub mod find;
 pub mod fleet;
 pub mod fleethome;
 pub mod governor;
 pub mod gpu;
 pub mod grade;
+pub mod health;
 pub mod heavy;
 pub mod identity;
 pub mod improve;
@@ -54,6 +58,7 @@ pub mod suggest;
 pub mod syncthing;
 pub mod telemetry;
 pub mod watchdog;
+pub mod why_slow;
 
 /// Where a long-running operation reports what it is doing.
 ///

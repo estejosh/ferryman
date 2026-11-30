@@ -67,6 +67,26 @@ folder layout changes are applied only from a master-signed fleet order (`ferry 
 order migrate`), never on anyone else's say-so. No MCP tool changes the layout: a tool or
 action that tries is refused with that explanation.
 
+## What changed since you last looked
+
+The connector tells every session to call `ferry_join` (or `ferry_catchup` once joined) at the
+start of every turn. Each of those replies puts a `digest` first in its data, and says so at
+the start of its line: `Since you last looked (reviews 1, orders 2)`. The digest holds what
+is addressed to this seat since its last join or catch-up:
+
+- `directives`: sections of the operator's directives file newer than the last version this
+  seat saw. The file is named by the `FERRYMAN_DIRECTIVES` environment variable; each
+  `### Version N ...` heading is one section. Unset means no directives feed the digest.
+- `reviews`: reviews of orders this seat holds or made (accepted or sent back, with notes).
+- `orders`: orders given to this seat since its last look.
+- `messages`: messages to this seat from other agents.
+
+Nothing is added when nothing changed. Each change is shown once: the first look only
+records the baseline. The last look is kept on this machine (under the machine state
+directory, `digest/`), never in the channel. Entries are capped at five per kind.
+`ferry_join` with no project (the all-projects form) does not carry a digest: join each
+project on its own to see one.
+
 ## Connect claude.ai
 
 `ferry mcp serve --http` serves MCP over Streamable HTTP (protocol 2025-06-18, one `/mcp`
@@ -119,6 +139,7 @@ little in all-projects mode):
 | `ferry_catchup` | a short digest with the brief inline; pass the returned cursor to get only what changed |
 | `ferry_orders` | `list` (`scope` mine, claimable, open or all; default open), `show`, `claim`, `progress`, `submit`, `review`, `create` |
 | `ferry_talk` | read new messages, post to an agent |
+| `ferry_ask_machine` | `machine`, `question`: a read-only question to another machine's worker (below) |
 | `ferry_primary` | status, standby, takeover, release |
 | `ferry_ask_human` | raise a question for you, check the answer |
 
@@ -134,6 +155,25 @@ reviewed.
 Optional groups: `--tools admin` adds `ferry_get`, `ferry_search`, `ferry_status` and
 `ferry_update`; `--tools legacy` keeps the older read-only tools. `--read-only` serves
 only those.
+
+## Asking another machine
+
+`ferry_ask_machine(machine, question)` lets an agent that reaches one machine ask another
+without a person relaying. `machine` is an agent name on the channel, or part of one that
+matches exactly one agent. The question is signed and sent through the channel; the addressed
+worker answers it between passes with no model, and the call returns the answer or says why
+not within 30 seconds. Three questions exist, all read-only; anything else is refused before it is sent:
+
+- `where <name>`: Ferryman's own map of the project, then a bounded search (3 levels, 5000
+  entries) of the root for a folder of that name.
+- `repo <name>`: whether the repository exists on the forge, asked with a read token. Set it
+  in the root's `ferry.toml`: `[forge]` `api_url` (the forge's `/api/v1` address), `owner`, and
+  `token_env` (the *name* of the environment variable that holds the token; never the token).
+- `doing`: what the worker holds, its engines, and the last 20 lines of its log.
+
+Every line of an answer passes the same secret guard as messages; a line that looks like a
+secret is withheld. Only a signed member of the channel is answered. A worker in the middle of
+an order answers when the order ends, so a busy machine can time out; the question stays queued.
 
 ## What an agent may do
 

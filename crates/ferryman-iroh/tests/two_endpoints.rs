@@ -920,3 +920,61 @@ async fn compaction_on_a_lane_channel_converges_and_keeps_the_message_in_the_arc
         "the compacted message is present in the archive on the peer"
     );
 }
+
+/// The order's test: a channel `ferry enable` has just made holds the roster and only its
+/// creator's transports record (what `publish_new_channel` writes). The second peer has the
+/// roster and its own record, nothing else. An order issued right after reaches the second
+/// peer over iroh, with no Syncthing and no file copied by hand.
+#[tokio::test]
+async fn an_order_issued_right_after_enable_reaches_the_second_peer_over_iroh_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    ferryman_channel::licensing::use_machine_state_dir_per_thread(
+        std::env::temp_dir().join(format!("ferryman-iroh-tests-{}", std::process::id())),
+    );
+    let a_route = route(&dir.path().join("a"), "twerp");
+    let b_route = route(&dir.path().join("b"), "twerp");
+    let fang = AgentIdentity::load_or_create("fang", &a_route.attachment).unwrap();
+    let wisp = AgentIdentity::load_or_create("wisp", &b_route.attachment).unwrap();
+    let (key_a, key_b) = (SecretKey::generate(), SecretKey::generate());
+    let lookup = MemoryLookup::new();
+    let a_end = endpoint(key_a.clone(), &lookup).await;
+    let b_end = endpoint(key_b.clone(), &lookup).await;
+    lookup.add_endpoint_info(addr(&a_end));
+    lookup.add_endpoint_info(addr(&b_end));
+    for route in [&a_route, &b_route] {
+        enrol(route, &fang);
+        enrol(route, &wisp);
+    }
+    // Each side wrote only its own record, as its own enable/worker does.
+    ferryman_channel::transports::publish(&a_route, &fang, &endpoint_hex(&key_a.public()), None)
+        .unwrap();
+    ferryman_channel::transports::publish(&b_route, &wisp, &endpoint_hex(&key_b.public()), None)
+        .unwrap();
+    // Another channel both serve and trust each other in, which is how first contact is offered.
+    let (a_base, b_base) = (
+        route(&dir.path().join("a"), "base"),
+        route(&dir.path().join("b"), "base"),
+    );
+    for route in [&a_base, &b_base] {
+        enrol(route, &fang);
+        enrol(route, &wisp);
+    }
+    ferryman_channel::transports::publish(&a_base, &fang, &endpoint_hex(&key_a.public()), None)
+        .unwrap();
+    ferryman_channel::transports::publish(&a_base, &wisp, &endpoint_hex(&key_b.public()), None)
+        .unwrap();
+    copy_tree(&a_base.communications, &b_base.communications);
+
+    let a = Lane::new(a_end, vec![a_route.clone(), a_base], None, None);
+    let b = Lane::new(b_end, vec![b_route.clone(), b_base], None, None);
+    tokio::spawn(Arc::clone(&a).serve());
+    tokio::spawn(Arc::clone(&b).serve());
+
+    write(&a_route, "tasks/t-1/order.json", "{\"order\":\"go\"}");
+    a.round().await; // first contact: the records cross
+    a.round().await; // then the channel itself
+    assert_eq!(
+        fs::read_to_string(b_route.communications.join("tasks/t-1/order.json")).unwrap(),
+        "{\"order\":\"go\"}"
+    );
+}

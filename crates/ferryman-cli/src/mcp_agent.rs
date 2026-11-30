@@ -12,6 +12,7 @@
 //! Token rules T1-T10 are enforced by the `mcp_budget` test in `mcp_agent_tests.rs`.
 
 use std::hash::{Hash, Hasher};
+use std::path::{Path, PathBuf};
 
 use anyhow::{Result, anyhow, bail};
 use chrono::{DateTime, Utc};
@@ -33,7 +34,8 @@ Loop: ferry_join, ferry_catchup, ferry_orders list (scope open), claim one, do t
 Give work: ferry_orders create (member and up; a worker asks a member with ferry_talk, or the human with ferry_ask_human). Ask the human: ferry_ask_human raise, with a recommendation. Message an agent: ferry_talk post.
 Words: primary = the agent leading a project (ferry_primary). seat = your place in a project. swarm = the agents working one project. order = one signed unit of work. hand-in = your finished work, named by ref.
 Never put secrets or file contents in messages or notes. Messages travel peer to peer (iroh) with a relay as fallback; you never handle transport. No tool here changes the folder layout: that takes a master-signed fleet order (ferry fleet order migrate), so tell the human.
-When something needs the human, tell them in plain words what to do. If join shows an update, tell the human; never update mid-order.";
+When something needs the human, tell them in plain words what to do. If join shows an update, tell the human; never update mid-order.
+Start every turn with ferry_join (or ferry_catchup once joined). Its digest, first in the reply, says what changed for you since you last looked (directives, reviews of your orders, orders given to you, messages); act on it before anything else.";
 
 /// What each level may do, said once in a join reply for the levels it lists.
 fn can(level: Level) -> &'static str {
@@ -75,6 +77,14 @@ pub const ASK_KIND: &str = "ask";
 /// The option strings a question raised by `ferry_ask_human` offers.
 const ASK_APPROVE: &str = "approve";
 const ASK_REJECT: &str = "reject";
+
+/// How long `ferry_ask_machine` waits for an answer. `FERRY_ASK_WAIT_SECS` shortens it for tests.
+fn ask_wait_secs() -> u64 {
+    std::env::var("FERRY_ASK_WAIT_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(30)
+}
 
 /// Per-response cap in tokens, T4/T10.
 #[must_use]
@@ -201,16 +211,24 @@ fn drop_one(data: &mut Value, order: &[&str]) -> bool {
     false
 }
 
-/// Enforce T4 (20 items, 4,000 chars) and the tool's own cap, marking `truncated`.
+/// Enforce T4 (20 items, 4,000 chars) and the tool's own cap. What is cut is counted in
+/// `left_out`, so a reply never trims silently.
 fn fit(reply: &mut Reply, tool: &str, order: &[&str]) {
-    let mut truncated = false;
+    // `ferry_join` pages its own list by characters (with `hidden` and `next`), so every
+    // project is listed when it fits and nothing is cut here.
+    let max_items = if tool == "ferry_join" {
+        usize::MAX
+    } else {
+        MAX_ITEMS
+    };
+    let mut left_out = 0;
     if let Some(map) = reply.data.as_object_mut() {
         for value in map.values_mut() {
             if let Value::Array(items) = value
-                && items.len() > MAX_ITEMS
+                && items.len() > max_items
             {
-                items.truncate(MAX_ITEMS);
-                truncated = true;
+                left_out += items.len() - max_items;
+                items.truncate(max_items);
             }
         }
     }
@@ -221,10 +239,14 @@ fn fit(reply: &mut Reply, tool: &str, order: &[&str]) {
         if !drop_one(&mut reply.data, order) {
             break;
         }
-        truncated = true;
+        left_out += 1;
     }
-    if truncated && let Some(map) = reply.data.as_object_mut() {
+    if left_out > 0
+        && let Some(map) = reply.data.as_object_mut()
+    {
         map.insert("truncated".into(), json!(true));
+        // How many were cut. Where a list pages, its `next` says how to see the rest.
+        map.insert("left_out".into(), json!(left_out));
     }
 }
 
@@ -334,7 +356,7 @@ fn tool(name: &str, description: &str, input: &Value, output: &[&str]) -> Value 
     })
 }
 
-/// The seven core tools, sorted by name. Every argument is explained where it is declared.
+/// The eight core tools, sorted by name. Every argument is explained where it is declared.
 #[must_use]
 pub fn core_tools() -> Vec<Value> {
     let text = |what: &str| json!({ "type": "string", "description": what });
@@ -349,6 +371,14 @@ pub fn core_tools() -> Vec<Value> {
                 "reasoning":text("why, at most 1200 characters"),
                 "id":text("an ask id from raise, for status")},"required":["action"]}),
             &["id", "state", "note", "asks"],
+        ),
+        tool(
+            "ferry_ask_machine",
+            "Ask another machine's worker a read-only question (no model, 30s).",
+            &json!({"type":"object","properties":{
+                "machine":text("machine or its agent, from join's alive list"),
+                "question":text("where <name> | repo <name> | doing")},"required":["machine","question"]}),
+            &["machine", "answer"],
         ),
         tool(
             "ferry_catchup",
@@ -378,7 +408,8 @@ pub fn core_tools() -> Vec<Value> {
             "ferry_join",
             "Start here. Returns your name, level, your seats (projects, with what each is about), who leads and, on the first call, the guide. More than fit: call again with since = next.",
             &json!({"type":"object","properties":{
-                "since":text("the next cursor from the last join, for the next page of projects")}}),
+                "since":text("the next cursor from the last join, for the next page of projects"),
+                "directives_seen":{"type":"integer","description":"directives version last read; join says what changed"}}}),
             &[
                 "agent",
                 "level",
@@ -388,6 +419,7 @@ pub fn core_tools() -> Vec<Value> {
                 "mine_open",
                 "queue",
                 "update",
+                "directives",
                 "how",
                 "projects",
                 "total",
@@ -458,6 +490,12 @@ pub fn admin_tools() -> Vec<Value> {
             "Search the channel's memory, ledger, learnings and results. Paged.",
             &json!({"type":"object","properties":{"query":text("words to look for"),"since":text("the next cursor from the last search")},"required":["query"]}),
             &["hits", "next"],
+        ),
+        tool(
+            "ferry_find",
+            "Fast search over the ferry root for a file name or text; skips build folders.",
+            &json!({"type":"object","properties":{"text":text("name part or text")},"required":["text"]}),
+            &["hits", "stopped_early"],
         ),
         tool(
             "ferry_status",
@@ -837,6 +875,46 @@ fn message_text(message: &Message) -> String {
     }
 }
 
+/// The operator's directives file, from `FERRYMAN_DIRECTIVES`. Unset means no directives
+/// feed the digest: nothing about any fleet is named in code.
+fn directive_file() -> Option<PathBuf> {
+    std::env::var_os("FERRYMAN_DIRECTIVES").map(PathBuf::from)
+}
+
+/// `(version, heading)` for each `### Version N ...` section of a directives file, newest
+/// first as written. Missing or unreadable means none.
+fn directive_sections(path: Option<&Path>) -> Vec<(u64, String)> {
+    let Some(text) = path.and_then(|p| std::fs::read_to_string(p).ok()) else {
+        return Vec::new();
+    };
+    text.lines()
+        .filter_map(|line| {
+            let rest = line.strip_prefix("### Version ")?;
+            let number: String = rest.chars().take_while(char::is_ascii_digit).collect();
+            Some((number.parse().ok()?, short(rest, 120)))
+        })
+        .collect()
+}
+
+/// Where a seat's last look is kept: on this machine, never in the channel.
+fn digest_path(project: &str, me: &str) -> Option<PathBuf> {
+    let name: String = format!("{project}-{me}")
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    Some(
+        ferryman_channel::licensing::machine_state_dir()?
+            .join("digest")
+            .join(format!("{name}.json")),
+    )
+}
+
 fn age_s(at: DateTime<Utc>) -> i64 {
     (Utc::now() - at).num_seconds().max(0)
 }
@@ -1022,15 +1100,17 @@ impl Agent {
             }
         }
         match name {
-            "ferry_join" => self.join(args),
+            "ferry_join" => self.with_digest(self.join(args)),
             "ferry_help" => self.help(),
-            "ferry_catchup" => self.catchup(args),
+            "ferry_catchup" => self.with_digest(self.catchup(args)),
             "ferry_orders" => self.orders(args),
             "ferry_talk" => self.talk(args),
             "ferry_primary" => self.primary(args),
             "ferry_ask_human" => self.ask_human(args),
+            "ferry_ask_machine" => self.ask_machine(args),
             "ferry_get" if self.admin => self.get(args),
             "ferry_search" if self.admin => self.search(args),
+            "ferry_find" if self.admin => self.find(args),
             "ferry_status" if self.admin => self.status(),
             "ferry_update" if self.admin => self.update(args),
             other => Err(bad(format!("unknown tool: {other}"))),
@@ -1303,8 +1383,15 @@ impl Agent {
             "queue": { "snifrig": ferryman_ops::heavy::snifrig_on_path().is_some() },
             "next": "ferry_catchup",
         });
+        if let Some(charter) = ferryman_channel::seat::charter(&route, &self.me) {
+            data["charter"] = json!(charter.text);
+            data["may_assign"] = json!(charter.may_assign);
+        }
         if let Some(update) = self.update_field(&route) {
             data["update"] = update;
+        }
+        if let Some(d) = self.directives_field(_args) {
+            data["directives"] = d;
         }
         if !self.guided.swap(true, std::sync::atomic::Ordering::Relaxed) {
             data["guide"] = json!(INSTRUCTIONS);
@@ -1322,6 +1409,47 @@ impl Agent {
             ),
             data,
         ))
+    }
+
+    /// The operator's directives version and, when this session's last-seen version is
+    /// older, what changed since (short form). The last-seen version is `directives_seen`
+    /// from the call, else what this agent recorded in its presence; joining records the
+    /// current version there, so the head can see who is behind.
+    fn directives_field(&self, args: &Value) -> Option<Value> {
+        let root = ferryman_channel::ferry::find_root()?;
+        let route = self.route();
+        let seen = args
+            .get("directives_seen")
+            .and_then(Value::as_u64)
+            .and_then(|n| u32::try_from(n).ok())
+            .or_else(|| ferryman_channel::receipts::directives_seen(&route, &self.me));
+        let s = ferryman_ops::directives::since_for(&root, seen.unwrap_or(u32::MAX))?;
+        let current = s.current?;
+        if let Ok(identity) = self.identity() {
+            let _ = ferryman_channel::receipts::record_directives_seen(
+                &route,
+                &identity,
+                current,
+                Utc::now(),
+            );
+        }
+        let mut out = json!({ "version": current, "seen": seen });
+        if seen.is_none() {
+            out["note"] = json!(
+                "last-seen version unknown: read the directives once, then pass directives_seen on ferry_join"
+            );
+        } else if !s.entries.is_empty() {
+            out["since"] = json!(ferryman_ops::directives::short(&s));
+            out["knowledge"] = json!(
+                s.knowledge
+                    .iter()
+                    .take(5)
+                    .map(|l| short(l, 160))
+                    .collect::<Vec<_>>()
+            );
+            out["more"] = json!("`ferry directives since <seen>` prints the full entries");
+        }
+        Some(out)
     }
 
     fn help(&self) -> Result<Reply> {
@@ -1356,7 +1484,7 @@ impl Agent {
                 let age = age_s(p.seen_at);
                 (
                     age,
-                    json!({ "name": p.agent, "doing": doing, "age_s": age }),
+                    json!({ "name": p.agent, "doing": doing, "age_s": age, "directives": p.directives_seen }),
                 )
             })
             .collect();
@@ -1366,11 +1494,128 @@ impl Agent {
 
     fn is_mine(&self, task: &Task) -> bool {
         task.holder().is_some_and(|h| is_me(h, &self.me))
+            // A seat's own unaddressed order (a report) is kept for it alone.
+            || (task.order.assigned_to.is_none()
+                && is_me(&task.order.issued_by, &self.me)
+                && ferryman_channel::seat::is_seat(&self.route, &self.me))
             || task
                 .order
                 .assigned_to
                 .as_deref()
                 .is_some_and(|a| ferryman_channel::addressed_to(a, &self.me))
+    }
+
+    // -- digest: what changed for this seat since it last looked ------------------------
+
+    /// Puts the digest first in a join or catch-up reply, and says so in the line. Nothing
+    /// is added when nothing changed.
+    fn with_digest(&self, reply: Result<Reply>) -> Result<Reply> {
+        let mut reply = reply?;
+        if !self.seated() {
+            return Ok(reply);
+        }
+        if let Some((line, digest)) = self.digest() {
+            reply.text = format!("{line}. {}", reply.text);
+            reply.data["digest"] = digest;
+        }
+        Ok(reply)
+    }
+
+    /// Everything addressed to this seat since its last look: directive sections newer than
+    /// it last saw, reviews of orders it holds or made, orders given to it, and messages to
+    /// it. Recorded as seen when returned, so each change is shown once. The first look only
+    /// sets the baseline (nothing is old yet).
+    fn digest(&self) -> Option<(String, Value)> {
+        let route = self.route();
+        let path = digest_path(&route.project_id, &self.me)?;
+        let now = Utc::now();
+        let directives = directive_sections(directive_file().as_deref());
+        let latest = directives.iter().map(|(n, _)| *n).max().unwrap_or(0);
+        let seen: Option<Value> = std::fs::read(&path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+        let since = seen
+            .as_ref()
+            .and_then(|v| v["at"].as_str()?.parse::<DateTime<Utc>>().ok());
+        let seen_directive = seen
+            .as_ref()
+            .and_then(|v| v["directives"].as_u64())
+            .unwrap_or(latest);
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(
+            &path,
+            json!({ "at": now.to_rfc3339(), "directives": latest }).to_string(),
+        );
+        let since = since?;
+
+        let mut reviews = Vec::new();
+        let mut orders = Vec::new();
+        for task in ferryman_channel::list_tasks(&route).unwrap_or_default() {
+            if self.is_mine(&task) {
+                for review in task.reviews.iter().filter(|r| r.reviewed_at > since) {
+                    reviews.push(json!({
+                        "order": task.order.id,
+                        "verdict": if review.accepted { "accepted" } else { "changes" },
+                        "by": review.reviewer,
+                        "notes": review.notes.as_deref().map(|n| short(n, 160)),
+                    }));
+                }
+            }
+            let given = task
+                .order
+                .assigned_to
+                .as_deref()
+                .is_some_and(|a| ferryman_channel::addressed_to(a, &self.me));
+            if given && task.order.created_at > since {
+                orders
+                    .push(json!({ "order": task.order.id, "title": title_of(&task, TITLE_CHARS) }));
+            }
+        }
+        let messages: Vec<Value> = ferryman_channel::list_messages(&route)
+            .unwrap_or_default()
+            .iter()
+            .filter(|m| {
+                m.created_at > since
+                    && !is_me(&m.sender, &self.me)
+                    && ferryman_channel::addressed_to(&m.recipient, &self.me)
+            })
+            .map(|m| json!({ "from": m.sender, "text": short(&message_text(m), 160) }))
+            .collect();
+        let new_directives: Vec<Value> = directives
+            .iter()
+            .filter(|(n, _)| *n > seen_directive)
+            .map(|(n, what)| json!({ "version": n, "what": what }))
+            .collect();
+
+        let (counts, parts): (Vec<usize>, Vec<&str>) = (
+            vec![
+                new_directives.len(),
+                reviews.len(),
+                orders.len(),
+                messages.len(),
+            ],
+            vec!["directive versions", "reviews", "orders", "messages"],
+        );
+        let total: usize = counts.iter().sum();
+        if total == 0 {
+            return None;
+        }
+        let said: Vec<String> = counts
+            .iter()
+            .zip(&parts)
+            .filter(|(n, _)| **n > 0)
+            .map(|(n, p)| format!("{p} {n}"))
+            .collect();
+        let line = format!("Since you last looked ({})", said.join(", "));
+        let digest = json!({
+            "directives": { "latest": latest, "new": new_directives.into_iter().take(5).collect::<Vec<_>>() },
+            "reviews": reviews.into_iter().take(5).collect::<Vec<_>>(),
+            "orders": orders.into_iter().take(5).collect::<Vec<_>>(),
+            "messages": messages.into_iter().take(5).collect::<Vec<_>>(),
+        });
+        Some((line, digest))
     }
 
     // -- catchup ----------------------------------------------------------------------
@@ -1908,7 +2153,7 @@ impl Agent {
                 "task is at most 3000 characters; put the long brief in the work repo and name the file",
             ));
         }
-        let to = match arg_str(args, "to") {
+        let recipient = match arg_str(args, "to") {
             None => None,
             Some(who) if matches!(who.to_ascii_lowercase().as_str(), "open" | "anyone" | "all") => {
                 None
@@ -1919,19 +2164,14 @@ impl Agent {
                         "to is an agent or machine name: letters, digits, '.', '-' and '_'",
                     ));
                 }
-                let known = self
-                    .route()
-                    .agents
-                    .iter()
-                    .any(|a| ferryman_channel::addressed_to(who, &a.name));
-                if !known {
-                    return Err(bad(format!(
-                        "nobody called '{who}' is on this project. ferry_join shows who is alive; leave to out for an order open to anyone"
-                    )));
-                }
-                Some(who.to_ascii_lowercase())
+                Some(
+                    ferryman_channel::recipient::resolve(route, who, Utc::now()).map_err(|e| {
+                        bad(format!("{e}. leave to out for an order open to anyone"))
+                    })?,
+                )
             }
         };
+        let to = recipient.as_ref().map(|r| r.agent.clone());
         let kind = match arg_str(args, "kind") {
             Some(kind) => Some(
                 serde_json::from_value::<ferryman_channel::work::WorkKind>(json!(
@@ -2012,8 +2252,17 @@ impl Agent {
         Ok(Reply::new(
             format!(
                 "created {id}, {}",
-                match &to {
-                    Some(who) => format!("addressed to {who}"),
+                match &recipient {
+                    Some(r) => match &r.machine {
+                        Some(machine) => format!(
+                            "addressed to {}, the worker serving this project on {machine}",
+                            r.agent
+                        ),
+                        None => format!("addressed to {}", r.agent),
+                    },
+                    None if ferryman_channel::seat::is_seat(route, &self.me) => {
+                        "kept for this seat (add `to` to hand it to a worker)".to_string()
+                    }
                     None => "open to anyone".to_string(),
                 }
             ),
@@ -2073,12 +2322,23 @@ impl Agent {
         to: &str,
         text: &str,
     ) -> Result<String> {
+        self.send_kind(route, identity, to, "text/plain", json!({ "text": text }))
+    }
+
+    fn send_kind(
+        &self,
+        route: &ProjectRoute,
+        identity: &AgentIdentity,
+        to: &str,
+        kind: &str,
+        payload: Value,
+    ) -> Result<String> {
         let mut message = Message::new(
             route.project_id.clone(),
             self.me.clone(),
             to,
-            "text/plain",
-            json!({ "text": text }),
+            kind,
+            payload,
             false,
             None,
         );
@@ -2125,6 +2385,93 @@ impl Agent {
                 Ok(Reply::new(format!("sent to {to}"), json!({ "id": id })))
             }
             other => Err(bad(format!("unknown action '{other}'"))),
+        }
+    }
+
+    /// The agent a `machine` argument means: an exact name, else the one agent whose name
+    /// holds it.
+    fn machine_agent(route: &ProjectRoute, me: &str, machine: &str) -> Result<String> {
+        let machine = machine.to_ascii_lowercase();
+        let others: Vec<&str> = route
+            .agents
+            .iter()
+            .filter(|a| a.role != "bridge" && !a.name.contains("telegram") && !is_me(&a.name, me))
+            .map(|a| a.name.as_str())
+            .collect();
+        if let Some(exact) = others.iter().find(|n| n.eq_ignore_ascii_case(&machine)) {
+            return Ok((*exact).to_string());
+        }
+        let hits: Vec<&&str> = others
+            .iter()
+            .filter(|n| n.to_ascii_lowercase().contains(&machine))
+            .collect();
+        match hits.as_slice() {
+            [one] => Ok((**one).to_string()),
+            [] => Err(bad(format!("no agent on this channel matches '{machine}'"))),
+            many => Err(bad(format!(
+                "'{machine}' matches {}; name one of them",
+                many.iter().map(|n| **n).collect::<Vec<_>>().join(", ")
+            ))),
+        }
+    }
+
+    /// Send a typed read-only question and wait up to 30 seconds for the worker's answer.
+    fn ask_machine(&self, args: &Value) -> Result<Reply> {
+        self.require_work("ask a machine")?;
+        let route = self.route();
+        let question = need(args, "question", "ferry_ask_machine")?;
+        ferryman_ops::askmachine::parse(question).map_err(|e| bad(e.to_string()))?;
+        let to = Self::machine_agent(
+            &route,
+            &self.me,
+            need(args, "machine", "ferry_ask_machine")?,
+        )?;
+        let identity = self.identity()?;
+        let id = self.send_kind(
+            &route,
+            &identity,
+            &to,
+            ferryman_ops::askmachine::ASK,
+            json!({ "q": question }),
+        )?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(ask_wait_secs());
+        loop {
+            let found = ferryman_channel::list_messages(&route)?
+                .into_iter()
+                .find(|m| {
+                    m.payload_reference == ferryman_ops::askmachine::ANSWER
+                        && m.recipient.eq_ignore_ascii_case(&self.me)
+                        && m.sender.eq_ignore_ascii_case(&to)
+                        && m.payload["re"] == id
+                        && matches!(
+                            ferryman_channel::verify_message(m, &route.agents),
+                            SignatureCheck::Valid
+                        )
+                });
+            if let Some(m) = found {
+                let _ = ferryman_channel::record_acknowledgement(
+                    &route,
+                    &Acknowledgement {
+                        message_id: m.id.clone(),
+                        project_id: route.project_id.clone(),
+                        recipient: m.recipient.clone(),
+                        processed_at: Utc::now(),
+                        idempotency_key: m.idempotency_key.clone(),
+                    },
+                );
+                let answer = m.payload["text"].as_str().unwrap_or_default().to_string();
+                return Ok(Reply::new(
+                    answer.clone(),
+                    json!({ "machine": to, "answer": answer }),
+                ));
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(bad(format!(
+                    "{to} did not answer within {} s. Its worker answers between orders, so it may be busy on one, paused, or not running; the question stays queued and is answered when it next looks",
+                    ask_wait_secs()
+                )));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(300));
         }
     }
 
@@ -2272,9 +2619,14 @@ impl Agent {
                 ferryman_channel::questions::ask(
                     &route, &identity, &id, ASK_KIND, &text, &options, None,
                 )?;
+                let number = ferryman_channel::register::token_of(
+                    &route,
+                    ferryman_channel::register::Kind::Communication,
+                    &id,
+                );
                 Ok(Reply::new(
-                    format!("asked the human ({id})"),
-                    json!({ "id": id, "state": "pending" }),
+                    format!("asked the human ({})", number.as_deref().unwrap_or(&id)),
+                    json!({ "id": id, "number": number, "state": "pending" }),
                 ))
             }
             "status" => {
@@ -2434,6 +2786,23 @@ impl Agent {
             data["next"] = json!(format!("o{}", offset + shown));
         }
         Ok(Reply::new(format!("{total} hit(s)"), data))
+    }
+
+    fn find(&self, args: &Value) -> Result<Reply> {
+        let text = need(args, "text", "ferry_find")?;
+        let root =
+            ferryman_channel::ferry::find_root().ok_or_else(|| anyhow!("no ferry root found"))?;
+        let out =
+            ferryman_ops::find::search(&root.path, text, 8, ferryman_ops::find::DEFAULT_BUDGET);
+        let hits: Vec<Value> = out
+            .hits
+            .iter()
+            .map(|h| json!({ "at": format!("{}:{}", h.path.display(), h.line.unwrap_or(0)), "text": short(&h.text, 140) }))
+            .collect();
+        Ok(Reply::new(
+            format!("{} hit(s)", hits.len()),
+            json!({ "hits": hits, "stopped_early": out.stopped_early }),
+        ))
     }
 
     fn status(&self) -> Result<Reply> {
@@ -2914,7 +3283,7 @@ impl AllProjects {
             .and_then(|v| v.as_str().map(String::from));
         let open = self.open();
         if name == "ferry_join" && project.is_none() {
-            return self.join_all(&open, arg_str(&args, "since"));
+            return self.join_all(&open, arg_str(&args, "since"), &args);
         }
         if name == "ferry_help" && project.is_none() {
             return Ok(self.help_all(&open));
@@ -2973,7 +3342,12 @@ impl AllProjects {
 
     /// Every seat, a page at a time: what fits under the cap, then `next`. Nothing is
     /// dropped without a cursor to the rest.
-    fn join_all(&self, open: &[(ProjectRoute, Level)], since: Option<&str>) -> Result<Value> {
+    fn join_all(
+        &self,
+        open: &[(ProjectRoute, Level)],
+        since: Option<&str>,
+        args: &Value,
+    ) -> Result<Value> {
         let offset = parse_offset(since)?.min(open.len());
         let total = open.len();
         let counts = level_counts(open);
@@ -3003,15 +3377,21 @@ impl AllProjects {
             {
                 data["update"] = update;
             }
+            if let Some((route, _)) = open.first()
+                && let Ok(agent) = Agent::new(route.clone(), &self.me, self.admin)
+                && let Some(d) = agent.directives_field(args)
+            {
+                data["directives"] = d;
+            }
             if !self.guided.swap(true, std::sync::atomic::Ordering::Relaxed) {
                 data["guide"] = json!(INSTRUCTIONS);
             }
         }
+        // Name and level only, so every project fits; the budget below pages the rest.
         let rows: Vec<Value> = open
             .iter()
             .skip(offset)
-            .take(MAX_ITEMS)
-            .map(|(route, level)| project_row(route, *level))
+            .map(|(route, level)| json!({ "project": route.project_id, "level": level.as_str() }))
             .collect();
         let text = format!(
             "Ferryman MCP (beta): {} seated in {total} project(s), level {level}",

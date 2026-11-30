@@ -250,6 +250,9 @@ pub struct AgentConfig {
     pub pause_while_active: bool,
     /// How long the machine must be untouched before work resumes.
     pub idle_after: Duration,
+    /// How long an order may sit unclaimed before the watcher diagnoses why, and tells
+    /// the issuer and the operator. Urgent orders get a quarter of this.
+    pub stuck_after: Duration,
     /// While someone is at the machine, keep taking work as long as total CPU use stays
     /// under this percentage. 0 pauses whenever anyone is active, the old behaviour.
     pub busy_cpu_percent: u8,
@@ -476,7 +479,7 @@ impl AgentConfig {
         Ok(())
     }
 
-    fn parse(text: &str) -> Result<Self> {
+    pub fn parse(text: &str) -> Result<Self> {
         let mut fields: HashMap<String, String> = HashMap::new();
         for line in text.lines() {
             let line = line.trim();
@@ -560,6 +563,10 @@ impl AgentConfig {
                 Some(other) => bail!("pause_while_active must be true or false, not '{other}'"),
             },
             idle_after: Duration::from_secs(number("idle_after_secs", 300)?),
+            stuck_after: Duration::from_secs(number(
+                "stuck_after_secs",
+                ferryman_channel::stuck::DEFAULT_STUCK_AFTER_SECS as u64,
+            )?),
             defer_improvements_while_active: match fields
                 .get("defer_improvements_while_active")
                 .map(String::as_str)
@@ -780,6 +787,14 @@ min_free_ram_mb = "1024"
 pause_while_active = "true"
 busy_cpu_percent = "50"
 idle_after_secs = "300"
+
+# An order nobody claims for stuck_after_secs (default 7200, two hours; urgent
+# orders after a quarter of that) is diagnosed: which checks fail (addressee
+# retired or unknown, nothing serving the project on its machine, no transport
+# there, no repository, no engine), in that order. The issuer gets one message in
+# the channel, and the operator one notice. Nothing repeats until the failing
+# checks change.
+stuck_after_secs = "7200"
 
 # The weekly improve loop's own orders wait while you are at this machine (touched
 # within idle_after_secs), so they run while you are away. Orders you give directly
@@ -3057,6 +3072,9 @@ pub async fn work_once(
     // a separate question from whether the order reached it, and a paused or busy
     // machine that says nothing is indistinguishable from one the channel never reached.
     note_deliveries(route, config, &identity, &tasks, report);
+    // Orders nobody can claim do not go silent: the ones past `stuck_after` are diagnosed,
+    // and whoever wrote them hears why. Before the hold, so a held machine still watches.
+    watch_stuck(route, config, &identity, &tasks, report);
     let waiting = ferryman_channel::work_among(route, &config.agent, tasks)?;
     let waiting = defer_improvements(
         config,
@@ -3094,7 +3112,13 @@ pub async fn work_once(
     let mut batch: Vec<Task> = Vec::new();
     // How many may be claimed ahead of running: what the config allows, but one when the
     // orders would have to share a checkout.
-    let width = effective_parallel(route, config);
+    let (width, memory_cut) = crate::governor::parallel_width(
+        effective_parallel(route, config),
+        crate::governor::available_memory_mb(),
+    );
+    if let Some(why) = memory_cut {
+        report.info(&format!("  {why}"));
+    }
     // An error while collecting a batch must not strand the orders already claimed for it:
     // they are run (and so completed or failed in the ordinary way) before the error goes
     // on, and the one being claimed when it happened is let go of.
@@ -3629,6 +3653,69 @@ async fn note_engines(
         now,
     ) {
         report.warn(&format!("could not write this worker's engines: {error:#}"));
+    }
+}
+
+/// Diagnose the orders that have waited too long unclaimed, and say so once per cause: the
+/// issuer gets the channel message the watcher writes, the operator a notice.
+fn watch_stuck(
+    route: &ProjectRoute,
+    config: &AgentConfig,
+    identity: &AgentIdentity,
+    tasks: &[Task],
+    report: &dyn Progress,
+) {
+    let now = chrono::Utc::now();
+    let ledger = crate::engines::Ledger::load(&config.agent);
+    let specs = crate::engines::effective_specs(&config.engines, &ledger);
+    let engine_up =
+        (!specs.is_empty()).then(|| crate::engines::all_exhausted(&specs, &ledger, now).is_none());
+    let machine = ferryman_channel::receipts::machine_label();
+    let here = ferryman_channel::stuck::Here {
+        machine: &machine,
+        repository: route.workspace.is_dir(),
+        engine_up,
+    };
+    let seconds = i64::try_from(config.stuck_after.as_secs()).unwrap_or(i64::MAX);
+    for found in ferryman_channel::stuck::watch(route, identity, &here, seconds, tasks, now) {
+        let causes: Vec<&str> = found.causes.iter().map(|cause| cause.key()).collect();
+        let notified = match ferryman_channel::notices::dir() {
+            Some(dir) => match ferryman_channel::notices::submit(&dir, &found.notice) {
+                Ok(_) => true,
+                Err(error) => {
+                    report.warn(&format!(
+                        "could not hand in the notice for {}: {error:#}",
+                        found.order_id
+                    ));
+                    false
+                }
+            },
+            None => {
+                report.warn(&format!(
+                    "no machine state folder; {} not sent to the operator",
+                    found.order_id
+                ));
+                false
+            }
+        };
+        let told = if found.told_issuer {
+            "told the issuer"
+        } else {
+            "could not tell the issuer"
+        };
+        let operator = if notified {
+            "operator notified"
+        } else {
+            "operator not notified"
+        };
+        report.warn(&format!(
+            "{} is unclaimed: {} ({told}, {operator})",
+            found.order_id,
+            causes.join(", ")
+        ));
+        if let Some(to) = &found.reoffered_to {
+            report.info(&format!("  {} re-offered to {to}", found.order_id));
+        }
     }
 }
 
@@ -5382,18 +5469,21 @@ fn hand_in(
             },
         )
     });
+    // What a person reads is the order's number (FO12), never the long id.
+    let _ = ferryman_channel::register::number_orders(route);
+    let shown = ferryman_channel::register::label(route, id);
     match written {
         Ok(folder) => {
             payload["handin"] = json!(folder.display().to_string());
             report.info(&format!(
-                "  {id}: handed in {branch} at {}",
+                "  {shown}: handed in {branch} at {}",
                 folder.display()
             ));
         }
         Err(e) => {
             payload["handin_failed"] = json!(format!("{e:#}"));
             report.warn(&format!(
-                "  {id}: kept {branch} here but could not hand it in: {e:#}"
+                "  {shown}: kept {branch} here but could not hand it in: {e:#}"
             ));
         }
     }

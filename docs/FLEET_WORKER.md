@@ -115,3 +115,14 @@ A project's master can sign `swarm = off` into its channel (`ferry root swarm of
 ## A project's own policy
 
 A project with binding rules of its own declares them in its repository, and the worker injects them into that project's prompts and no other project's: `[policy] files = [...]` in a `ferryman.toml` at the repository root, plus an optional `.ferryman/POLICY.md` in the clone that is this machine's own addition and comes last. Each file is cut at 12 KiB and the whole policy at 32 KiB; paths must stay inside the repository. `--dry-run` and `ferry route explain` print `policy: <files>` for each project. See [FLEET_SETUP.md](FLEET_SETUP.md#per-project-policy-in-fleet-mode).
+## An order nobody claims never goes silent
+
+Every worker pass (no model) looks at orders still unclaimed after `stuck_after_secs` (agent config, default 7200; urgent orders after a quarter of it). Checks, in order, and every failing one is named:
+
+1. the addressee is retired or unknown;
+2. no live worker on the addressed machine serves the project;
+3. no live transport carries the channel to that machine;
+4. no repository is attached there;
+5. no allowed engine is up for the order's kind.
+
+The issuer gets one message in the channel (what failed, what to do) and the operator one notice. Nothing repeats until the set of failing checks changes. When the addressee is retired and a live worker serves the project on that machine, the master re-offers the order to it; otherwise the order stays with the head. A check that cannot be seen from this machine is not counted as a failure. Code: `ferryman_channel::stuck`.

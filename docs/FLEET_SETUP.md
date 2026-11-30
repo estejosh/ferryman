@@ -172,6 +172,8 @@ The files are injected after the global preamble, into that project's prompts an
 - It enrols the checkout's new identity on the project's roster as before, and then makes the project's managed clone (`repos/<project>`), so a newly enabled project arrives in the layout. `--no-enrol` makes the key and tells nobody. A clone that cannot be made yet (no remote known, no network) is a note; `ferry repos sync --project P` does it later.
 - Use `ferry root attach <folder> [--project P | --all]` to attach an existing clone to the channel the root already files for it.
 
+Head next to the worker: see [HEAD_IDENTITY.md](HEAD_IDENTITY.md).
+
 ## Retiring an identity
 
 When a machine's old identity is replaced, from the master's machine:

@@ -159,7 +159,7 @@ enum Command {
         #[arg(long)]
         project: Option<String>,
         /// This agent's name. Defaults to this machine's name.
-        #[arg(long, value_parser = agent_name)]
+        #[arg(long, visible_alias = "as", value_parser = agent_name)]
         agent: Option<String>,
         /// Name this as an unattended worker: `ichabod-<machine>-<engine>`.
         ///
@@ -326,6 +326,14 @@ enum Command {
     Access {
         #[command(subcommand)]
         command: AccessCommand,
+    },
+    /// A seat: one identity, key and charter for one chat session (an AI app) on one
+    /// project, so its orders are its own and no worker takes them. `create` makes it;
+    /// `approve` is the master's one tap. The MCP connector signs as the seat
+    /// (`ferry mcp serve --as <alias>`), and the CLI with `--as <alias>`.
+    Seat {
+        #[command(subcommand)]
+        command: SeatCommand,
     },
     /// The Syncthing that Ferryman runs for itself: start it, stop it, see it.
     ///
@@ -542,11 +550,23 @@ enum Command {
         #[command(subcommand)]
         command: License,
     },
+    /// The operator's directives file: what changed since the version you last read.
+    Directives {
+        #[command(subcommand)]
+        command: DirectivesCommand,
+    },
     /// The machine's one line for the GPU: run a command with the card, hand it to a script
     /// that starts its own server, see who holds it and who waits.
     Gpu {
         #[command(subcommand)]
         command: gpu::GpuCommand,
+    },
+    /// Run the `[health]` checks from ferry.toml and say what fails; exit 1 if any does.
+    /// `heal` only repairs stale mounts (run it before a container job); exit 1 if one
+    /// stays down.
+    Health {
+        #[arg(value_parser = ["heal"])]
+        what: Option<String>,
     },
     /// Tell the operator something, through Ferryman: `info` goes into the day's digest,
     /// `act` and `urgent` to the operator's chat once. Tools use this instead of messaging
@@ -565,7 +585,7 @@ enum Command {
     /// credentials in the chat.
     Telegram {
         /// The bridge's own identity. Defaults to telegram-<this machine>.
-        #[arg(long, value_parser = agent_name)]
+        #[arg(long, visible_alias = "as", value_parser = agent_name)]
         agent: Option<String>,
         /// Serve every channel under this folder instead of the ferry root's projects.
         #[arg(long)]
@@ -631,6 +651,11 @@ enum Command {
     Channel {
         #[command(subcommand)]
         command: Channel,
+    },
+    /// The fleet register: every item's short number (FO12) and what it is.
+    Register {
+        #[command(subcommand)]
+        command: Register,
     },
     /// Interface contracts: one agreed shape that the two halves of a feature build to.
     ///
@@ -716,7 +741,7 @@ enum Command {
         #[arg(long)]
         project: Option<String>,
         /// Load one agent's specialization profile on top of the shared memory.
-        #[arg(long, value_parser = agent_name)]
+        #[arg(long, visible_alias = "as", value_parser = agent_name)]
         agent: Option<String>,
         /// List the agents that have memory, with a one-line summary each — the
         /// chooser for deciding whose memory to load.
@@ -761,6 +786,20 @@ enum Command {
     Root {
         #[command(subcommand)]
         command: RootCommand,
+    },
+    /// Search the ferry root for a file name or for text in small files. Skips build and
+    /// cache folders (target/, node_modules/), and stops at a time budget and says so.
+    Find {
+        /// Part of a file name, or text inside a file. Case does not matter.
+        text: String,
+        /// Most hits to print.
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+    },
+    /// This machine: what is slow and why. Changes and stops nothing.
+    Machine {
+        #[command(subcommand)]
+        command: MachineCommand,
     },
     /// Bring this install up to the latest published release.
     ///
@@ -999,7 +1038,7 @@ enum ReleaseCommand {
         #[arg(long)]
         workspace: Option<PathBuf>,
         /// Who is preparing it. Defaults to the only agent this machine holds a key for.
-        #[arg(long, value_parser = agent_name)]
+        #[arg(long, visible_alias = "as", value_parser = agent_name)]
         agent: Option<String>,
         /// The version, as the tag will spell it.
         #[arg(long)]
@@ -1038,7 +1077,7 @@ enum MarvinCommand {
         #[arg(long)]
         workspace: Option<PathBuf>,
         /// Whose brief. Defaults to the only agent this machine holds a key for.
-        #[arg(long, value_parser = agent_name)]
+        #[arg(long, visible_alias = "as", value_parser = agent_name)]
         agent: Option<String>,
         /// One line: what this is all for right now.
         #[arg(long)]
@@ -1073,7 +1112,7 @@ enum MarvinCommand {
         #[arg(long)]
         workspace: Option<PathBuf>,
         /// Whose brief to resume from. Defaults to the most recently updated.
-        #[arg(long, value_parser = agent_name)]
+        #[arg(long, visible_alias = "as", value_parser = agent_name)]
         agent: Option<String>,
     },
     /// Every page of Marvin's memory, newest first, with its age and whether it
@@ -1091,7 +1130,7 @@ enum MarvinCommand {
         #[arg(long)]
         workspace: Option<PathBuf>,
         /// Who is taking it. Defaults to the only agent this machine holds a key for.
-        #[arg(long, value_parser = agent_name)]
+        #[arg(long, visible_alias = "as", value_parser = agent_name)]
         agent: Option<String>,
         /// Why you are taking over. Worth more to whoever reads the succession
         /// later than the timestamps are.
@@ -1109,7 +1148,7 @@ enum MarvinCommand {
         #[arg(long)]
         workspace: Option<PathBuf>,
         /// Who is releasing. Defaults to the only agent this machine holds a key for.
-        #[arg(long, value_parser = agent_name)]
+        #[arg(long, visible_alias = "as", value_parser = agent_name)]
         agent: Option<String>,
         /// Why. Read by whoever picks it up.
         #[arg(long, default_value = "")]
@@ -1161,6 +1200,9 @@ enum McpCommand {
         #[arg(long, requires = "http")]
         public_url: Option<String>,
     },
+    /// Projects on this machine where an MCP identity this machine serves is not seated yet,
+    /// with the command that seats it.
+    Status,
     /// Put Ferryman into an MCP client's config (merged, never clobbering other servers).
     Setup {
         /// codex, claude-code, claude-desktop or cursor.
@@ -1315,7 +1357,7 @@ enum Communications {
         #[arg(long)]
         workspace: Option<PathBuf>,
         /// The signing agent name. Defaults to this machine's name.
-        #[arg(long, value_parser = agent_name)]
+        #[arg(long, visible_alias = "as", value_parser = agent_name)]
         agent: Option<String>,
         #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
         dry_run: bool,
@@ -1342,7 +1384,7 @@ enum ContractCommand {
         #[arg(long)]
         workspace: Option<PathBuf>,
         /// Who is proposing. Defaults to this machine's name.
-        #[arg(long, value_parser = agent_name)]
+        #[arg(long, visible_alias = "as", value_parser = agent_name)]
         agent: Option<String>,
     },
     /// Lock a proposed contract. Only the master signs this.
@@ -1390,6 +1432,36 @@ enum ContractCommand {
         workspace: Option<PathBuf>,
         #[arg(long)]
         json: bool,
+    },
+}
+
+#[derive(Subcommand, Clone)]
+enum Register {
+    /// Give an item from outside the channel its number: `ferry register take --kind request
+    /// --ref <its id> --title "..."`. Returns the number; the outside system quotes it.
+    Take {
+        /// communication, order, request, decision, incident or release (or FC, FO, FR, FD, FI, FV).
+        #[arg(long)]
+        kind: String,
+        /// The outside system's own id for the item. Taking it twice gives the same number.
+        #[arg(long = "ref")]
+        reference: String,
+        #[arg(long)]
+        title: String,
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+    },
+    /// One item's number, title and signature, looked up by its number (FO12 or 12).
+    Show {
+        token: String,
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+    },
+    /// Number every order in the channel that has none, in creation order. Running it again
+    /// gives the same numbers.
+    Rebuild {
+        #[arg(long)]
+        workspace: Option<PathBuf>,
     },
 }
 
@@ -1455,7 +1527,7 @@ enum Channel {
         /// `agent = "operator"` will default to seating the operator, who already has a
         /// key everywhere, and report "already has it" nineteen times while seating
         /// nothing. Name it explicitly when you mean a machine.
-        #[arg(long, value_parser = agent_name)]
+        #[arg(long, visible_alias = "as", value_parser = agent_name)]
         agent: Option<String>,
         /// What to call it in the rosters it is published to.
         #[arg(long, default_value = "operator")]
@@ -1528,7 +1600,7 @@ enum Channel {
         /// Who is issuing it. Defaults to this machine's name. Give the name this
         /// agent joined under, or the order is signed by an identity the roster
         /// does not know and every reader reports it as UnknownSigner.
-        #[arg(long, value_parser = agent_name)]
+        #[arg(long, visible_alias = "as", value_parser = agent_name)]
         agent: Option<String>,
         /// Task id, e.g. t-4f2a.
         #[arg(long)]
@@ -1636,7 +1708,7 @@ enum Channel {
         #[arg(long)]
         workspace: Option<PathBuf>,
         /// Who is importing. Defaults to this machine's name.
-        #[arg(long, value_parser = agent_name)]
+        #[arg(long, visible_alias = "as", value_parser = agent_name)]
         agent: Option<String>,
         /// A name for the source, e.g. "linear". Becomes part of each order id.
         #[arg(long)]
@@ -1658,7 +1730,7 @@ enum Channel {
         #[arg(long)]
         workspace: Option<PathBuf>,
         /// Who is importing. Defaults to this machine's name.
-        #[arg(long, value_parser = agent_name)]
+        #[arg(long, visible_alias = "as", value_parser = agent_name)]
         agent: Option<String>,
         /// Seconds between polls when a source has no interval of its own.
         #[arg(long, default_value_t = 60)]
@@ -1679,7 +1751,7 @@ enum Channel {
         #[arg(long)]
         workspace: Option<PathBuf>,
         /// Who is interrupting. Defaults to this machine's name.
-        #[arg(long, value_parser = agent_name)]
+        #[arg(long, visible_alias = "as", value_parser = agent_name)]
         agent: Option<String>,
         #[arg(long)]
         order: String,
@@ -1694,14 +1766,14 @@ enum Channel {
     Work {
         #[arg(long)]
         workspace: Option<PathBuf>,
-        #[arg(long, value_parser = agent_name)]
+        #[arg(long, visible_alias = "as", value_parser = agent_name)]
         agent: Option<String>,
     },
     /// Stake a claim on an open order.
     Claim {
         #[arg(long)]
         workspace: Option<PathBuf>,
-        #[arg(long, value_parser = agent_name)]
+        #[arg(long, visible_alias = "as", value_parser = agent_name)]
         agent: Option<String>,
         id: String,
     },
@@ -1709,7 +1781,7 @@ enum Channel {
     Submit {
         #[arg(long)]
         workspace: Option<PathBuf>,
-        #[arg(long, value_parser = agent_name)]
+        #[arg(long, visible_alias = "as", value_parser = agent_name)]
         agent: Option<String>,
         /// The result. Use --result-file for anything longer than a line.
         #[arg(
@@ -1794,7 +1866,7 @@ enum Channel {
         #[arg(long)]
         force_no_grace: bool,
         /// Who is compacting. Defaults to this machine's name.
-        #[arg(long, value_parser = agent_name)]
+        #[arg(long, visible_alias = "as", value_parser = agent_name)]
         agent: Option<String>,
     },
     /// Delete one channel file, signed and propagated: writes a tombstone and removes it
@@ -1806,7 +1878,7 @@ enum Channel {
         /// The channel-relative path, `/`-separated.
         path: String,
         /// Who is deleting. Defaults to this machine's name.
-        #[arg(long, value_parser = agent_name)]
+        #[arg(long, visible_alias = "as", value_parser = agent_name)]
         agent: Option<String>,
     },
     /// Everything that has happened in this channel, oldest last.
@@ -1865,7 +1937,7 @@ enum Channel {
         #[arg(long)]
         workspace: Option<PathBuf>,
         /// Who is exporting. Defaults to this machine's name.
-        #[arg(long, value_parser = agent_name)]
+        #[arg(long, visible_alias = "as", value_parser = agent_name)]
         agent: Option<String>,
         /// Emit JSON instead of a human-readable report.
         #[arg(long)]
@@ -1908,7 +1980,7 @@ enum Channel {
         /// Who the orders are signed by. Defaults to this machine's name, but the
         /// operator's own identity is usually what you want - a human asked for this
         /// work, and the ledger should say so.
-        #[arg(long, value_parser = agent_name)]
+        #[arg(long, visible_alias = "as", value_parser = agent_name)]
         agent: Option<String>,
         /// Where an unaddressed message goes. Without it, a bare line is an open order
         /// and the fastest poller wins.
@@ -2021,7 +2093,7 @@ enum FilesCommand {
         #[arg(long)]
         dry_run: bool,
         /// Who is removing them. Defaults to this machine's name.
-        #[arg(long, value_parser = agent_name)]
+        #[arg(long, visible_alias = "as", value_parser = agent_name)]
         agent: Option<String>,
     },
     /// Show or set the limits: --max-file-mb, --max-order-mb, --retention-days. Setting
@@ -2040,7 +2112,7 @@ enum FilesCommand {
         #[arg(long, value_name = "DAYS")]
         archive_after_days: Option<u32>,
         /// Who is signing. Defaults to this machine's name.
-        #[arg(long, value_parser = agent_name)]
+        #[arg(long, visible_alias = "as", value_parser = agent_name)]
         agent: Option<String>,
     },
 }
@@ -2082,6 +2154,18 @@ enum SecretCommand {
         /// With `--env`, the key to print instead of the secret name.
         #[arg(long, value_name = "KEY")]
         key: Option<String>,
+    },
+    /// Seal a secret you can already read to more recipients, e.g. a new head identity
+    /// the master has named. Run it as an identity that is already a recipient.
+    Reseal {
+        /// The secret name.
+        name: String,
+        /// Comma-separated identities to add.
+        #[arg(long)]
+        to: String,
+        /// Sign and open as this identity. Defaults to this machine's agent.
+        #[arg(long = "as", value_parser = agent_name)]
+        signer: Option<String>,
     },
     /// Remove a secret envelope. The copies already synced remain, so the real
     /// way to revoke a value is to rotate it and re-seal.
@@ -2660,11 +2744,12 @@ fn print_order_progress(route: &ferryman_channel::ProjectRoute) -> Result<()> {
             format!("  UNVERIFIED ({check:?})")
         };
         println!(
-            "  {:<14} on {:<14} seen {:>4} ago  v{:<8} {state}{verified}",
+            "  {:<14} on {:<14} seen {:>4} ago  v{:<8} directives {:<4} {state}{verified}",
             seen.agent,
             seen.machine,
             short_age(now.signed_duration_since(seen.seen_at)),
             seen.ferry_version,
+            seen.directives_seen.map_or("-".into(), |n| n.to_string()),
         );
     }
     for absent in receipts::absent_at(&route.agents, &presence, now) {
@@ -3214,6 +3299,8 @@ fn improve_decide(
     };
     let identity = signing_identity_in(&attachment, signer.unwrap_or(&master))?;
     let route = ferryman_channel::route_for(&channel)?;
+    let id = ferryman_channel::register::resolve_order(&route, id);
+    let id = id.as_str();
     let revision = ferryman_channel::gate::decide(&route, id, accept, notes, &master, &identity)?;
     if accept {
         let (policy, _) = ferryman_channel::policy::effective(&channel, &project);
@@ -4505,6 +4592,11 @@ async fn run(cli: Cli) -> Result<()> {
             if let Some(root) = ferryman_channel::ferry::find_root() {
                 fleethome::publish_quiet(&root);
             }
+            if let Some(line) = lane::publish_new_channel(&outcome.route, &outcome.agent)
+                && !as_json
+            {
+                println!("  {line}");
+            }
             // A project enrolled here gets Ferryman's own clone in `repos/<project>`, so the
             // layout holds from the first command and no agent has to remember to make it.
             if !no_enrol {
@@ -4698,6 +4790,7 @@ async fn run(cli: Cli) -> Result<()> {
         Command::Work { command } => work_command(command)?,
         Command::Team { command } => team_command(command).await?,
         Command::Access { command } => access_command(command)?,
+        Command::Seat { command } => seat_command(command)?,
         Command::Contract { command } => contract_command(command)?,
         Command::Adversary { command } => adversary::command(command).await?,
         Command::Route { command } => route::command(command).await?,
@@ -5122,6 +5215,31 @@ async fn run(cli: Cli) -> Result<()> {
         }
         Command::License { command } => license_command(command).await?,
         Command::Notify { command } => notify::command(command)?,
+        Command::Directives {
+            command: DirectivesCommand::Since { version, json },
+        } => directives_since(version, json)?,
+        Command::Health { what } => {
+            let root = ferryman_channel::ferry::find_root().context("no ferry root here")?;
+            let config = ferryman_ops::health::Config::load(&root.path)?;
+            let run = &ferryman_ops::health::shell;
+            let mut bad = false;
+            if what.is_some() {
+                for line in ferryman_ops::health::heal_mounts(&config, run) {
+                    println!("{line}");
+                    bad |= line.ends_with("still down");
+                }
+            } else {
+                for (name, problem) in
+                    ferryman_ops::health::check(&config, run, std::time::SystemTime::now())
+                {
+                    println!("{name}: {}", problem.as_deref().unwrap_or("ok"));
+                    bad |= problem.is_some();
+                }
+            }
+            if bad {
+                std::process::exit(1);
+            }
+        }
         Command::Gpu { command } => {
             let code = gpu::command(command)?;
             if code != 0 {
@@ -5152,6 +5270,79 @@ async fn run(cli: Cli) -> Result<()> {
         // `channel` is sync, and the Telegram bridge is a long-poll loop that needs the
         // runtime this function already has. Splitting it here keeps every other channel
         // command free of async it does not use.
+        Command::Register { command } => match command {
+            Register::Take {
+                kind,
+                reference,
+                title,
+                workspace,
+            } => {
+                let route = register_route(workspace)?;
+                let kind = ferryman_channel::register::Kind::parse(&kind).ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "{kind} is not a register kind (request, order, ... or FR, FO, ...)"
+                    )
+                })?;
+                match ferryman_channel::register::take_or_ask(&route, kind, &reference, &title)? {
+                    Some(record) => println!("{}  {}", record.token(), record.title),
+                    None => println!(
+                        "number pending  {title} (asked the allocator; it gets its number when the allocator serves it)"
+                    ),
+                }
+            }
+            Register::Show { token, workspace } => {
+                let route = register_route(workspace)?;
+                let records = ferryman_channel::register::read(&route)?;
+                let record = ferryman_channel::register::lookup_in(&records, &token)?;
+                println!("{} - {}", record.token(), record.title);
+                println!(
+                    "  issued {} by {}",
+                    record.issued_at.format("%Y-%m-%d %H:%M UTC"),
+                    record.issued_by
+                );
+                let signed = ferryman_channel::register::verified(&record, &route.agents);
+                println!("  signature {}", if signed { "ok" } else { "UNVERIFIED" });
+                if record.kind == ferryman_channel::register::Kind::Order
+                    && let Ok(task) = ferryman_channel::read_task(&route, &record.reference)
+                {
+                    println!(
+                        "  {:?}, holder {}",
+                        task.state(),
+                        task.holder().unwrap_or("-")
+                    );
+                }
+                println!("history, oldest first:");
+                for event in ferryman_channel::register::history(&route, &record) {
+                    println!(
+                        "  {}  {}  [{}]",
+                        event.at.format("%Y-%m-%d %H:%M"),
+                        event.text,
+                        event.signature
+                    );
+                }
+            }
+            Register::Rebuild { workspace } => {
+                let route = register_route(workspace)?;
+                let found = ferryman_channel::register::rebuild(&route)?;
+                let records = ferryman_channel::register::read(&route)?;
+                for kind in ferryman_channel::register::Kind::ALL {
+                    let count = records.iter().filter(|r| r.kind == kind).count();
+                    println!("  {}  {count}", kind.prefix());
+                }
+                for token in &found.unverified {
+                    println!("  {token} numbered, UNVERIFIED");
+                }
+                for line in &found.unplaced {
+                    println!("  not placed: {line}");
+                }
+                if found.pending > 0 {
+                    println!(
+                        "  {} item(s) number pending: asked the allocator, whose key is not on this machine",
+                        found.pending
+                    );
+                }
+            }
+        },
         Command::Channel { command } => match command {
             Channel::Telegram {
                 workspace,
@@ -5237,6 +5428,8 @@ async fn run(cli: Cli) -> Result<()> {
         } => loadmem(workspace, project, agent, list_agents, record)?,
         Command::Update { check } => update_command(check).await?,
         Command::Root { command } => root_command(command)?,
+        Command::Find { text, limit } => find_command(&text, limit)?,
+        Command::Machine { command } => machine_command(command)?,
         Command::Repos { command } => fleetsetup::repos_command(command)?,
         Command::Fleet { command } => fleetsetup::fleet_command(command)?,
         Command::Where(args) => fleethome::where_command(&args)?,
@@ -5266,6 +5459,7 @@ async fn run(cli: Cli) -> Result<()> {
                     state_dir: None,
                 }),
             })?,
+            McpCommand::Status => fleetsetup::mcp_status()?,
             McpCommand::Setup {
                 client,
                 print,
@@ -6567,6 +6761,38 @@ async fn license_command(command: License) -> Result<()> {
 ///
 /// The loops themselves did not change to gain a log - deciding where their output goes
 /// is the caller's job, which is what the `Progress` trait was separated out for.
+/// Answer the read-only questions other machines asked this worker (`ferry_ask_machine`).
+/// Best effort and quiet when there are none; sent over whatever carries the channel.
+async fn serve_asks(
+    route: &ferryman_channel::ProjectRoute,
+    config: &agent::AgentConfig,
+    report: &dyn ferryman_ops::Progress,
+) {
+    let Ok(identity) =
+        ferryman_channel::AgentIdentity::load_or_create(&config.agent, &route.attachment)
+    else {
+        return;
+    };
+    let send = |message: &ferryman_channel::Message| {
+        let mut engine = match lane::carried_by_iroh(route) {
+            Some(_) => ferryman_channel::system_delivery_engine_carried("iroh"),
+            None => ferryman_channel::system_delivery_engine(),
+        };
+        engine.send(route, message).map(|_| ())
+    };
+    let root = ferryman_channel::ferry::find_root();
+    ferryman_ops::askmachine::serve(
+        route,
+        config,
+        &identity,
+        root.as_ref(),
+        &send,
+        &|line| mcp_agent::secret_shape(line).is_some(),
+        report,
+    )
+    .await;
+}
+
 fn worker_progress() -> ferryman_ops::runlog::Logged<ferryman_ops::Stdout> {
     ferryman_ops::runlog::Logged {
         inner: ferryman_ops::Stdout,
@@ -6930,6 +7156,67 @@ fn access_route(project: &str) -> Result<ferryman_channel::ProjectRoute> {
             )
         })?;
     Ok(entry.route(&root)?.0)
+}
+
+/// `ferry seat` - one identity, key and charter for one chat session on one project.
+#[derive(Subcommand, Clone)]
+enum SeatCommand {
+    /// Make a seat for a chat session. Until the master approves it, it is a Worker.
+    Create {
+        /// The seat's name, e.g. reports-chat.
+        #[arg(value_parser = agent_name)]
+        alias: String,
+        /// The project id filed in the ferry root.
+        #[arg(long)]
+        project: String,
+        /// What the seat is for and may touch. Defaults to a plain reports-and-asks charter.
+        #[arg(long, default_value = "")]
+        charter: String,
+        /// Let the seat hand an order to another name (`--to`). Off by default: a seat files
+        /// its own reports and asks.
+        #[arg(long)]
+        may_assign: bool,
+    },
+    /// The master's one tap: make the seat a Member, so it may file orders.
+    Approve {
+        #[arg(value_parser = agent_name)]
+        alias: String,
+        #[arg(long)]
+        project: String,
+    },
+}
+
+fn seat_command(command: SeatCommand) -> Result<()> {
+    match command {
+        SeatCommand::Create {
+            alias,
+            project,
+            charter,
+            may_assign,
+        } => {
+            let route = access_route(&project)?;
+            let identity = ferryman_channel::seat::create(&route, &alias, &charter, may_assign)?;
+            println!(
+                "seat {name} made on {project} (key {key}). It is a Worker until the master \
+                 approves: ferry seat approve {name} --project {project}\n\
+                 Use it: ferry mcp serve --as {name}, or --as {name} on ferry channel \
+                 order/claim/submit.",
+                name = identity.name(),
+                key = &identity.public_key_hex()[..12],
+            );
+        }
+        SeatCommand::Approve { alias, project } => {
+            let route = access_route(&project)?;
+            let Some(master) = ferryman_channel::master::read_master(&route)?.map(|d| d.master)
+            else {
+                bail!("{project} has no master yet; claim it with 'ferry root master'");
+            };
+            let identity = signing_identity(&route, &master)?;
+            ferryman_channel::seat::approve(&route, &identity, &alias)?;
+            println!("seat {alias} is now a Member of {project} (signed by {master})");
+        }
+    }
+    Ok(())
 }
 
 /// `ferry access` - who may do what in a project.
@@ -8527,6 +8814,14 @@ async fn run_fleet(
     } else {
         None
     };
+    // Services, jobs and mounts the operator named in `[health]`: one notice on failure,
+    // one on recovery.
+    let mut health = if serving_everywhere {
+        ferryman_channel::ferry::find_root()
+            .and_then(|root| ferryman_ops::health::Health::for_worker(&root.path))
+    } else {
+        None
+    };
     if let Some(iroh) = iroh {
         let mut routes: Vec<ferryman_channel::ProjectRoute> = fleet
             .served
@@ -8689,6 +8984,9 @@ async fn run_fleet(
                 .collect();
             mail.pass(&routes, report).await;
         }
+        if let Some(health) = health.as_mut() {
+            tokio::task::block_in_place(|| health.pass());
+        }
         if let Some(notices) = notices_pass.as_mut() {
             notices.pass(report).await;
         }
@@ -8731,6 +9029,7 @@ async fn run_fleet(
                 continue;
             }
             expire_when_due(route, expiry_pass, report);
+            serve_asks(route, config, report).await;
             match agent::work_once(route, config, report).await {
                 Ok(0) => {}
                 Ok(count) => {
@@ -8845,6 +9144,53 @@ impl Propagation {
 
 /// Put the fleet folder in the lane when it has appeared since the lane started. The worker
 /// goes on the folder's roster first so its transports record can be written there.
+#[derive(clap::Subcommand, Debug, Clone)]
+enum DirectivesCommand {
+    /// Print the entries newer than VERSION, the current version, and the knowledge file's
+    /// dated additions since. Reads the files `[directives]` names in the root's ferry.toml.
+    Since {
+        version: u32,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+fn directives_since(version: u32, json: bool) -> Result<()> {
+    let root = ferryman_channel::ferry::find_root().ok_or_else(|| {
+        anyhow::anyhow!("no ferry root found; run this where `ferry root show` works")
+    })?;
+    let s = ferryman_ops::directives::since_for(&root, version).ok_or_else(|| {
+        anyhow::anyhow!(
+            "no readable directives file: set `[directives] file` in the root's ferry.toml"
+        )
+    })?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&s)?);
+        return Ok(());
+    }
+    println!(
+        "Version: {}",
+        s.current.map_or("?".into(), |n| n.to_string())
+    );
+    for e in &s.entries {
+        println!(
+            "
+{}",
+            e.body
+        );
+    }
+    if !s.knowledge.is_empty() {
+        println!(
+            "
+Knowledge added since:"
+        );
+        for l in &s.knowledge {
+            println!("{l}");
+        }
+    }
+    Ok(())
+}
+
 fn follow_fleet_home(
     reevaluate: &Reevaluate,
     lane: &lane::LiveLane,
@@ -9308,6 +9654,7 @@ async fn agent_command(command: Agent) -> Result<()> {
             }
             prepare_work_folders([&route], &report);
             loop {
+                serve_asks(&route, &config, &report).await;
                 match agent::work_once(&route, &config, &report).await {
                     Ok(0) => {}
                     Ok(count) => report.info(&format!("did {count} task(s)")),
@@ -9995,6 +10342,14 @@ fn work_command(command: WorkCommand) -> Result<()> {
             workspace,
         } => {
             let checkout = here(workspace)?;
+            if handin::is_main_checkout(&checkout) {
+                bail!(
+                    "{} is the shared checkout, on branch {}. A hand-in cuts the branch you \
+                     are on, so hand in from your own work worktree, not from here",
+                    checkout.display(),
+                    handin::branch_of(&checkout)
+                );
+            }
             let route = ferryman_channel::route_for(&checkout)?;
             let agent = ferryman_ops::identity::resolve(None, &route.attachment)?;
             let identity = signing_identity(&route, &agent)?;
@@ -10016,8 +10371,17 @@ fn work_command(command: WorkCommand) -> Result<()> {
                 },
             )?;
             let (manifest, _, _) = handin::read(&route, &folder)?;
+            let number = {
+                let _ = ferryman_channel::register::number_orders(&route);
+                ferryman_channel::register::token_of(
+                    &route,
+                    ferryman_channel::register::Kind::Order,
+                    &order,
+                )
+                .unwrap_or_else(|| order.clone())
+            };
             println!(
-                "handed in {order} as {agent}: {} file(s) against {}",
+                "handed in {number} as {agent}: {} file(s) against {}",
                 manifest.files.len(),
                 &manifest.base[..12.min(manifest.base.len())]
             );
@@ -10218,6 +10582,15 @@ fn refuse_person_as_machine(attachment: &std::path::Path, name: &str) -> anyhow:
          \n\
          Leave --agent off to use this machine's own name."
     )
+}
+
+/// The project a `ferry register` command is about: the given directory, or this one.
+fn register_route(workspace: Option<PathBuf>) -> anyhow::Result<ferryman_channel::ProjectRoute> {
+    let start = match workspace {
+        Some(path) => path,
+        None => std::env::current_dir()?,
+    };
+    ferryman_channel::route_for(&start)
 }
 
 fn signing_identity(
@@ -11412,6 +11785,26 @@ fn secret_command(route: &ferryman_channel::ProjectRoute, command: SecretCommand
                 println!("{value}");
             }
         }
+        SecretCommand::Reseal { name, to, signer } => {
+            let me = ferryman_ops::identity::resolve(signer, &route.attachment)?;
+            let add: Vec<String> = to
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect();
+            check_secret_recipients(route, &add)?;
+            let identity = signing_identity(route, &me)?;
+            let Some(holder) = ferryman_channel::secrets::EncryptionIdentity::load_existing(
+                &me,
+                &route.attachment,
+            )?
+            else {
+                bail!("'{me}' has no encryption key, so it cannot read '{name}' to reseal it");
+            };
+            let all = ferryman_channel::secrets::reseal(route, &identity, &name, &holder, &add)?;
+            println!("done: {name} is sealed to {}", all.join(", "));
+        }
         SecretCommand::Rm { name } => {
             if ferryman_channel::secrets::remove_secret(route, &name)? {
                 println!("removed secret '{name}'");
@@ -11451,6 +11844,7 @@ fn files_command(route: &ferryman_channel::ProjectRoute, command: FilesCommand) 
             }
         }
         FilesCommand::Show { order, json } => {
+            let order = ferryman_channel::register::resolve_order(route, &order);
             let task = ferryman_channel::read_task(route, &order)
                 .with_context(|| format!("there is no readable order {order}"))?;
             let rows = order_files::view(route, &task.order);
@@ -12087,6 +12481,11 @@ fn channel(command: Channel) -> Result<()> {
         } => {
             let route = here(workspace)?;
             let issuer = ferryman_ops::identity::resolve(agent, &route.attachment)?;
+            // Before anything is staged or signed: a refusal leaves nothing behind.
+            let recipient = to
+                .as_deref()
+                .map(|name| ferryman_channel::recipient::resolve(&route, name, chrono::Utc::now()))
+                .transpose()?;
             let needs = Some(ferryman_channel::work::ExplicitNeeds {
                 modalities: needs,
                 kind,
@@ -12148,7 +12547,7 @@ fn channel(command: Channel) -> Result<()> {
                 id: id.clone(),
                 project_id: route.project_id.clone(),
                 issued_by: issuer.clone(),
-                assigned_to: to,
+                assigned_to: recipient.as_ref().map(|r| r.agent.clone()),
                 created_at: chrono::Utc::now(),
                 payload,
                 requires_review,
@@ -12221,6 +12620,15 @@ fn channel(command: Channel) -> Result<()> {
                 );
             }
             println!("issued {id} -> {}", path.display());
+            if let Some(recipient) = &recipient {
+                match &recipient.machine {
+                    Some(machine) => println!(
+                        "  to {}, the worker serving this project on {machine}",
+                        recipient.agent
+                    ),
+                    None => println!("  to {}", recipient.agent),
+                }
+            }
             for file in &attached {
                 println!(
                     "  file: {} ({} bytes, sha256 {}){}",
@@ -12368,6 +12776,7 @@ fn channel(command: Channel) -> Result<()> {
             note,
         } => {
             let route = here(workspace)?;
+            let order = ferryman_channel::register::resolve_order(&route, &order);
             let issuer = ferryman_ops::identity::resolve(agent, &route.attachment)?;
             let identity = signing_identity(&route, &issuer)?;
             let mut interrupt = ferryman_channel::interrupt::Interrupt {
@@ -12390,8 +12799,9 @@ fn channel(command: Channel) -> Result<()> {
                 Some(&order),
             )?;
             println!(
-                "interrupt {} on {order} -> {}",
+                "interrupt {} on {} -> {}",
                 interrupt.action.as_str(),
+                ferryman_channel::register::label(&route, &order),
                 path.display()
             );
         }
@@ -12491,13 +12901,15 @@ fn channel(command: Channel) -> Result<()> {
             id,
         } => {
             let route = here(workspace)?;
+            let id = ferryman_channel::register::resolve_order(&route, &id);
             let agent = ferryman_ops::identity::resolve(agent, &route.attachment)?;
             ferryman_channel::claim_order(&route, &id, &agent)?;
             let task = ferryman_channel::read_task(&route, &id)?;
+            let label = ferryman_channel::register::label(&route, &id);
             match task.holder() {
-                Some(holder) if holder == agent => println!("{agent} holds {id}"),
+                Some(holder) if holder == agent => println!("{agent} holds {label}"),
                 Some(holder) => println!(
-                    "{holder} holds {id} - claimed first. Backing off costs seconds, not correctness."
+                    "{holder} holds {label} - claimed first. Backing off costs seconds, not correctness."
                 ),
                 None => println!("claim recorded; no holder yet"),
             }
@@ -12511,6 +12923,7 @@ fn channel(command: Channel) -> Result<()> {
             id,
         } => {
             let route = here(workspace)?;
+            let id = ferryman_channel::register::resolve_order(&route, &id);
             let agent = ferryman_ops::identity::resolve(agent, &route.attachment)?;
             let task = ferryman_channel::read_task(&route, &id)?;
             let revision = task.latest_revision().unwrap_or(0) + 1;
@@ -12549,7 +12962,8 @@ fn channel(command: Channel) -> Result<()> {
             let signed = submission.signature.is_some();
             let path = ferryman_channel::submit_result(&route, &submission)?;
             println!(
-                "submitted revision {revision} of {id} -> {}",
+                "submitted revision {revision} of {} -> {}",
+                ferryman_channel::register::label(&route, &id),
                 path.display()
             );
             if signed {
@@ -12580,6 +12994,7 @@ fn channel(command: Channel) -> Result<()> {
                 (None, None) => None,
             };
             let route = here(workspace)?;
+            let id = ferryman_channel::register::resolve_order(&route, &id);
             let reviewer = ferryman_ops::identity::resolve(reviewer, &route.attachment)?;
             let task = ferryman_channel::read_task(&route, &id)?;
             let revision = task
@@ -12611,10 +13026,11 @@ fn channel(command: Channel) -> Result<()> {
                 identity.sign_review(&mut verdict);
             }
             ferryman_channel::submit_review(&route, &verdict)?;
+            let label = ferryman_channel::register::label(&route, &id);
             if accept {
-                println!("accepted revision {revision} of {id}");
+                println!("accepted revision {revision} of {label}");
             } else {
-                println!("sent {id} back for revision {}", revision + 1);
+                println!("sent {label} back for revision {}", revision + 1);
                 println!("  {}", notes.unwrap_or_default());
             }
         }
@@ -12662,10 +13078,23 @@ fn channel(command: Channel) -> Result<()> {
             if tasks.is_empty() {
                 println!("no tasks yet");
             }
+            if let Some(root) = ferryman_channel::ferry::find_root() {
+                for line in fleethome::not_served_lines(&root, &route) {
+                    println!("{line}");
+                }
+            }
+            // Orders show their register number, never the long id. An order with no number
+            // yet (no allocator key here) shows `pending` until one can be given.
+            ferryman_channel::register::number_orders(&route)?;
+            let numbers = ferryman_channel::register::read(&route)?;
+            let label = |id: &str| {
+                ferryman_channel::register::order_token(&numbers, id)
+                    .unwrap_or_else(|| "pending".to_owned())
+            };
             for task in tasks {
                 println!(
-                    "  {:<12} {:<14} {:?}",
-                    task.order.id,
+                    "  {:<8} {:<14} {:?}",
+                    label(&task.order.id),
                     task.holder().unwrap_or("-"),
                     task.state()
                 );
@@ -12685,7 +13114,7 @@ fn channel(command: Channel) -> Result<()> {
                     ferryman_channel::TaskState::Open | ferryman_channel::TaskState::Offered { .. }
                 ) && !ferryman_channel::dependencies_satisfied(&route, &task.order)?
                 {
-                    let waiting: Vec<&str> = task
+                    let waiting: Vec<String> = task
                         .order
                         .depends_on
                         .iter()
@@ -12696,7 +13125,7 @@ fn channel(command: Channel) -> Result<()> {
                                     | ferryman_channel::TaskState::Done)
                             )
                         })
-                        .map(String::as_str)
+                        .map(|id| label(id))
                         .collect();
                     println!("               waiting on {}", waiting.join(", "));
                 }
@@ -12852,8 +13281,11 @@ fn channel(command: Channel) -> Result<()> {
             // artifacts sat in the folder. Work had provably run and left no visible
             // record. Everything that happened now appears, in the order it happened.
             let mut entries: Vec<(chrono::DateTime<chrono::Utc>, String)> = Vec::new();
+            ferryman_channel::register::number_orders(&route)?;
+            let numbers = ferryman_channel::register::read(&route)?;
             for task in ferryman_channel::list_tasks(&route)? {
-                let id = task.order.id.clone();
+                let id = ferryman_channel::register::order_token(&numbers, &task.order.id)
+                    .unwrap_or_else(|| "pending".to_owned());
                 entries.push((
                     task.order.created_at,
                     format!("{id}  order issued by {}", task.order.issued_by),
@@ -13732,6 +14164,63 @@ async fn update_command(check: bool) -> Result<()> {
 }
 
 /// `ferry root` - the one place, and what is filed in it.
+/// `ferry find`: a bounded search over the ferry root, see `ferryman_ops::find`.
+fn find_command(text: &str, limit: usize) -> Result<()> {
+    use ferryman_ops::find::{DEFAULT_BUDGET, search};
+    let root = ferryman_channel::ferry::find_root()
+        .context("no ferry root found; 'ferry root show' says where it looks")?;
+    if text.trim().is_empty() {
+        bail!("give something to find");
+    }
+    let outcome = search(&root.path, text, limit, DEFAULT_BUDGET);
+    for hit in &outcome.hits {
+        match hit.line {
+            Some(line) => println!("{}:{line}: {}", hit.path.display(), hit.text),
+            None => println!("{}", hit.path.display()),
+        }
+    }
+    if outcome.hits.is_empty() {
+        println!("no match for '{text}' under {}", root.path.display());
+    }
+    if outcome.stopped_early {
+        println!(
+            "stopped at the time budget or the limit of {limit}; narrow the text or raise --limit"
+        );
+    }
+    Ok(())
+}
+
+/// `ferry machine`: this machine's health. Changes nothing.
+#[derive(Subcommand, Clone)]
+enum MachineCommand {
+    /// Name what is making this machine slow: busy CPU, tight memory, duplicate programs.
+    WhySlow,
+}
+
+fn machine_command(command: MachineCommand) -> Result<()> {
+    match command {
+        MachineCommand::WhySlow => {
+            let snap = ferryman_ops::why_slow::snapshot();
+            println!(
+                "CPU {:.0}% busy, memory {} of {} MB in use, {} processes",
+                snap.cpu_percent,
+                snap.used_mb,
+                snap.total_mb,
+                snap.procs.len()
+            );
+            let causes = ferryman_ops::why_slow::causes(&snap);
+            if causes.is_empty() {
+                println!("nothing stands out: CPU, memory and process counts are in range");
+            }
+            for cause in &causes {
+                println!("- {cause}");
+            }
+            println!("nothing was changed or stopped");
+            Ok(())
+        }
+    }
+}
+
 fn root_command(command: RootCommand) -> Result<()> {
     use ferryman_channel::ferry;
     match command {
@@ -14054,6 +14543,9 @@ fn root_command(command: RootCommand) -> Result<()> {
             }
             fleethome::publish_quiet(&root);
             println!("filed {} in {}", route.project_id, root.path.display());
+            if let Some(line) = ferryman_ops::seat::seat_served(&root) {
+                println!("  {line}");
+            }
             println!("  channel  {}", route.communications.display());
             match &repo {
                 Some(repo) => {

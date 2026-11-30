@@ -800,6 +800,7 @@ async function showTask(id) {
   const latest = (d.results || [])[(d.results || []).length - 1] || null;
   const body = `
     <dl class="kv">
+      <dt>Number</dt><dd>${esc(d.number || "pending")}</dd>
       <dt>State</dt><dd><span class="badge ${st.tone}">${esc(st.word)}</span>
         <span class="mono" style="color:var(--faint)">${esc(st.raw)}</span></dd>
       <dt>Issued by</dt><dd>${esc(d.issued_by || "—")}</dd>
@@ -812,6 +813,8 @@ async function showTask(id) {
       ${d.requires_approval ? `<dt>Approval</dt><dd><span class="badge warn">Master must accept</span></dd>` : ""}
     </dl>
     ${taskContractDetail(d)}
+    ${(d.history || []).length ? `<h3 style="font-size:12px;letter-spacing:.12em;text-transform:uppercase;color:var(--faint);margin:0 0 8px">History</h3>
+      <ul>${d.history.map((e) => `<li>${esc(e.at.slice(0, 16).replace("T", " "))} ${esc(e.text)} <span class="mono" style="color:var(--faint)">[${esc(e.sig)}]</span></li>`).join("")}</ul>` : ""}
     <h3 style="font-size:12px;letter-spacing:.12em;text-transform:uppercase;color:var(--faint);margin:0 0 8px">The order</h3>
     <pre class="out">${esc(d.order || d.payload?.task || "—")}</pre>
     ${filesDetail(d.files)}
@@ -872,7 +875,7 @@ function taskRow(t) {
   return `
     <div class="row" data-task="${esc(t.id)}" role="button" tabindex="0">
       <div>
-        <div class="t">${esc(t.id)}</div>
+        <div class="t">${esc(t.number || "pending")} - ${esc(t.title || t.id)}</div>
         <div class="m">
           <span>${esc((t.task || "").slice(0, 110))}${(t.task || "").length > 110 ? "…" : ""}</span>
         </div>
@@ -1111,7 +1114,7 @@ function wireNewOrder() {
 }
 
 pages.tasks = async () => {
-  const rows = state.tasks.filter((t) => matches(`${t.id} ${t.task} ${t.holder} ${t.state}`));
+  const rows = state.tasks.filter((t) => matches(`${t.number} ${t.id} ${t.task} ${t.holder} ${t.state}`) || (/^(fo)?\d+$/i.test(state.filter) && String(t.number || "").toLowerCase().replace("fo", "") === state.filter.replace(/^fo/, "")));
   return `
     <div class="head">
       <div><h1>Tasks</h1><p>Every order in this channel and where it has got to. State is derived from the files, never stored as a status anyone edits.</p></div>
@@ -1156,6 +1159,8 @@ pages.agents = async () => {
     <div class="head">
       <div><h1>Agents</h1><p>Who is taking part in this channel. A name is pinned to a key the first time the roster sees it.</p></div>
     </div>
+    ${state.roster.some((a) => a.not_served) ? `<div class="panel"><h2>Not served</h2><p>Joined, but nothing is working this project for them.</p><ul>${
+      state.roster.filter((a) => a.not_served).map((a) => `<li><b>${esc(a.name)}</b>: ${esc(a.not_served)}</li>`).join("")}</ul></div>` : ""}
     <div class="panel scroll">
       <table class="grid">
         <thead><tr><th>Agent</th><th>Role</th><th title="Signed by the project master: worker, member or orchestrator (ferry access set)">Level</th><th>Access</th><th>Engine</th><th>Runs</th><th>Accepted</th><th>Key</th><th>Last active</th></tr></thead>

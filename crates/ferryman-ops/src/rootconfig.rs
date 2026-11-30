@@ -6,7 +6,7 @@
 //! ```toml
 //! [git]
 //! # How `ferry repos sync` forms the remote of a project it has no checkout of.
-//! # beastly clones over https with its credential helper; grouchly over its ssh alias.
+//! # A machine may clone over https with its credential helper, another over an ssh alias.
 //! remote_template = "git@github-estejosh:estejosh/{project}.git"
 //!
 //! # Tried after `remote_template` when that one cannot be used (its remote helper is not
@@ -22,6 +22,19 @@
 //! [swarm]
 //! # Never cloned, served or enrolled on this machine, whatever the channel says.
 //! exclude = ["pc-secrets", "phonehome"]
+//!
+//! [directives]
+//! # The operator's directives and knowledge files (relative to the root, or absolute), read
+//! # by `ferry directives since <N>` and `ferry_join`. Nothing is assumed when absent.
+//! file = "DIRECTIVES.md"
+//! knowledge = "KNOWLEDGE.md"
+//! [syncthing]
+//! # Off unless set. `ferry enable` creates Syncthing shares only when this is true; a root
+//! # that carries channels over iroh never touches Syncthing.
+//! enabled = false
+//! # Device ids `ferry lane cleanup` unshares from every channel (dead test devices, old
+//! # invites, a phone).
+//! retired_devices = []
 //!
 //! [seat]
 //! # Identities this machine serves to apps (an MCP connector, say). Each one whose key this
@@ -62,10 +75,24 @@ pub struct RootConfig {
     pub fallback_template: Option<String>,
     /// `[git.remotes]`: a remote for one project, ahead of the template.
     pub remotes: BTreeMap<String, String>,
+    /// `[forge] api_url`, `owner`, `token_env`: where `repo <name>` asks whether a repository
+    /// exists, and the name of the environment variable holding a read token (never the
+    /// token itself).
+    pub forge_api: Option<String>,
+    pub forge_owner: Option<String>,
+    pub forge_token_env: Option<String>,
     /// `[swarm] exclude`: projects this machine keeps out of the swarm.
     pub swarm_exclude: Vec<String>,
     /// `[seat] agents`: identities this machine serves to apps, canonical names.
     pub seat_agents: Vec<String>,
+    /// `[directives] file`: the operator's directives file, for `ferry directives since`.
+    pub directives_file: Option<PathBuf>,
+    /// `[directives] knowledge`: the operator's knowledge file, same place.
+    pub knowledge_file: Option<PathBuf>,
+    /// `[syncthing] enabled`: the operator wants Syncthing shares. Off by default.
+    pub syncthing_enabled: bool,
+    /// `[syncthing] retired_devices`: device ids `ferry lane cleanup` unshares.
+    pub syncthing_retired: Vec<String>,
     /// What was wrong with the file, if anything.
     pub notes: Vec<String>,
 }
@@ -140,6 +167,17 @@ impl RootConfig {
                 }
             }
         }
+        if let Some(forge) = table.get("forge").and_then(toml::Value::as_table) {
+            let text = |key: &str| {
+                forge
+                    .get(key)
+                    .and_then(toml::Value::as_str)
+                    .map(str::to_owned)
+            };
+            config.forge_api = text("api_url");
+            config.forge_owner = text("owner");
+            config.forge_token_env = text("token_env");
+        }
         if let Some(list) = table
             .get("swarm")
             .and_then(toml::Value::as_table)
@@ -151,6 +189,22 @@ impl RootConfig {
                 .filter_map(toml::Value::as_str)
                 .map(str::to_owned)
                 .collect();
+        }
+        if let Some(section) = table.get("syncthing").and_then(toml::Value::as_table) {
+            config.syncthing_enabled = section
+                .get("enabled")
+                .and_then(toml::Value::as_bool)
+                .unwrap_or(false);
+            if let Some(list) = section
+                .get("retired_devices")
+                .and_then(toml::Value::as_array)
+            {
+                config.syncthing_retired = list
+                    .iter()
+                    .filter_map(toml::Value::as_str)
+                    .map(str::to_owned)
+                    .collect();
+            }
         }
         if let Some(list) = table
             .get("seat")
@@ -171,6 +225,15 @@ impl RootConfig {
                     config.seat_agents.push(name);
                 }
             }
+        }
+        if let Some(d) = table.get("directives").and_then(toml::Value::as_table) {
+            let at = |key: &str| {
+                d.get(key)
+                    .and_then(toml::Value::as_str)
+                    .map(|p| root.path.join(p))
+            };
+            config.directives_file = at("file");
+            config.knowledge_file = at("knowledge");
         }
         config
     }
