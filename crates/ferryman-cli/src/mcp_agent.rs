@@ -211,16 +211,24 @@ fn drop_one(data: &mut Value, order: &[&str]) -> bool {
     false
 }
 
-/// Enforce T4 (20 items, 4,000 chars) and the tool's own cap, marking `truncated`.
+/// Enforce T4 (20 items, 4,000 chars) and the tool's own cap. What is cut is counted in
+/// `left_out`, so a reply never trims silently.
 fn fit(reply: &mut Reply, tool: &str, order: &[&str]) {
-    let mut truncated = false;
+    // `ferry_join` pages its own list by characters (with `hidden` and `next`), so every
+    // project is listed when it fits and nothing is cut here.
+    let max_items = if tool == "ferry_join" {
+        usize::MAX
+    } else {
+        MAX_ITEMS
+    };
+    let mut left_out = 0;
     if let Some(map) = reply.data.as_object_mut() {
         for value in map.values_mut() {
             if let Value::Array(items) = value
-                && items.len() > MAX_ITEMS
+                && items.len() > max_items
             {
-                items.truncate(MAX_ITEMS);
-                truncated = true;
+                left_out += items.len() - max_items;
+                items.truncate(max_items);
             }
         }
     }
@@ -231,10 +239,14 @@ fn fit(reply: &mut Reply, tool: &str, order: &[&str]) {
         if !drop_one(&mut reply.data, order) {
             break;
         }
-        truncated = true;
+        left_out += 1;
     }
-    if truncated && let Some(map) = reply.data.as_object_mut() {
+    if left_out > 0
+        && let Some(map) = reply.data.as_object_mut()
+    {
         map.insert("truncated".into(), json!(true));
+        // How many were cut. Where a list pages, its `next` says how to see the rest.
+        map.insert("left_out".into(), json!(left_out));
     }
 }
 
@@ -3379,11 +3391,11 @@ impl AllProjects {
                 data["guide"] = json!(INSTRUCTIONS);
             }
         }
+        // Name and level only, so every project fits; the budget below pages the rest.
         let rows: Vec<Value> = open
             .iter()
             .skip(offset)
-            .take(MAX_ITEMS)
-            .map(|(route, level)| project_row(route, *level))
+            .map(|(route, level)| json!({ "project": route.project_id, "level": level.as_str() }))
             .collect();
         let text = format!(
             "Ferryman MCP (beta): {} seated in {total} project(s), level {level}",

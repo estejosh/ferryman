@@ -1200,6 +1200,9 @@ enum McpCommand {
         #[arg(long, requires = "http")]
         public_url: Option<String>,
     },
+    /// Projects on this machine where an MCP identity this machine serves is not seated yet,
+    /// with the command that seats it.
+    Status,
     /// Put Ferryman into an MCP client's config (merged, never clobbering other servers).
     Setup {
         /// codex, claude-code, claude-desktop or cursor.
@@ -5456,6 +5459,7 @@ async fn run(cli: Cli) -> Result<()> {
                     state_dir: None,
                 }),
             })?,
+            McpCommand::Status => fleetsetup::mcp_status()?,
             McpCommand::Setup {
                 client,
                 print,
@@ -14538,6 +14542,9 @@ fn root_command(command: RootCommand) -> Result<()> {
             }
             fleethome::publish_quiet(&root);
             println!("filed {} in {}", route.project_id, root.path.display());
+            if let Some(line) = ferryman_ops::seat::seat_served(&root) {
+                println!("  {line}");
+            }
             println!("  channel  {}", route.communications.display());
             match &repo {
                 Some(repo) => {
