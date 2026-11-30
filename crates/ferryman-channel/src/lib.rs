@@ -75,6 +75,7 @@ pub mod seat;
 pub mod seed;
 pub mod skills;
 pub mod source;
+pub mod stuck;
 pub mod suggestions;
 pub mod syncscope;
 pub mod tamper;
@@ -9650,6 +9651,26 @@ mod serverless_tests {
             &["worktree", "add", "-q", "-b", "wt-branch", worktree.to_str().unwrap()],
         );
         assert_eq!(discover_attachment(&worktree), Some(workspace.join(".ferryman")));
+    }
+
+    #[test]
+    fn a_linked_worktree_outside_the_checkout_finds_the_checkouts_channel() {
+        let (_temp, workspace) = attached();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let tree = elsewhere.path().join("work/x");
+        fs::create_dir_all(&tree).unwrap();
+        let gitdir = workspace.join(".git/worktrees/x");
+        fs::write(
+            tree.join(".git"),
+            format!(
+                "gitdir: {}
+",
+                gitdir.display()
+            ),
+        )
+        .unwrap();
+        let found = discover_attachment(&tree).expect("follow .git back to the checkout");
+        assert_eq!(found, workspace.join(".ferryman"));
     }
 
     #[test]
