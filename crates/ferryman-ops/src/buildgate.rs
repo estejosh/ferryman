@@ -18,7 +18,7 @@
 use std::ffi::OsString;
 use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+use std::process::ExitCode;
 
 use fs2::FileExt;
 
@@ -152,7 +152,7 @@ pub fn run_gated(tool: &str) -> ExitCode {
             }
         }
     };
-    let mut command = Command::new(&real);
+    let mut command = ferryman_channel::proc::command(&real);
     command
         .args(std::env::args_os().skip(1))
         .env("PATH", &path)

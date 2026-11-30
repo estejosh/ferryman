@@ -31,7 +31,6 @@ use anyhow::{Context, Result, bail};
 use ferryman_channel::ferry::{self, Entry, Placement, Root, same_place};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use crate::machine::{Kind, Scan, Worker};
 
@@ -773,7 +772,7 @@ fn perform(
         )?;
         root.update_entry(id, |e| e.repo = Some(repo_to.clone()))?;
         if repo_to.join(".git").exists() {
-            let pruned = Command::new("git")
+            let pruned = ferryman_channel::proc::command("git")
                 .arg("-C")
                 .arg(&repo_to)
                 .args(["worktree", "prune"])
@@ -972,7 +971,7 @@ fn worktrees_of(
     if !repo.join(".git").exists() {
         return Ok(trees);
     }
-    let output = Command::new("git")
+    let output = ferryman_channel::proc::command("git")
         .arg("-C")
         .arg(repo)
         .args(["worktree", "list", "--porcelain"])
@@ -1016,7 +1015,7 @@ fn worktrees_of(
 /// Why a worktree must not be set aside, when it must not: work that exists nowhere else.
 fn unsafe_to_prune(tree: &Path) -> Option<String> {
     let git = |args: &[&str]| {
-        Command::new("git")
+        ferryman_channel::proc::command("git")
             .arg("-C")
             .arg(tree)
             .args(args)
@@ -1111,7 +1110,7 @@ fn prune_stale(
             path.display()
         ));
     }
-    let pruned = Command::new("git")
+    let pruned = ferryman_channel::proc::command("git")
         .arg("-C")
         .arg(repo)
         .args(["worktree", "prune"])

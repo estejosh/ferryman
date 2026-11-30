@@ -353,7 +353,7 @@ pub fn helper_folders() -> Vec<PathBuf> {
     let mut folders: Vec<PathBuf> = std::env::var_os("PATH")
         .map(|path| std::env::split_paths(&path).collect())
         .unwrap_or_default();
-    let mut git = std::process::Command::new("git");
+    let mut git = ferryman_channel::proc::command("git");
     git.arg("--exec-path");
     #[cfg(windows)]
     {

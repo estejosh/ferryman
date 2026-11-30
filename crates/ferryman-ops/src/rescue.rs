@@ -20,7 +20,7 @@
 
 use std::{
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Stdio,
     thread,
     time::{Duration, Instant},
 };
@@ -64,7 +64,7 @@ pub fn ensure_key(machine: &str) -> Result<PathBuf> {
     std::fs::create_dir_all(&ssh)?;
     let key = ssh.join("ferryman_rescue_ed25519");
     if !key.is_file() {
-        let status = Command::new("ssh-keygen")
+        let status = ferryman_channel::proc::command("ssh-keygen")
             .args(["-q", "-t", "ed25519", "-N", "", "-C"])
             .arg(format!("ferryman-rescue@{machine}"))
             .arg("-f")
@@ -238,7 +238,7 @@ pub fn upterm_binary() -> Result<PathBuf> {
         (format!("{base}/{asset}"), &archive),
         (format!("{base}/checksums.txt"), &sums),
     ] {
-        let ok = Command::new("curl")
+        let ok = ferryman_channel::proc::command("curl")
             .args(["-fsSL", "-o"])
             .arg(to)
             .arg(&url)
@@ -255,7 +255,7 @@ pub fn upterm_binary() -> Result<PathBuf> {
         let _ = std::fs::remove_file(&sums);
         bail!("upterm download failed its checksum; nothing was installed");
     }
-    let ok = Command::new("tar")
+    let ok = ferryman_channel::proc::command("tar")
         .arg("-xzf")
         .arg(&archive)
         .arg("-C")
@@ -301,7 +301,7 @@ pub fn open(machine: &str, minutes: u64) -> Result<()> {
 
     // The shell the session runs writes the join line first. `upterm session current`
     // only works inside the session, where upterm sets its admin socket.
-    let mut host = Command::new(&upterm);
+    let mut host = ferryman_channel::proc::command(&upterm);
     host.arg("host")
         .arg("--authorized-keys")
         .arg(&allowed)
@@ -447,7 +447,7 @@ pub fn join(target: &str, this_machine: &str) -> Result<()> {
             machine
         }
     );
-    let status = Command::new("ssh")
+    let status = ferryman_channel::proc::command("ssh")
         .arg("-i")
         .arg(&key)
         .args(["-o", "IdentitiesOnly=yes"])

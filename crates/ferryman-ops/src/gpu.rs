@@ -19,7 +19,7 @@
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread::JoinHandle;
@@ -441,7 +441,7 @@ pub fn shell(command: &str) -> bool {
     } else {
         ("sh", "-c")
     };
-    Command::new(program)
+    ferryman_channel::proc::command(program)
         .args([flag, command])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -475,7 +475,7 @@ pub fn parse_smi(csv: &str) -> Vec<GpuProc> {
 /// The card's compute processes, or None when there is nothing to ask.
 #[must_use]
 pub fn sample_procs() -> Option<Vec<GpuProc>> {
-    let out = Command::new("nvidia-smi")
+    let out = ferryman_channel::proc::command("nvidia-smi")
         .args([
             "--query-compute-apps=pid,process_name,used_memory",
             "--format=csv,noheader,nounits",

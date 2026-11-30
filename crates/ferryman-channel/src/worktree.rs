@@ -9,7 +9,7 @@
 //! verify the work matches the commit.
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 use anyhow::{Context, Result, bail};
 
@@ -58,7 +58,7 @@ pub fn commit_of(repo: &Path, id: &str) -> Option<String> {
     if !is_object_id(id) {
         return None;
     }
-    let output = Command::new("git")
+    let output = crate::proc::command("git")
         .arg("-C")
         .arg(repo)
         .args(["rev-parse", "--verify", "--quiet", END_OF_OPTIONS])
@@ -78,7 +78,7 @@ pub fn descends_from(repo: &Path, ancestor: &str, of: &str) -> bool {
     if !is_object_id(of) || plain_argument(ancestor, "a base").is_err() {
         return false;
     }
-    Command::new("git")
+    crate::proc::command("git")
         .arg("-C")
         .arg(repo)
         .args(["merge-base", "--is-ancestor", END_OF_OPTIONS, ancestor, of])
@@ -94,7 +94,7 @@ pub fn is_git_repo(path: &Path) -> bool {
     let Some(dir) = path.to_str() else {
         return false;
     };
-    Command::new("git")
+    crate::proc::command("git")
         .args(["-C", dir, "rev-parse", "--is-inside-work-tree"])
         .output()
         .map(|o| o.status.success())
@@ -154,7 +154,7 @@ pub fn task_base(repo: &Path) -> (String, bool) {
 /// The short name a symbolic ref points at, e.g. `origin/main`. `None` when the
 /// ref does not exist, which is normal rather than exceptional.
 fn symbolic_ref(repo_dir: &str, name: &str) -> Option<String> {
-    let output = Command::new("git")
+    let output = crate::proc::command("git")
         .args(["-C", repo_dir, "symbolic-ref", "--short", name])
         .stderr(Stdio::null())
         .output()
@@ -167,7 +167,7 @@ fn symbolic_ref(repo_dir: &str, name: &str) -> Option<String> {
 }
 
 fn rev_exists(repo_dir: &str, rev: &str) -> bool {
-    Command::new("git")
+    crate::proc::command("git")
         .args(["-C", repo_dir, "rev-parse", "--verify", "--quiet", rev])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -185,7 +185,7 @@ fn rev_exists(repo_dir: &str, rev: &str) -> bool {
 fn belongs_to(dir: &Path, repo: &Path) -> bool {
     fn common_git_dir(path: &Path) -> Option<PathBuf> {
         let path = path.to_str()?;
-        let output = Command::new("git")
+        let output = crate::proc::command("git")
             .args([
                 "-C",
                 path,
@@ -334,11 +334,11 @@ pub fn create_worktree(repo: &Path, order_id: &str, agent: &str) -> Result<(Path
         // complaints go nowhere: "branch not found" printed during a successful repair
         // reads like a failure, and output that has to be ignored teaches people to
         // ignore output.
-        let _ = Command::new("git")
+        let _ = crate::proc::command("git")
             .args(["-C", repo_dir, "worktree", "prune"])
             .stderr(Stdio::null())
             .status();
-        let _ = Command::new("git")
+        let _ = crate::proc::command("git")
             .args(["-C", repo_dir, "branch", "-D", END_OF_OPTIONS, &branch])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -354,7 +354,7 @@ pub fn create_worktree(repo: &Path, order_id: &str, agent: &str) -> Result<(Path
             repo.display()
         );
     }
-    let status = Command::new("git")
+    let status = crate::proc::command("git")
         .args([
             "-C",
             repo_dir,
@@ -376,7 +376,7 @@ pub fn create_worktree(repo: &Path, order_id: &str, agent: &str) -> Result<(Path
 /// The commit at the tip of a worktree's branch, to sign into the result.
 pub fn worktree_head(repo: &Path, branch: &str) -> Result<String> {
     plain_argument(branch, "the branch")?;
-    let output = Command::new("git")
+    let output = crate::proc::command("git")
         .args([
             "-C",
             repo.to_str().context("repo path is not valid UTF-8")?,
@@ -411,7 +411,7 @@ pub fn worktree_head(repo: &Path, branch: &str) -> Result<String> {
 /// the top level. Requiring that exactly closes the hole, and turns "some ancestor is a
 /// repo" from a silent data leak into a refusal that names the directory it found.
 fn is_a_worktree_root(worktree: &Path, dir: &str) -> Result<()> {
-    let output = Command::new("git")
+    let output = crate::proc::command("git")
         .args(["-C", dir, "rev-parse", "--show-toplevel"])
         .output()
         .with_context(|| format!("git rev-parse in {dir}"))?;
@@ -451,7 +451,7 @@ pub fn status_of(worktree: &Path) -> Result<String> {
         .to_str()
         .context("worktree path is not valid UTF-8")?;
     is_a_worktree_root(worktree, dir)?;
-    let output = Command::new("git")
+    let output = crate::proc::command("git")
         .args(["-C", dir, "status", "--porcelain"])
         .output()
         .with_context(|| format!("git status in {dir}"))?;
@@ -496,7 +496,7 @@ pub fn commit_all(worktree: &Path, agent: &str, message: &str) -> Result<Option<
     if status_of(worktree)?.trim().is_empty() {
         return Ok(None);
     }
-    let status = Command::new("git")
+    let status = crate::proc::command("git")
         .args(["-C", dir, "add", "-A"])
         .status()
         .context("git add -A in the worktree")?;
@@ -504,7 +504,7 @@ pub fn commit_all(worktree: &Path, agent: &str, message: &str) -> Result<Option<
         bail!("git add -A failed in {dir}");
     }
     let author = format!("{agent} <{agent}@ferryman.invalid>");
-    let output = Command::new("git")
+    let output = crate::proc::command("git")
         .args([
             "-C",
             dir,
@@ -534,7 +534,7 @@ pub fn commit_all(worktree: &Path, agent: &str, message: &str) -> Result<Option<
 
 /// The commit a worktree is currently on, read from inside the worktree itself.
 pub fn head_of(worktree: &Path) -> Result<String> {
-    let output = Command::new("git")
+    let output = crate::proc::command("git")
         .args([
             "-C",
             worktree
@@ -560,7 +560,7 @@ pub fn changed_paths(worktree: &Path, base: &str) -> Result<Vec<String>> {
         bail!("there is no base commit to compare against");
     }
     plain_argument(base, "the base commit")?;
-    let output = Command::new("git")
+    let output = crate::proc::command("git")
         .args([
             "-C",
             worktree
@@ -601,7 +601,7 @@ pub fn push_branch(repo: &Path, remote: &str, branch: &str) -> Result<()> {
     let dir = repo.to_str().context("repo path is not valid UTF-8")?;
     plain_argument(remote, "the remote")?;
     plain_argument(branch, "the branch")?;
-    let output = Command::new("git")
+    let output = crate::proc::command("git")
         .args([
             "-C",
             dir,
@@ -632,7 +632,7 @@ pub fn remove_worktree(repo: &Path, branch: &str) -> Result<()> {
     let parent = repo.parent().context("repo has no parent")?;
     let dir = parent.join(branch);
     if dir.exists() {
-        let status = Command::new("git")
+        let status = crate::proc::command("git")
             .args([
                 "-C",
                 repo_dir,
@@ -647,7 +647,7 @@ pub fn remove_worktree(repo: &Path, branch: &str) -> Result<()> {
             bail!("git worktree remove {branch} failed");
         }
     }
-    let _ = Command::new("git")
+    let _ = crate::proc::command("git")
         .args(["-C", repo_dir, "branch", "-D", END_OF_OPTIONS, branch])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -674,7 +674,7 @@ pub fn retire_worktree(repo: &Path, branch: &str, base: &str) -> Result<bool> {
     let parent = repo.parent().context("repo has no parent")?;
     let dir = parent.join(branch);
     if dir.exists() {
-        let status = Command::new("git")
+        let status = crate::proc::command("git")
             .args([
                 "-C",
                 repo_dir,
@@ -691,7 +691,7 @@ pub fn retire_worktree(repo: &Path, branch: &str, base: &str) -> Result<bool> {
     }
     let kept = has_commits_beyond(repo, branch, base);
     if !kept {
-        let _ = Command::new("git")
+        let _ = crate::proc::command("git")
             .args(["-C", repo_dir, "branch", "-D", END_OF_OPTIONS, branch])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -712,7 +712,7 @@ pub fn has_commits_beyond(repo: &Path, branch: &str, base: &str) -> bool {
     if plain_argument(base, "the base").is_err() || plain_argument(branch, "the branch").is_err() {
         return true;
     }
-    let output = Command::new("git")
+    let output = crate::proc::command("git")
         .args([
             "-C",
             dir,
@@ -747,12 +747,12 @@ mod tests {
                 .as_nanos()
         ));
         fs::create_dir_all(&base).unwrap();
-        let status = Command::new("git")
+        let status = crate::proc::command("git")
             .args(["-C", base.to_str().unwrap(), "init", "-q", "--template="])
             .status()
             .unwrap();
         assert!(status.success());
-        let _ = Command::new("git")
+        let _ = crate::proc::command("git")
             .args([
                 "-C",
                 base.to_str().unwrap(),
@@ -761,7 +761,7 @@ mod tests {
                 "t@example.com",
             ])
             .status();
-        let _ = Command::new("git")
+        let _ = crate::proc::command("git")
             .args([
                 "-C",
                 base.to_str().unwrap(),
@@ -771,10 +771,10 @@ mod tests {
             ])
             .status();
         fs::write(base.join("f.txt"), "hello").unwrap();
-        let _ = Command::new("git")
+        let _ = crate::proc::command("git")
             .args(["-C", base.to_str().unwrap(), "add", "f.txt"])
             .status();
-        let _ = Command::new("git")
+        let _ = crate::proc::command("git")
             .args(["-C", base.to_str().unwrap(), "commit", "-q", "-m", "init"])
             .status();
         base
@@ -783,7 +783,7 @@ mod tests {
     fn run_git(repo: &Path, args: &[&str]) {
         let mut full = vec!["-C", repo.to_str().unwrap()];
         full.extend_from_slice(args);
-        let status = Command::new("git").args(&full).status().unwrap();
+        let status = crate::proc::command("git").args(&full).status().unwrap();
         assert!(status.success(), "git {args:?} failed");
     }
 
@@ -964,7 +964,7 @@ mod tests {
         fs::write(dir.join("x.txt"), "work").unwrap();
         commit_all(&dir, "fang", "ENG-4: work").unwrap().unwrap();
 
-        let out = Command::new("git")
+        let out = crate::proc::command("git")
             .args([
                 "-C",
                 repo.to_str().unwrap(),
@@ -1119,7 +1119,7 @@ mod tests {
         assert_eq!(commit_of(&repo, &head).as_deref(), Some(head.as_str()));
         assert_eq!(commit_of(&repo, "HEAD"), None, "a rev is not an id");
         assert_eq!(commit_of(&repo, &"1".repeat(40)), None, "not in this repo");
-        let tree = Command::new("git")
+        let tree = crate::proc::command("git")
             .args(["-C", repo.to_str().unwrap(), "rev-parse", "HEAD^{tree}"])
             .output()
             .unwrap();

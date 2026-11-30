@@ -29,7 +29,7 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::{Duration as StdDuration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -144,7 +144,7 @@ fn any_match(globs: &[String], path: &str) -> bool {
 // ---------------------------------------------------------------------------------------
 
 fn git_env(dir: &Path, args: &[&str], env: &[(String, String)]) -> Result<String> {
-    let mut command = Command::new("git");
+    let mut command = crate::proc::command("git");
     command
         .arg("-C")
         .arg(dir)
@@ -173,7 +173,7 @@ fn git(dir: &Path, args: &[&str]) -> Result<String> {
 }
 
 fn git_ok(dir: &Path, args: &[&str]) -> bool {
-    Command::new("git")
+    crate::proc::command("git")
         .arg("-C")
         .arg(dir)
         .args(args)
@@ -227,7 +227,7 @@ pub fn same_path(a: &Path, b: &Path) -> bool {
 }
 
 fn git_version() -> Option<(u32, u32)> {
-    let out = Command::new("git").arg("--version").output().ok()?;
+    let out = crate::proc::command("git").arg("--version").output().ok()?;
     let text = String::from_utf8_lossy(&out.stdout).into_owned();
     let version = text.split_whitespace().nth(2)?;
     let mut parts = version.split('.').map(|p| p.parse::<u32>().ok());
@@ -1282,7 +1282,7 @@ pub fn release_session(gitdir: &Path, session: &str) {
 pub fn pid_alive(pid: u32) -> bool {
     #[cfg(unix)]
     {
-        Command::new("kill")
+        crate::proc::command("kill")
             .args(["-0", &pid.to_string()])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -1291,7 +1291,7 @@ pub fn pid_alive(pid: u32) -> bool {
     }
     #[cfg(windows)]
     {
-        Command::new("tasklist")
+        crate::proc::command("tasklist")
             .args(["/FI", &format!("PID eq {pid}"), "/NH"])
             .output()
             .map_or(true, |o| {

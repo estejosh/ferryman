@@ -12,7 +12,6 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
@@ -221,7 +220,7 @@ fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 fn git_out(dir: &Path, args: &[&str]) -> Result<Vec<u8>> {
-    let output = Command::new("git")
+    let output = crate::proc::command("git")
         .arg("-C")
         .arg(dir)
         .args(args)
@@ -897,7 +896,7 @@ pub fn accept(
     let patch_arg = patch_arg.strip_prefix(r"\\?\").unwrap_or(&patch_arg);
     let name = format!("user.name={agent}");
     let email = format!("user.email={agent}@ferryman.invalid");
-    let applied = Command::new("git")
+    let applied = crate::proc::command("git")
         .arg("-C")
         .arg(workspace)
         .args(["-c", &name, "-c", &email, "-c", "commit.gpgsign=false"])
@@ -1079,7 +1078,7 @@ mod tests {
     }
 
     fn git(dir: &Path, args: &[&str]) -> String {
-        let output = Command::new("git")
+        let output = crate::proc::command("git")
             .arg("-C")
             .arg(dir)
             .args(args)

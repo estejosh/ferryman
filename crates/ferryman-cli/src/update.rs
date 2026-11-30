@@ -201,7 +201,7 @@ async fn apply_inner(tag: &str, pinned: Option<&str>) -> Result<String> {
     // `tar` reads both .tar.gz and .zip, and ships with Windows 10 and later as well as
     // macOS and Linux - so one code path covers every platform we publish for, with no
     // archive crate to keep current.
-    let status = std::process::Command::new("tar")
+    let status = ferryman_channel::proc::command("tar")
         .arg("-xf")
         .arg(&archive_path)
         .arg("-C")

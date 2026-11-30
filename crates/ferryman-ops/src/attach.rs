@@ -26,7 +26,6 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 use ferryman_channel::ferry::{Entry, Root};
@@ -168,7 +167,7 @@ fn exclude_file(clone: &Path) -> Result<PathBuf> {
     if dot_git.is_dir() {
         return Ok(dot_git.join("info").join("exclude"));
     }
-    let out = Command::new("git")
+    let out = ferryman_channel::proc::command("git")
         .arg("-C")
         .arg(clone)
         .args(["rev-parse", "--git-path", "info/exclude"])

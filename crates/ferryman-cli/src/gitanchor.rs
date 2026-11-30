@@ -346,7 +346,7 @@ pub fn sign_with_ssh(payload: &str, key: &Path, scratch: &Path) -> Result<String
     // did not intend is a different payload and a signature that verifies nowhere.
     std::fs::write(&file, payload.as_bytes()).context("write the payload to sign")?;
 
-    let output = std::process::Command::new("ssh-keygen")
+    let output = ferryman_channel::proc::command("ssh-keygen")
         .arg("-Y")
         .arg("sign")
         .arg("-f")

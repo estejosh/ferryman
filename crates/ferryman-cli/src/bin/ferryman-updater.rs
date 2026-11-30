@@ -19,7 +19,6 @@ use serde::Serialize;
 use std::{
     fs,
     path::{Path, PathBuf},
-    process::Command,
 };
 
 #[derive(Parser)]
@@ -201,7 +200,7 @@ fn update_bridge(checkout: &Path, branch: &str, confirm: bool) -> Result<()> {
     Ok(())
 }
 fn run(cwd: &Path, args: &[&str]) -> Result<String> {
-    let output = Command::new("git")
+    let output = ferryman_channel::proc::command("git")
         .args(args)
         .current_dir(cwd)
         .output()

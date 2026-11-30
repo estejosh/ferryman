@@ -7,7 +7,7 @@
 //! is killed and reported. `FERRYMAN_MCP_TIMEOUT_SECS` changes the default.
 
 use std::io::{BufRead, BufReader, Write};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, ChildStdin, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
@@ -64,7 +64,7 @@ impl McpClient {
     /// `call_timeout` for each tool call.
     pub fn connect_with(spec: &str, timeout: Duration, call_timeout: Duration) -> Result<Self> {
         let (command, args) = split_server(spec)?;
-        let mut child = Command::new(&command)
+        let mut child = ferryman_channel::proc::command(&command)
             .args(&args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

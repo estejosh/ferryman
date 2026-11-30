@@ -12,7 +12,7 @@
 //! command the worker would have run.
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 use ferryman_channel::ProjectRoute;
 use ferryman_channel::work::{ExplicitNeeds, ResourceHints};
@@ -76,7 +76,7 @@ pub fn snifrig_on_path() -> Option<PathBuf> {
 /// Whether the snifrig on this machine has the can-i-start check the proposal relies on.
 #[must_use]
 pub fn has_can_i_start(snifrig: &Path) -> bool {
-    Command::new(snifrig)
+    ferryman_channel::proc::command(snifrig)
         .args(["can-i-start", "--help"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())

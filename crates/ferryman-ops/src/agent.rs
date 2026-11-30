@@ -1641,13 +1641,15 @@ async fn run_agent(
     // The agent CLI, not Ferryman, is what makes a machine unusable: the loop idles at
     // about 5 MB, the thing it starts is measured in hundreds. Below-normal is set at
     // spawn on Windows, where the API is safe to use, so there is no window at full
-    // priority.
+    // priority. No window either: the agent runs in the background (ferryman_channel::proc).
     #[cfg(windows)]
     // tokio's Command carries its own inherent `creation_flags` on Windows, so the
     // std CommandExt trait is deliberately not imported - doing so is an unused import
     // that only a Windows build reports, which is exactly the kind of warning a
     // Linux-only clippy run cannot catch.
-    command.creation_flags(crate::priority::BELOW_NORMAL_PRIORITY_CLASS);
+    command.creation_flags(
+        crate::priority::BELOW_NORMAL_PRIORITY_CLASS | ferryman_channel::proc::no_window_flags(),
+    );
     let mut child = command
         .spawn()
         .with_context(|| format!("start '{binary}'; is it installed and on PATH?"))?;
@@ -2485,11 +2487,11 @@ pub fn worker_alive(attachment: &Path, agent: &str) -> bool {
 /// children: a worker never judges another machine's processes.
 fn kill_pid(pid: u32) {
     #[cfg(unix)]
-    let _ = std::process::Command::new("kill")
+    let _ = ferryman_channel::proc::command("kill")
         .arg(pid.to_string())
         .status();
     #[cfg(windows)]
-    let _ = std::process::Command::new("taskkill")
+    let _ = ferryman_channel::proc::command("taskkill")
         .args(["/PID", &pid.to_string(), "/T", "/F"])
         .status();
     #[cfg(not(any(unix, windows)))]
@@ -7177,7 +7179,7 @@ mod tests {
     async fn a_silent_agent_is_killed_as_frozen() {
         // `sleep` prints nothing, so a one-second stall window must kill it long before
         // the thirty seconds it would otherwise run. Skips where there is no `sleep`.
-        if std::process::Command::new("sleep")
+        if ferryman_channel::proc::command("sleep")
             .arg("0")
             .status()
             .is_err()
@@ -7229,7 +7231,7 @@ mod tests {
     }
 
     fn run_git(dir: &Path, args: &[&str]) -> String {
-        let out = std::process::Command::new("git")
+        let out = ferryman_channel::proc::command("git")
             .arg("-C")
             .arg(dir)
             .args(args)
@@ -7245,7 +7247,7 @@ mod tests {
     }
 
     fn init_bare(remote: &Path) {
-        let status = std::process::Command::new("git")
+        let status = ferryman_channel::proc::command("git")
             .args(["init", "--bare", "--template=", remote.to_str().unwrap()])
             .status()
             .expect("run git init --bare");
@@ -10385,13 +10387,13 @@ mod engine_usage_tests {
         assert!(!super::may_kill_orphan(u32::MAX - 1, "anything"));
         // A stranger's process, whatever its pid, is left alone.
         let mut stranger = if cfg!(windows) {
-            std::process::Command::new("ping")
+            ferryman_channel::proc::command("ping")
                 .args(["-n", "30", "127.0.0.1"])
                 .stdout(std::process::Stdio::null())
                 .spawn()
                 .unwrap()
         } else {
-            std::process::Command::new("sleep")
+            ferryman_channel::proc::command("sleep")
                 .arg("30")
                 .spawn()
                 .unwrap()
