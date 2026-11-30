@@ -69,6 +69,14 @@ fn choose(forced: Option<&str>, host: &str) -> Result<String> {
 /// correctly configured machine it announced "nothing for agent right now" while work sat
 /// waiting. Every command that acts on behalf of an agent now resolves it the same way.
 pub fn resolve(explicit: Option<String>, attachment: &Path) -> Result<String> {
+    // A second identity on one machine (a head service next to the worker) shares the
+    // attachment, and so `agent.toml`. It says who it is with `--as`, or `FERRYMAN_AS` in
+    // its service environment, and that beats the file the worker's name sits in.
+    let explicit = explicit.or_else(|| {
+        std::env::var("FERRYMAN_AS")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+    });
     if let Some(name) = explicit {
         let slugged = slug(&name);
         if slugged.is_empty() {

@@ -3,6 +3,7 @@
 ## Unreleased
 
 Every chat session gets its own seat. `ferry seat create <alias> --project <p>` makes an identity, key and charter for one chat session; `ferry seat approve` is the master's one tap (Worker until then, Member after). The MCP connector signs as the seat (`ferry mcp serve --as`), and `ferry channel order|claim|submit` take `--as`. An order addressed to a seat, or filed by a seat with no address, is offered to that seat alone and never to a worker; `ferry_join` returns the seat's charter (docs/SEATS.md). A seat hands an order to another name only when its charter says `--may-assign`; the check runs when the order is filed. `ferry work hand-in` refuses the shared main checkout and finds the channel from a linked worktree.
+A head identity can sit next to the worker on one machine (docs/HEAD_IDENTITY.md). `--as <identity>` (or `FERRYMAN_AS`) picks the identity for any command that took `--agent`, ahead of the shared `agent.toml`. An order addressed to an exact roster name is for that identity alone, a `head` is not reached by a machine address, and `claim_order` ignores an agent the order is not addressed to. `ferry channel secret reseal` seals a secret to a new identity.
 
 ## v0.6.4 - 2026-11-22
 

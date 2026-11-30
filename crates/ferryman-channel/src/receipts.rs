@@ -1590,6 +1590,24 @@ mod tests {
     }
 
     #[test]
+    fn two_identities_on_one_machine_each_get_their_own_presence() {
+        let (_t, route, fang, nebra, _) = channel();
+        let now = Utc::now();
+        for who in [&fang, &nebra] {
+            assert!(refresh_presence(&route, who, "same-box", "0", None, false, now).unwrap());
+        }
+        let listed = list_presence(&route).unwrap();
+        let mut names: Vec<_> = listed.iter().map(|(p, _)| p.agent.as_str()).collect();
+        names.sort();
+        assert_eq!(names, ["fang", "nebra"]);
+        assert!(
+            listed
+                .iter()
+                .all(|(p, c)| p.machine == "same-box" && *c == SignatureCheck::Valid)
+        );
+    }
+
+    #[test]
     fn an_unsigned_presence_is_listed_but_does_not_count_as_seen() {
         let (_t, route, _, _, _) = channel();
         let fake = Presence {
