@@ -32,7 +32,7 @@ Last reviewed: 2026-12-01
 ## Next steps
 1. write the report generator against the local notes folder
 2. add a test that a report has every section
-3. show a real report to Josh
+3. show a real report to the master
 
 ## Blockers
 - none

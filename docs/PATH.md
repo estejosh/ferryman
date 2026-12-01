@@ -1,7 +1,7 @@
 # PATH.md: a project's stage and what moves it on
 
 Every project has a `PATH.md` at the root of its repo. The project's own session writes it once;
-Josh approves each stage change with one tap in Telegram. The template is
+The master approves each stage change with one tap in Telegram. The template is
 `docs/templates/PATH.md`; a filled-in example is `examples/path-project/PATH.md`.
 
 ## Sections
@@ -42,10 +42,10 @@ only commands you would run yourself. A stage with no criteria never counts as d
 - `ferry path show <project>`: the stage, stage list, next stage, next steps, blockers.
 - `ferry path check <project>`: each criterion of the current stage, met or open.
 - `ferry path propose-advance <project>`: when every criterion of the current stage holds, raises one
-  tap to Josh ("move from X to Y?", approve / reject). Otherwise it says what is open and raises nothing.
+  tap to the master ("move from X to Y?", approve / reject). Otherwise it says what is open and raises nothing.
   It asks once per stage change. It always asks; it never moves the stage itself.
 
-The project changes the `Stage:` line itself, in a commit, after Josh approves. Ferryman does not
+The project changes the `Stage:` line itself, in a commit, after The master approves. Ferryman does not
 edit PATH.md.
 
 `<project>` may be left out when you stand inside the project folder.
@@ -53,7 +53,7 @@ edit PATH.md.
 ## Stage flow
 
 `idea` -> `prototype` -> `beta` -> `release` -> `maintain` (the project may rename these). Moving into
-`release` is always a tap to Josh, never a silent advance.
+`release` is always a tap to the master, never a silent advance.
 
 ## Ferryman's `ferry_catchup`
 

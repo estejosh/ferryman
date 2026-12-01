@@ -325,7 +325,7 @@ Last reviewed: 2026-12-01
 ## Next steps
 1. wire the demo to the sample data
 2. write the README
-3. ask Josh for feedback
+3. ask the master for feedback
 4. not shown
 
 ## Blockers
