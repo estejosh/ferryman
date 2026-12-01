@@ -4361,6 +4361,28 @@ fn read_pin(attachment: &Path, name: &str) -> Option<String> {
     Some(pinned)
 }
 
+/// Every roster name whose published key is not the one this machine pinned for it: the
+/// change [`read_agent_roster`] quietly reverts, reported as [`SignatureCheck::KeyChanged`]
+/// (ADR 0034: a steward tripwire). A name with no pin yet is not a change.
+///
+/// # Errors
+/// The channel's `agents/` folder could not be read.
+pub fn key_changes(communications: &Path) -> Result<Vec<(String, SignatureCheck)>> {
+    let attachment = communications.parent().unwrap_or(communications);
+    let mut out = Vec::new();
+    for agent in fold_case_variants(read_roster_in(&communications.join("agents"))?) {
+        let Some(presented) = agent.public_key.filter(|k| !k.is_empty()) else {
+            continue;
+        };
+        if let Some(known) = read_pin(attachment, &agent.name)
+            && known != presented
+        {
+            out.push((agent.name, SignatureCheck::KeyChanged { known, presented }));
+        }
+    }
+    Ok(out)
+}
+
 /// Pin `key` for `name`. Best-effort: a read-only attachment must not break the roster.
 ///
 /// The legacy file is left where it is. Removing it would be tidier and is not worth the

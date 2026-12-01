@@ -6,7 +6,7 @@
 //! Revocations are the only thing that reaches Josh (one notice each). Forgejo deploy keys
 //! are ADR 0034 section 3 and are not touched here.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::{LazyLock, Mutex, PoisonError};
 use std::time::{Duration as StdDuration, Instant};
@@ -19,8 +19,8 @@ use crate::lease::{self, GrantStatus, LeaseToken};
 use crate::notices::{self, Level, Notice};
 use crate::receipts::{self, Presence};
 use crate::{
-    AgentIdentity, AgentRoute, ProjectRoute, SignatureCheck, canonical_agent_name,
-    is_safe_component, ledger, master,
+    AgentIdentity, AgentRoute, ProjectRoute, SignatureCheck, adversary, canonical_agent_name,
+    is_safe_component, key_changes, ledger, master,
 };
 
 const HOUR: i64 = 3600;
@@ -33,6 +33,9 @@ const RENEW_BELOW_SECS: i64 = 6 * HOUR;
 /// The length of a steward lease when it is issued or renewed.
 const LEASE_SECS: i64 = 26 * HOUR;
 const WEEK_SECS: i64 = 7 * 24 * HOUR;
+/// Tripwire reasons (ADR 0034, section 1), carried into the revocation and its notice.
+const BAD_SIGNATURE: &str = "its signed presence does not verify against the roster key";
+const KEY_CHANGED: &str = "a different key is presented under its pinned name";
 /// Ledger kind for a would-be denial. Read by [`status`].
 pub const WOULD_DENY: &str = "grant-would-deny";
 /// ponytail: one would-deny line per (project, agent, role) per hour, kept in memory. A
@@ -128,7 +131,7 @@ fn lapse_recorded(route: &ProjectRoute, agent: &str, since: DateTime<Utc>) -> Re
     }))
 }
 
-fn tell_revoked(dir: Option<&Path>, agent: &str, now: DateTime<Utc>) -> Result<()> {
+fn tell_revoked(dir: Option<&Path>, agent: &str, reason: &str, now: DateTime<Utc>) -> Result<()> {
     let Some(dir) = dir else {
         return Ok(());
     };
@@ -140,8 +143,8 @@ fn tell_revoked(dir: Option<&Path>, agent: &str, now: DateTime<Utc>) -> Result<(
             state: "revoked".into(),
             level: Level::Act,
             text: format!(
-                "Revoked {agent}'s steward lease: its signed presence does not verify against \
-                 the roster key. Its access under the steward lease has ended."
+                "Revoked {agent}'s steward lease: {reason}. Its access under the steward lease \
+                 has ended."
             ),
             at: now,
         },
@@ -170,13 +173,24 @@ pub fn run(
     }
     let admitted = master::admitted_at(&route.communications, &route.agents);
     let presence = receipts::list_presence(route)?;
+    // The tripwires read once per pass: a pinned name showing a different key, and an
+    // unanswered adversary Block on a hand-in from the last week.
+    // ponytail: a week bounds what an old Block can do at rollout; per-lease tracking if
+    // a Block older than that ever needs to count.
+    let mut trips: BTreeMap<String, String> = key_changes(&route.communications)?
+        .into_iter()
+        .map(|(name, _)| (canonical_agent_name(&name), KEY_CHANGED.to_owned()))
+        .collect();
+    for (name, why) in adversary::blocked_builders(route, now - Duration::seconds(WEEK_SECS)) {
+        trips.entry(name).or_insert(why);
+    }
     for agent in &route.agents {
         let name = canonical_agent_name(&agent.name);
         if name == me_name || !is_safe_component(&name) {
             continue;
         }
         pass_for_agent(
-            route, me, now, notice_dir, &admitted, &presence, agent, &name, &mut pass,
+            route, me, now, notice_dir, &admitted, &presence, &trips, agent, &name, &mut pass,
         )?;
     }
     Ok(pass)
@@ -188,15 +202,20 @@ fn pass_for_agent(
     me: &AgentIdentity,
     now: DateTime<Utc>,
     notice_dir: Option<&Path>,
-    admitted: &std::collections::BTreeSet<String>,
+    admitted: &BTreeSet<String>,
     presence: &[(Presence, SignatureCheck)],
+    trips: &BTreeMap<String, String>,
     agent: &AgentRoute,
     name: &str,
     pass: &mut Pass,
 ) -> Result<()> {
     let seen = presence_of(presence, name);
     let heartbeat = seen.map(|(p, _)| p.seen_at);
-    let tripped = seen.is_some_and(|(_, check)| matches!(check, SignatureCheck::Invalid));
+    let tripped = if seen.is_some_and(|(_, check)| matches!(check, SignatureCheck::Invalid)) {
+        Some(BAD_SIGNATURE)
+    } else {
+        trips.get(name).map(String::as_str)
+    };
     let id = lease_id(name);
     let token = lease::read_grant(route, name, &id)?;
     let status = match &token {
@@ -205,16 +224,10 @@ fn pass_for_agent(
     };
 
     // Tripwire: revoke a live lease at once; never issue to a tripped agent.
-    if tripped {
+    if let Some(reason) = tripped {
         if status == Some(GrantStatus::Active) {
-            lease::revoke_grant(
-                route,
-                me,
-                name,
-                &id,
-                Some("its signed presence does not verify against the roster key"),
-            )?;
-            tell_revoked(notice_dir, name, now)?;
+            lease::revoke_grant(route, me, name, &id, Some(reason))?;
+            tell_revoked(notice_dir, name, reason, now)?;
             pass.revoked.push(name.to_owned());
         }
         return Ok(());
@@ -595,6 +608,184 @@ mod tests {
                 .is_empty()
         );
         assert_eq!(fs::read_dir(notices_dir.join("inbox")).unwrap().count(), 1);
+    }
+
+    fn notice_texts(dir: &Path) -> Vec<String> {
+        fs::read_dir(dir.join("inbox"))
+            .unwrap()
+            .map(|e| fs::read_to_string(e.unwrap().path()).unwrap())
+            .collect()
+    }
+
+    fn revocation_reason(route: &ProjectRoute) -> String {
+        ledger::read_ledger(route)
+            .unwrap()
+            .entries
+            .iter()
+            .find(|e| e.kind == "grant-revoke")
+            .map(|e| e.summary.clone())
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn a_different_key_under_a_pinned_name_revokes_the_lease() {
+        let dir = tempfile::tempdir().unwrap();
+        let (route, ada, bob) = fixture(dir.path());
+        let notices_dir = dir.path().join("notices");
+        for agent in &route.agents {
+            crate::register_agent(&route, agent).unwrap();
+        }
+        // First sight pins bob's key.
+        crate::read_agent_roster(&route.communications).unwrap();
+        let now = Utc::now();
+        beat(&route, &bob, now);
+        assert_eq!(
+            run(&route, &ada, now, Some(&notices_dir)).unwrap().issued,
+            vec!["bob"]
+        );
+
+        // Someone publishes another key under bob's name.
+        let forger = AgentIdentity::from_seed("bob", [42u8; 32]);
+        let mut forged = route
+            .agents
+            .iter()
+            .find(|a| a.name == "bob")
+            .unwrap()
+            .clone();
+        forged.public_key = Some(forger.public_key_hex());
+        crate::register_agent(&route, &forged).unwrap();
+
+        let pass = run(&route, &ada, now, Some(&notices_dir)).unwrap();
+        assert_eq!(pass.revoked, vec!["bob"]);
+        assert_eq!(
+            lease::grant_status(&route, &lease_of(&route, "bob").unwrap()).unwrap(),
+            GrantStatus::Revoked
+        );
+        let texts = notice_texts(&notices_dir);
+        assert_eq!(texts.len(), 1);
+        assert!(texts[0].contains(KEY_CHANGED), "{texts:?}");
+        assert!(revocation_reason(&route).contains(KEY_CHANGED));
+    }
+
+    #[test]
+    fn an_adversary_block_on_a_hand_in_revokes_the_lease() {
+        use crate::adversary::{self, AdversaryFinding, Trigger, Verdict};
+        use crate::receipts::EngineReport;
+        let dir = tempfile::tempdir().unwrap();
+        let (mut route, ada, bob) = fixture(dir.path());
+        let notices_dir = dir.path().join("notices");
+        let carol = AgentIdentity::from_seed("carol", [9u8; 32]);
+        route.agents.push(AgentRoute {
+            name: "carol".into(),
+            role: "worker".into(),
+            capabilities: Vec::new(),
+            public_key: Some(carol.public_key_hex()),
+            encryption_key: None,
+        });
+        for agent in &route.agents {
+            crate::register_agent(&route, agent).unwrap();
+        }
+        let engine = EngineReport {
+            name: "deepseek".into(),
+            kind: "http".into(),
+            model: None,
+            tier: "judge".into(),
+            paid: "prepaid".into(),
+            state: "up".into(),
+            until: None,
+            reason: None,
+            latency_ms: None,
+            balance: None,
+            checked_at: None,
+            trust: None,
+            billing: None,
+            class: None,
+            capabilities: None,
+            proof: None,
+        };
+        receipts::refresh_engines(
+            &route,
+            &carol,
+            "grouchly",
+            "0.0.0",
+            vec![engine],
+            Utc::now(),
+        )
+        .unwrap();
+
+        // bob hands in t-1 r1.
+        let mut order = crate::Order {
+            id: "t-1".into(),
+            project_id: "hone".into(),
+            issued_by: "ada".into(),
+            assigned_to: None,
+            created_at: Utc::now(),
+            payload: serde_json::json!({ "task": "t-1 work" }),
+            requires_review: true,
+            requires_approval: false,
+            depends_on: Vec::new(),
+            signed_by: None,
+            signature: None,
+            result_contract: None,
+            interface: None,
+            touches: Vec::new(),
+            needs: None,
+            allow_overlap: false,
+            priority: None,
+        };
+        ada.sign_order(&mut order);
+        crate::issue_order(&route, &order).unwrap();
+        let mut result = crate::TaskResult {
+            order_id: "t-1".into(),
+            agent: "bob".into(),
+            revision: 1,
+            submitted_at: Utc::now(),
+            payload: serde_json::json!({ "output": "done", "engine": "qwen" }),
+            signed_by: None,
+            signature: None,
+        };
+        bob.sign_result(&mut result);
+        crate::submit_result(&route, &result).unwrap();
+
+        let now = Utc::now();
+        beat(&route, &bob, now);
+        assert_eq!(
+            run(&route, &ada, now, Some(&notices_dir)).unwrap().issued,
+            vec!["bob"]
+        );
+
+        // carol's adversary blocks it.
+        adversary::record(
+            &route,
+            &carol,
+            AdversaryFinding {
+                order_id: "t-1".into(),
+                revision: 1,
+                trigger: Trigger::PreDone,
+                subject: "t-1".into(),
+                engine: "deepseek".into(),
+                model: None,
+                machine: "grouchly".into(),
+                same_engine: false,
+                verdict: Verdict::Block,
+                findings: Vec::new(),
+                created_at: Utc::now(),
+                result_digest: String::new(),
+                signed_by: String::new(),
+                signature: String::new(),
+            },
+        )
+        .unwrap();
+
+        let pass = run(&route, &ada, Utc::now(), Some(&notices_dir)).unwrap();
+        assert_eq!(pass.revoked, vec!["bob"]);
+        let texts = notice_texts(&notices_dir);
+        assert_eq!(texts.len(), 1);
+        assert!(
+            texts[0].contains("adversary blocked its hand-in t-1 r1"),
+            "{texts:?}"
+        );
+        assert!(revocation_reason(&route).contains("adversary blocked"));
     }
 
     #[test]

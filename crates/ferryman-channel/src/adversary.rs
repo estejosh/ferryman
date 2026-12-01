@@ -1252,6 +1252,42 @@ pub fn list_standings(route: &ProjectRoute) -> Survey {
     all
 }
 
+/// The agents whose hand-in carries a Block nobody overrode (ADR 0034: a steward tripwire),
+/// each with why, by canonical name. Only a Block on a subject's newest verified revision,
+/// recorded at or after `since`, counts: a hand-in redone since, or an old Block, does not.
+#[must_use]
+pub fn blocked_builders(
+    route: &ProjectRoute,
+    since: DateTime<Utc>,
+) -> std::collections::BTreeMap<String, String> {
+    let mut out = std::collections::BTreeMap::new();
+    for subject in subjects(route) {
+        let (_, built) = subject_results(route, &subject);
+        let Some(newest) = built.iter().map(|b| b.revision).max() else {
+            continue;
+        };
+        for standing in survey(route, &subject).standings {
+            let finding = &standing.finding;
+            if finding.revision != newest
+                || finding.created_at < since
+                || !standing.unresolved_block()
+            {
+                continue;
+            }
+            for b in built.iter().filter(|b| b.revision == newest) {
+                out.entry(crate::canonical_agent_name(&b.who))
+                    .or_insert_with(|| {
+                        format!(
+                            "the adversary blocked its hand-in {subject} r{newest} ({})",
+                            finding.describe()
+                        )
+                    });
+            }
+        }
+    }
+    out
+}
+
 /// The revision a lock of `contract` is decided on: its newest provider result, or 0 while
 /// no provider has one and the contract's shapes stand alone.
 #[must_use]

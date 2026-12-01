@@ -1707,8 +1707,18 @@ async fn invite_teammate(
         "access_days": invite.access_days,
         "windows": format!("irm https://raw.githubusercontent.com/estejosh/ferryman/main/scripts/join.ps1 | iex; ferry-join {code}"),
         "unix": format!("curl -fsSL https://raw.githubusercontent.com/estejosh/ferryman/main/scripts/join.sh | sh -s -- {code}"),
-        "grants_required": grants_flipped || route.requires_grants(),
+        "grant_mode": grant_mode_name(route.grant_mode()),
+        "grants_required": grants_flipped || route.grant_mode() == ferryman_channel::GrantMode::Required,
     })))
+}
+
+/// `open`, `audit` or `required`, as `bridge.toml` spells it.
+fn grant_mode_name(mode: ferryman_channel::GrantMode) -> &'static str {
+    match mode {
+        ferryman_channel::GrantMode::Open => "open",
+        ferryman_channel::GrantMode::Audit => "audit",
+        ferryman_channel::GrantMode::Required => "required",
+    }
 }
 
 /// Publish the operator's public key to a project's roster if it is not there yet.
@@ -2009,7 +2019,8 @@ async fn master_init(
     );
     Ok(Json(json!({
         "master": declaration.master,
-        "grants_required": flipped || route.requires_grants(),
+        "grant_mode": grant_mode_name(route.grant_mode()),
+        "grants_required": flipped || route.grant_mode() == ferryman_channel::GrantMode::Required,
     })))
 }
 
