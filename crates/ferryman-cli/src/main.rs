@@ -7,6 +7,7 @@ mod focus;
 mod gitanchor;
 mod gpu;
 mod hive;
+mod intake;
 mod lane;
 mod lanes;
 mod license;
@@ -560,6 +561,12 @@ enum Command {
     Gpu {
         #[command(subcommand)]
         command: gpu::GpuCommand,
+    },
+    /// Join requests from projects the fleet does not have yet: list them, accept one (it
+    /// goes in line) or reject one with the reason and the fix. Undecided ones escalate.
+    Intake {
+        #[command(subcommand)]
+        command: intake::IntakeCommand,
     },
     /// Run the `[health]` checks from ferry.toml and say what fails; exit 1 if any does.
     /// `heal` only repairs stale mounts (run it before a container job); exit 1 if one
@@ -5240,6 +5247,7 @@ async fn run(cli: Cli) -> Result<()> {
                 std::process::exit(1);
             }
         }
+        Command::Intake { command } => intake::command(command)?,
         Command::Gpu { command } => {
             let code = gpu::command(command)?;
             if code != 0 {
@@ -8991,6 +8999,22 @@ async fn run_fleet(
         }
         if let Some(notices) = notices_pass.as_mut() {
             notices.pass(report).await;
+        }
+        // Join requests nobody has answered by their deadline go back to the head, on the
+        // machine that serves the head's project.
+        if let Some((head, config)) = fleet
+            .served
+            .iter()
+            .find(|(route, _)| route.project_id == intake::HEAD_PROJECT)
+            && let Some(dir) = intake::root_dir()
+        {
+            let signer =
+                ferryman_channel::AgentIdentity::load_existing(&config.agent, &head.attachment)
+                    .ok()
+                    .flatten();
+            for problem in intake::sweep_and_notify(&dir, head, signer.as_ref()) {
+                report.warn(&problem);
+            }
         }
         // The gpu lane: stop idle tenant servers and take back grants whose holder is gone,
         // even when nobody is asking for the card.
