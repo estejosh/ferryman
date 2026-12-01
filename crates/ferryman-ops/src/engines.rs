@@ -1564,6 +1564,7 @@ pub fn choose_routed(
     ),
     needs: &ferryman_channel::work::Needs,
     (failed, tried): (&[ferryman_channel::router::Failed], &[String]),
+    (scores, project): (&ferryman_channel::scoreboard::ScoreBoard, &str),
     (agent, machine): (&str, &str),
 ) -> std::result::Result<(EngineSpec, ferryman_channel::router::Decision), String> {
     let specs = effective_specs(specs, ledger);
@@ -1575,7 +1576,13 @@ pub fn choose_routed(
         work,
         needs,
         &all,
-        &ferryman_channel::router::Context { now, tried, failed },
+        &ferryman_channel::router::Context {
+            now,
+            tried,
+            failed,
+            scores,
+            project,
+        },
     );
     match routed.order.first() {
         Some(index) => Ok((specs[*index].clone(), routed.decision)),
@@ -4042,6 +4049,7 @@ engine.local.tier = "chore"
                 (Role::Build, Tier::Build, Work::Background),
                 &needs,
                 (failed, &[]),
+                (&ferryman_channel::scoreboard::ScoreBoard::default(), ""),
                 here,
             )
             .unwrap()
@@ -4102,6 +4110,7 @@ engine.local.tier = "chore"
             (Role::Build, Tier::Build, Work::Background),
             &tests,
             (&[], &[]),
+            (&ferryman_channel::scoreboard::ScoreBoard::default(), ""),
             here,
         )
         .unwrap();
@@ -4134,6 +4143,7 @@ engine.local.tier = "chore"
             (Role::Build, Tier::Build, Work::Background),
             &needs,
             (&both, &[]),
+            (&ferryman_channel::scoreboard::ScoreBoard::default(), ""),
             here,
         )
         .expect("every engine failed once: try again, do not hold");

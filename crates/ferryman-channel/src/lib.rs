@@ -75,6 +75,7 @@ pub mod recipient;
 pub mod register;
 pub mod release;
 pub mod router;
+pub mod scoreboard;
 pub mod scores;
 pub mod seat;
 pub mod secrets;

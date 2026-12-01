@@ -10,11 +10,12 @@
 
 use std::path::PathBuf;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow, bail};
 use ferryman_channel::{
     Order, ProjectRoute, Task,
     policy::{self, Candidate},
     router::{self, Decision},
+    scoreboard::{self, BatchJob, Inputs, ScoreBoard},
     work::{self, Classification, Source},
 };
 use serde_json::json;
@@ -78,6 +79,58 @@ pub(crate) enum RouteCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Pick tools for many orders at once, for the idle-time scheduler. Per order: the tools
+    /// that may take it, best first, each with its success estimate `p`, expected seconds,
+    /// load time, whether it fits the free memory and whether it is warm. A tool below the
+    /// order's floor may not take it. Tools that cannot load and finish in the window are
+    /// dropped, with why.
+    ///
+    /// `ferry route batch --job docs:small --job code-change:medium --window-secs 1800`
+    Batch {
+        /// One order as kind:size, e.g. docs:small. Repeat for each order.
+        #[arg(long = "job", required = true)]
+        jobs: Vec<String>,
+        /// Seconds left in the window the scheduler is filling.
+        #[arg(long, default_value_t = 3600.0)]
+        window_secs: f64,
+        /// Tools with a model already loaded, comma separated (engine/model).
+        #[arg(long, value_delimiter = ',')]
+        loaded: Vec<String>,
+        /// Free VRAM in MB. Unknown when omitted: nothing is ruled out for VRAM.
+        #[arg(long)]
+        free_vram_mb: Option<u64>,
+        /// Free RAM in MB. Unknown when omitted.
+        #[arg(long)]
+        free_ram_mb: Option<u64>,
+        /// What a tool needs in VRAM, as engine/model=MB. Repeat for each tool.
+        #[arg(long = "vram", value_name = "TOOL=MB")]
+        vram: Vec<String>,
+        /// What a tool needs in RAM, as engine/model=MB. Repeat for each tool.
+        #[arg(long = "ram", value_name = "TOOL=MB")]
+        ram: Vec<String>,
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        /// Print JSON instead of text.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+/// `engine/model=MB` pairs, as a tool-to-megabytes map.
+fn footprints(pairs: &[String]) -> Result<std::collections::BTreeMap<String, u64>> {
+    pairs
+        .iter()
+        .map(|pair| {
+            let (tool, mb) = pair
+                .split_once('=')
+                .ok_or_else(|| anyhow!("expected TOOL=MB, got {pair}"))?;
+            let mb: u64 = mb
+                .trim()
+                .parse()
+                .with_context(|| format!("{pair}: MB must be a whole number"))?;
+            Ok((tool.trim().to_string(), mb))
+        })
+        .collect()
 }
 
 /// The engines in a simulated or explained order, winner first, by name.
@@ -108,7 +161,9 @@ pub(crate) async fn command(command: RouteCommand) -> Result<()> {
             let now = chrono::Utc::now();
             let (policy, _) = policy::effective(&route.communications, &route.project_id);
             let fleet = policy::fleet(&route, now);
-            let routed = router::simulate(&policy, &fleet, &needs, now);
+            let board = ScoreBoard::for_route(&route);
+            let routed =
+                router::simulate_with(&policy, &fleet, &needs, now, &board, &route.project_id);
             if json {
                 println!(
                     "{}",
@@ -127,6 +182,84 @@ pub(crate) async fn command(command: RouteCommand) -> Result<()> {
                 let order = order_names(&routed, &fleet);
                 if order.len() > 1 {
                     println!("  order tried: {}", order.join(" -> "));
+                }
+            }
+            Ok(())
+        }
+        RouteCommand::Batch {
+            jobs,
+            window_secs,
+            loaded,
+            free_vram_mb,
+            free_ram_mb,
+            vram,
+            ram,
+            workspace,
+            json,
+        } => {
+            let start = match workspace {
+                Some(path) => path,
+                None => std::env::current_dir().context("read the current directory")?,
+            };
+            let route = ferryman_channel::route_for(&start)?;
+            let now = chrono::Utc::now();
+            let (policy, _) = policy::effective(&route.communications, &route.project_id);
+            let fleet = policy::fleet(&route, now);
+            let board = ScoreBoard::for_route(&route);
+            let mut orders = Vec::new();
+            for (index, job) in jobs.iter().enumerate() {
+                let Some((kind, size)) = job.split_once(':') else {
+                    bail!("--job takes kind:size, got {job}");
+                };
+                orders.push(BatchJob {
+                    id: format!("job-{}", index + 1),
+                    needs: router::simulated_needs(kind, size, &[])?,
+                    units: None,
+                });
+            }
+            let inputs = Inputs {
+                loaded,
+                window_secs,
+                free_vram_mb,
+                free_ram_mb,
+                vram_mb: footprints(&vram)?,
+                ram_mb: footprints(&ram)?,
+            };
+            let picks = scoreboard::batch(
+                &policy,
+                &fleet,
+                &route.project_id,
+                &orders,
+                &inputs,
+                &board,
+                now,
+            );
+            if json {
+                println!("{}", serde_json::to_string_pretty(&picks)?);
+            } else {
+                for pick in &picks {
+                    println!("{} {} (floor {:.2})", pick.id, pick.job, pick.floor);
+                    for tool in &pick.ranked {
+                        println!(
+                            "  {} on {}: p {:.2}{} expected {:.0}s, load {:.0}s, fits vram {}, ram {}, {}",
+                            tool.tool,
+                            tool.machine,
+                            tool.p,
+                            if tool.sufficient {
+                                ""
+                            } else {
+                                " (below floor)"
+                            },
+                            tool.expected_secs,
+                            tool.load_secs,
+                            tool.fits_vram,
+                            tool.fits_ram,
+                            if tool.warm { "warm" } else { "cold" },
+                        );
+                    }
+                    for why in &pick.dropped {
+                        println!("  dropped {why}");
+                    }
                 }
             }
             Ok(())
@@ -157,8 +290,11 @@ pub(crate) async fn command(command: RouteCommand) -> Result<()> {
                 .flat_map(|agent| ferryman_ops::agent::failed_engines(&route, &task, agent))
                 .collect();
             let role = policy::order_role(&task.order);
+            let board = ScoreBoard::for_route(&route);
             let mut context = router::Context::new(now);
             context.failed = &failed;
+            context.scores = &board;
+            context.project = &route.project_id;
             let current = router::route(
                 &policy,
                 if ferryman_ops::improve::is_improvement(&task) {

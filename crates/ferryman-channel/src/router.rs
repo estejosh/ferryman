@@ -153,6 +153,7 @@ use crate::{
     capability::{Cost, Modality},
     models,
     policy::{Candidate, ModelClass, Policy, Role, Routing, Work, rank},
+    scoreboard,
     work::{Needs, Size, WorkKind, resolve_modalities},
 };
 
@@ -414,12 +415,26 @@ fn class_prior(engine: &Candidate, needs: &Needs, matched: usize) -> f64 {
     (base + bonus - penalty).clamp(0.05, 0.95)
 }
 
-/// The success estimate of `engine` for `needs` as of `now`.
+/// The success estimate of `engine` for `needs` as of `now`, from its ledger alone.
 #[must_use]
 pub fn estimate(engine: &Candidate, needs: &Needs, now: DateTime<Utc>) -> Estimate {
+    estimate_with(engine, needs, now, &scoreboard::EMPTY, "")
+}
+
+/// [`estimate`], with the reviewers' scores as well: each score `s` for this tool and job
+/// counts `s` as verified and `1 - s` as refuted, on top of the ledger
+/// ([`crate::scoreboard`]). `project` names the job (`kind@project`); "" judges by kind.
+#[must_use]
+pub fn estimate_with(
+    engine: &Candidate,
+    needs: &Needs,
+    now: DateTime<Utc>,
+    scores: &scoreboard::ScoreBoard,
+    project: &str,
+) -> Estimate {
     let (prior, mut basis) = prior_and_basis(engine, needs);
     let kind = needs.kind.as_str();
-    let (verified, refuted) = engine
+    let (mut verified, mut refuted) = engine
         .outcomes
         .iter()
         .filter(|outcome| outcome.kind == kind)
@@ -427,12 +442,27 @@ pub fn estimate(engine: &Candidate, needs: &Needs, now: DateTime<Utc>) -> Estima
             let (more_v, more_r) = outcome.weights(now);
             (v + more_v, r + more_r)
         });
+    let job = if project.is_empty() {
+        String::new()
+    } else {
+        format!("{kind}@{project}")
+    };
+    let mut reviews = String::new();
+    if let Some(evidence) = scores.evidence(&scoreboard::tool_of(engine), kind, &job, now) {
+        verified += evidence.verified;
+        refuted += evidence.refuted;
+        reviews = format!(
+            ", {} reviews on {} ({} sent back for quality)",
+            evidence.reviews, evidence.scope, evidence.sent_back_for_quality
+        );
+    }
     let p = (prior * PRIOR_WEIGHT + verified) / (PRIOR_WEIGHT + verified + refuted);
     if verified + refuted >= 0.5 {
         basis.push_str(&format!(
             ", ledger {verified:.0} verified {refuted:.0} refuted"
         ));
     }
+    basis.push_str(&reviews);
     Estimate {
         p: p.clamp(0.0, 1.0),
         prior,
@@ -807,6 +837,10 @@ pub struct Context<'a> {
     /// Engines that failed this order: left out, and the next must beat their estimate.
     /// When nothing else can do the work they are tried again, the likeliest first.
     pub failed: &'a [Failed],
+    /// The reviewers' scores the estimates count ([`crate::scoreboard`]). Empty by default.
+    pub scores: &'a scoreboard::ScoreBoard,
+    /// The project the work is for, so its scores count as `kind@project`. "" judges by kind.
+    pub project: &'a str,
 }
 
 impl Context<'_> {
@@ -816,6 +850,8 @@ impl Context<'_> {
             now,
             tried: &[],
             failed: &[],
+            scores: &scoreboard::EMPTY,
+            project: "",
         }
     }
 }
@@ -1003,7 +1039,8 @@ pub fn route(
         let mut candidates = Vec::new();
         for &index in &pool {
             let engine = &engines[index];
-            let estimate = estimate(engine, needs, context.now);
+            let estimate =
+                estimate_with(engine, needs, context.now, context.scores, context.project);
             let price = price(engine, needs, context.now);
             candidates.push(Considered {
                 p: Some(round3(estimate.p)),
@@ -1016,7 +1053,8 @@ pub fn route(
         }
         if let Some(&first) = pool.first() {
             let engine = &engines[first];
-            let estimate = estimate(engine, needs, context.now);
+            let estimate =
+                estimate_with(engine, needs, context.now, context.scores, context.project);
             let price = price(engine, needs, context.now);
             decision.reason = if role == Role::Adversary {
                 format!(
@@ -1061,7 +1099,9 @@ pub fn route(
                 engines
                     .iter()
                     .find(|engine| failed.is(engine))
-                    .map(|engine| estimate(engine, needs, context.now).p)
+                    .map(|engine| {
+                        estimate_with(engine, needs, context.now, context.scores, context.project).p
+                    })
                     .or(failed.p)
             })
             .fold(None, |best: Option<f64>, p| {
@@ -1075,7 +1115,8 @@ pub fn route(
         .enumerate()
         .map(|(place, &index)| {
             let engine = &engines[index];
-            let estimate = estimate(engine, needs, context.now);
+            let estimate =
+                estimate_with(engine, needs, context.now, context.scores, context.project);
             let sufficient = !retrying
                 && estimate.p + 1e-9 >= threshold
                 && floor.is_none_or(|f| estimate.p > f + 1e-9);
@@ -1444,6 +1485,18 @@ pub fn simulate(
     needs: &Needs,
     now: DateTime<Utc>,
 ) -> Routed {
+    simulate_with(policy, engines, needs, now, &scoreboard::EMPTY, "")
+}
+
+/// [`simulate`], judged with the reviewers' scores for `project` ([`crate::scoreboard`]).
+pub fn simulate_with(
+    policy: &Policy,
+    engines: &[Candidate],
+    needs: &Needs,
+    now: DateTime<Utc>,
+    scores: &scoreboard::ScoreBoard,
+    project: &str,
+) -> Routed {
     let role = role_for(needs.kind);
     route(
         policy,
@@ -1452,7 +1505,13 @@ pub fn simulate(
         Work::Background,
         needs,
         engines,
-        &Context::new(now),
+        &Context {
+            now,
+            tried: &[],
+            failed: &[],
+            scores,
+            project,
+        },
     )
 }
 
@@ -1570,6 +1629,8 @@ mod tests {
                 now: now(),
                 tried: &[],
                 failed,
+                scores: &scoreboard::EMPTY,
+                project: "",
             },
         )
     }
@@ -2531,6 +2592,8 @@ mod tests {
                 now: now(),
                 tried: &tried,
                 failed: &[],
+                scores: &scoreboard::EMPTY,
+                project: "",
             },
         );
         assert_eq!(pick(&routed, &engines).as_deref(), Some("cheap"));

@@ -4928,6 +4928,10 @@ fn next_routed(
             (role, wanted, Work::Background),
             &needs,
             (&failed, tried),
+            (
+                &ferryman_channel::scoreboard::ScoreBoard::for_route(route),
+                &route.project_id,
+            ),
             here,
         )
         .map(|(engine, mut decision)| {
@@ -4959,6 +4963,10 @@ fn next_routed(
                 (Role::Build, wanted, Work::Direct),
                 &needs,
                 (&failed, tried),
+                (
+                    &ferryman_channel::scoreboard::ScoreBoard::for_route(route),
+                    &route.project_id,
+                ),
                 here,
             )
             .map(|(engine, decision)| (engine, Some(decision)));

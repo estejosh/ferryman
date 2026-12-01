@@ -270,6 +270,10 @@ pub async fn pass(
             (Role::Review, Tier::Judge, Work::Background),
             &router::needs_for_role(Role::Review),
             (&[], std::slice::from_ref(&built_by)),
+            (
+                &ferryman_channel::scoreboard::ScoreBoard::for_route(route),
+                &route.project_id,
+            ),
             (&config.agent, &machine),
         );
         let grader = match chosen {

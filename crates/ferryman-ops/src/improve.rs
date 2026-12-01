@@ -1201,6 +1201,10 @@ async fn ask_best(
             (Role::Plan, Tier::Judge, Work::Background),
             &router::needs_for_role(Role::Plan),
             (&[], &tried),
+            (
+                &ferryman_channel::scoreboard::ScoreBoard::for_route(route),
+                &route.project_id,
+            ),
             (&config.agent, &machine),
         ) {
             Ok(chosen) => chosen,
@@ -1750,6 +1754,10 @@ pub async fn review(
             (Role::Review, Tier::Judge, Work::Background),
             &router::needs_for_role(Role::Review),
             (&[], &[]),
+            (
+                &ferryman_channel::scoreboard::ScoreBoard::for_route(route),
+                &route.project_id,
+            ),
             (&config.agent, &machine),
         ),
     };

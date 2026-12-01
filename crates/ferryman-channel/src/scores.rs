@@ -199,6 +199,20 @@ pub fn read(route: &ProjectRoute, order_id: &str, revision: u32) -> Option<Score
     serde_json::from_str(&fs::read_to_string(path(route, order_id, revision)).ok()?).ok()
 }
 
+/// Every score on file in one channel (`communications`). Unreadable or malformed files are
+/// skipped: the scores are derived data, and one bad file must not hide the rest.
+#[must_use]
+pub fn read_dir(communications: &std::path::Path) -> Vec<Score> {
+    let Ok(entries) = fs::read_dir(communications.join("scores")) else {
+        return Vec::new();
+    };
+    entries
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "json"))
+        .filter_map(|entry| serde_json::from_str(&fs::read_to_string(entry.path()).ok()?).ok())
+        .collect()
+}
+
 /// Who a verdict is about: the tool that did the work, as the result or a learning names it.
 struct Tool {
     engine: String,
