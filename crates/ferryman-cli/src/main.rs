@@ -20,6 +20,7 @@ mod mcp_http;
 mod mcp_oauth;
 mod mcp_setup;
 mod notify;
+mod projectpath;
 mod restart;
 mod route;
 mod suggest;
@@ -793,6 +794,11 @@ enum Command {
     Root {
         #[command(subcommand)]
         command: RootCommand,
+    },
+    /// A project's PATH.md: its stage, what must hold before it moves on, and next steps.
+    Path {
+        #[command(subcommand)]
+        command: projectpath::PathCommand,
     },
     /// Search the ferry root for a file name or for text in small files. Skips build and
     /// cache folders (target/, node_modules/), and stops at a time budget and says so.
@@ -5508,6 +5514,7 @@ async fn run(cli: Cli) -> Result<()> {
         } => loadmem(workspace, project, agent, list_agents, record)?,
         Command::Update { check } => update_command(check).await?,
         Command::Root { command } => root_command(command)?,
+        Command::Path { command } => projectpath::command(command)?,
         Command::Find { text, limit } => find_command(&text, limit)?,
         Command::Machine { command } => machine_command(command)?,
         Command::Repos { command } => fleetsetup::repos_command(command)?,

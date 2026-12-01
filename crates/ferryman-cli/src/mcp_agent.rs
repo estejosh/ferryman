@@ -1831,6 +1831,15 @@ impl Agent {
         if open_total > open_cap {
             data["open_total"] = json!(open_total);
         }
+        // PATH.md, when the project has one: its stage and the next three steps.
+        match ferryman_channel::project_path::read(&route.workspace) {
+            Ok(Some(plan)) => {
+                let steps: Vec<&String> = plan.next_steps.iter().take(3).collect();
+                data["path"] = json!({ "stage": plan.stage, "next_steps": steps });
+            }
+            Ok(None) => {}
+            Err(error) => data["path"] = json!({ "error": format!("{error:#}") }),
+        }
         if let Some(before) = ledger_before {
             let recent: Vec<Value> = ledger
                 .iter()

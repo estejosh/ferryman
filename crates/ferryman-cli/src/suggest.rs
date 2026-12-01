@@ -627,7 +627,7 @@ fn routes() -> Vec<ProjectRoute> {
     routes
 }
 
-fn route_of(project: Option<&str>) -> Result<ProjectRoute> {
+pub(crate) fn route_of(project: Option<&str>) -> Result<ProjectRoute> {
     let here = std::env::current_dir()
         .ok()
         .and_then(|dir| ferryman_channel::route_for(&dir).ok());
