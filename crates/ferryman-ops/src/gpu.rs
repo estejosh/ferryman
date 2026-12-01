@@ -29,7 +29,7 @@ use anyhow::{Context, Result, bail};
 use fs2::FileExt;
 use serde::Deserialize;
 
-use crate::sched::{Lane, Limits, Request, Row, TenantAction};
+use crate::sched::{Away, Idle, Lane, Limits, Request, Row, TenantAction};
 
 /// A managed server. Started with the first grant that names it, stopped when idle.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
@@ -58,6 +58,12 @@ pub struct GpuConfig {
     /// Process names (a part is enough) that are never reported: the desktop, games.
     pub keep: Vec<String>,
     pub tenants: BTreeMap<String, Tenant>,
+    /// Away work also runs inside this window (`HH:MM-HH:MM`), whoever is at the machine.
+    pub quiet_hours: String,
+    /// Seconds without keyboard or mouse before the owner counts as away.
+    pub away_idle_secs: u64,
+    /// How long a break with no known end is assumed to last, for jobs that cannot stop.
+    pub break_secs: u64,
 }
 
 impl Default for GpuConfig {
@@ -71,6 +77,9 @@ impl Default for GpuConfig {
             age_secs: limits.age_secs,
             keep: Vec::new(),
             tenants: BTreeMap::new(),
+            quiet_hours: "23:00-07:00".into(),
+            away_idle_secs: 600,
+            break_secs: 3600,
         }
     }
 }
@@ -103,6 +112,28 @@ impl GpuConfig {
         Ok(config)
     }
 
+    /// Is the owner away, and for how long? Quiet hours count as away with a known end;
+    /// otherwise 10 minutes without input (or no desktop at all) does, for `break_secs`.
+    // ponytail: no 14-day presence history yet and no snifrig `present_reason` (the
+    // presence reader order is separate); quiet hours and input idle stand in for both.
+    #[must_use]
+    pub fn away_now(&self) -> Away {
+        let quiet = crate::governor::Window::parse(&self.quiet_hours)
+            .ok()
+            .and_then(|w| w.secs_left());
+        if let Some(left_secs) = quiet {
+            return Away {
+                away: true,
+                left_secs,
+            };
+        }
+        let idle = Duration::from_secs(self.away_idle_secs);
+        Away {
+            away: !crate::governor::someone_here(idle),
+            left_secs: self.break_secs,
+        }
+    }
+
     #[must_use]
     pub fn limits(&self) -> Limits {
         Limits {
@@ -130,7 +161,7 @@ pub fn state_dir() -> Option<PathBuf> {
 }
 
 /// What someone asking for the card says.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Ask {
     /// Unique in the lane. See [`Gpu::new_id`].
     pub id: String,
@@ -140,6 +171,10 @@ pub struct Ask {
     pub priority: i64,
     /// The process that holds the grant. While it runs the grant is kept.
     pub pid: Option<u32>,
+    /// Set for `when=away` work: gated on the owner being away.
+    pub idle: Option<Idle>,
+    /// The model it loads; away jobs on one model run together.
+    pub model: Option<String>,
 }
 
 /// How long to wait for a grant, and how to stop waiting.
@@ -214,9 +249,22 @@ impl Gpu {
     /// # Errors
     /// The lane's state could not be read or written.
     pub fn tick(&self, now: u64, alive: impl Fn(u32) -> bool) -> Result<Vec<TenantAction>> {
+        self.tick_away(now, alive, Away::PRESENT)
+    }
+
+    /// [`Gpu::tick`] with the owner's presence given.
+    ///
+    /// # Errors
+    /// The lane's state could not be read or written.
+    pub fn tick_away(
+        &self,
+        now: u64,
+        alive: impl Fn(u32) -> bool,
+        away: Away,
+    ) -> Result<Vec<TenantAction>> {
         self.with(|lane| {
             lane.reap(now, alive);
-            let mut actions = lane.schedule(now);
+            let mut actions = lane.schedule(now, away);
             actions.extend(lane.stop_idle_tenants(now));
             actions
         })
@@ -258,7 +306,7 @@ impl Gpu {
     /// # Errors
     /// The lane's state could not be read or written.
     pub fn step(&self) -> Result<Vec<String>> {
-        let actions = self.tick(now(), crate::agent::process_alive)?;
+        let actions = self.tick_away(now(), crate::agent::process_alive, self.config.away_now())?;
         Ok(self.apply(&actions, &mut shell))
     }
 
@@ -279,6 +327,8 @@ impl Gpu {
             tenant,
             pid: ask.pid,
             queued_at: now,
+            idle: ask.idle.clone(),
+            model: ask.model.clone(),
         };
         self.with(|lane| lane.enqueue(request))?
             .map_err(anyhow::Error::msg)
@@ -330,6 +380,15 @@ impl Gpu {
             }
         })?;
         self.step().map(|_| ())
+    }
+
+    /// What a holder should do now: `(stop at the next unit boundary, finish at low
+    /// priority)`. None when it holds nothing.
+    ///
+    /// # Errors
+    /// The state could not be read or written.
+    pub fn directive(&self, id: &str) -> Result<Option<(bool, bool)>> {
+        self.with(|lane| lane.directive(id))
     }
 
     /// Renew a lease. False when the grant was taken back.
@@ -390,6 +449,15 @@ impl Gpu {
     }
 }
 
+/// Where a holder looks for the owner's return: holds `stop` (stop at the next unit
+/// boundary, release the card) or `low` (nearly done: finish at low priority), and does
+/// not exist otherwise. `ferry gpu run` hands the path to the job as
+/// `FERRYMAN_GPU_YIELD_FILE`.
+#[must_use]
+pub fn yield_file(gpu: &Gpu, id: &str) -> PathBuf {
+    gpu.dir.join("yield").join(id)
+}
+
 /// A grant being held: the lease is renewed until this drops, then the card is released.
 /// Nothing is killed if the lease was taken back; the job just no longer owns the line.
 pub struct Hold {
@@ -403,11 +471,28 @@ impl Hold {
     #[must_use]
     pub fn new(gpu: &Gpu, id: String) -> Self {
         let (stop, rx) = mpsc::channel::<()>();
-        let every = Duration::from_secs((gpu.config.lease_secs / 3).max(1));
+        // Often enough that a return is seen in seconds; renewing is one small file write.
+        let every = Duration::from_secs((gpu.config.lease_secs / 3).clamp(1, 5));
         let (renewer, renew_id) = (gpu.clone(), id.clone());
+        let flag = yield_file(gpu, &id);
         let thread = std::thread::spawn(move || {
             while let Err(mpsc::RecvTimeoutError::Timeout) = rx.recv_timeout(every) {
                 let _ = renewer.renew(&renew_id);
+                // Recompute who must yield, then tell the job.
+                let _ = renewer.step();
+                match renewer.directive(&renew_id).ok().flatten() {
+                    Some((true, _)) => {
+                        let _ = fs::create_dir_all(flag.parent().unwrap_or(Path::new(".")));
+                        let _ = fs::write(&flag, "stop");
+                    }
+                    Some((_, true)) => {
+                        let _ = fs::create_dir_all(flag.parent().unwrap_or(Path::new(".")));
+                        let _ = fs::write(&flag, "low");
+                    }
+                    _ => {
+                        let _ = fs::remove_file(&flag);
+                    }
+                }
             }
         });
         Self {
@@ -430,6 +515,7 @@ impl Drop for Hold {
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
+        let _ = fs::remove_file(yield_file(&self.gpu, &self.id));
         let _ = self.gpu.release(&self.id);
     }
 }
@@ -557,15 +643,22 @@ pub async fn hold_for_order(
     let Ok(task) = ferryman_channel::read_task(route, order_id) else {
         return Ok(None);
     };
-    let Some(gb) = task
+    let hints = task
         .order
         .needs
         .as_ref()
-        .and_then(|needs| needs.hints.as_ref())
-        .and_then(|hints| hints.gpu_mem_gb)
-    else {
+        .and_then(|needs| needs.hints.clone())
+        .unwrap_or_default();
+    let Some(gb) = hints.gpu_mem_gb else {
         return Ok(None);
     };
+    let idle = hints.when_away.then(|| Idle {
+        not_before: hints.not_before.unwrap_or(0),
+        deadline: hints.deadline,
+        chunkable: hints.chunkable,
+        units: u64::from(hints.units.unwrap_or(0)),
+        estimate_secs: u64::from(hints.expected_minutes.unwrap_or(0)) * 60,
+    });
     let root = ferryman_channel::ferry::find_root().map(|root| root.path);
     let config = match &root {
         Some(root) => GpuConfig::load(root)?,
@@ -584,6 +677,8 @@ pub async fn hold_for_order(
         vram_mb: u64::from(gb) * 1024,
         priority,
         pid: Some(std::process::id()),
+        idle,
+        model: hints.model.clone(),
     };
     // A dropped future cannot stop a blocking wait by itself; the flag does.
     struct Cancel(Arc<AtomicBool>);
@@ -623,6 +718,7 @@ mod tests {
             vram_mb: 1000,
             priority,
             pid: None,
+            ..Ask::default()
         }
     }
 

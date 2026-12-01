@@ -80,3 +80,21 @@ The dashboard panel, `ferry doctor` rows, stopping unmanaged holders after a gra
 (`enforce`), and a bridge to an external queue come as separate orders. The engine is
 [`sched.rs`](../crates/ferryman-ops/src/sched.rs); the card-shaped part is
 [`gpu.rs`](../crates/ferryman-ops/src/gpu.rs).
+
+## Away work: `when=away`
+
+Heavy local work that must not run while someone uses the machine waits for away time.
+
+```sh
+ferry gpu run --tenant render --vram 8000 --when away --not-before 2026-12-02T01:00:00Z \
+  --chunkable --units 40 --estimate-mins 90 --model flux -- ./render.sh
+```
+
+- **Fields** (`ferry gpu run|acquire`, and an order's `needs.hints`: `when_away`, `not_before`, `deadline`, `chunkable`, `units`, `model`, `expected_minutes`): `when` is `now` (default) or `away`.
+- **Away** means no keyboard or mouse input for `[gpu] away_idle_secs` (default 600; a machine with no desktop counts as away), or inside `[gpu] quiet_hours` (default `23:00-07:00` local). Quiet hours know when they end; a plain break is assumed to last `[gpu] break_secs` (default 3600).
+- **Short breaks take chunkable jobs only.** A job that cannot stop needs a window at least as long as its estimate.
+- **Only this machine's lane is gated.** A request without `when=away`, and any order run on a remote or central engine, is never held back. A held-back away job does not block the line behind it.
+- **Batching by model.** Among away jobs that may run, the one on the model already loaded goes first, so each model loads once per window.
+- **On return**: no new away job starts. The holder sees `stop` in `$FERRYMAN_GPU_YIELD_FILE` and stops at its next unit boundary; releasing the grant stops its server at once. A job under 5 minutes from done sees `low` instead and finishes. The file does not exist while the machine is free.
+
+Not yet: the shared presence reader (Snifrig `present_reason`, 14 days of history) is a separate order; quiet hours and input idle stand in for it. Lowering the priority of a `low` job is the job's own business.

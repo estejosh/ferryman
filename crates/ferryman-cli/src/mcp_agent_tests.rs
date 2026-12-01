@@ -971,6 +971,7 @@ fn a_heavy_order_shows_its_hints_and_runs_direct_until_snifrig_is_agreed() {
             ram_gb: Some(16),
             gpu_mem_gb: Some(8),
             expected_minutes: Some(45),
+            ..Default::default()
         }),
         ..Default::default()
     });

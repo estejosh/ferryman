@@ -114,6 +114,16 @@ impl Window {
         }
     }
 
+    /// Seconds until the window closes, when it is open now.
+    #[must_use]
+    pub fn secs_left(&self) -> Option<u64> {
+        let now = self.now();
+        self.contains(now).then(|| {
+            let gap = (self.end - now).num_seconds();
+            u64::try_from(if gap < 0 { gap + 86_400 } else { gap }).unwrap_or(0)
+        })
+    }
+
     /// The current time of day, in whichever frame this window is expressed in.
     #[must_use]
     fn now(&self) -> NaiveTime {

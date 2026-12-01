@@ -333,6 +333,25 @@ pub struct ResourceHints {
     pub gpu_mem_gb: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_minutes: Option<u32>,
+    /// Wait for away time (`when=away`): the machine's owner is not using it. Absent means
+    /// run when the line allows.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub when_away: bool,
+    /// Not before this time (seconds since the epoch).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_before: Option<u64>,
+    /// Latest useful time (seconds since the epoch). Shown, not enforced.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline: Option<u64>,
+    /// Can stop at a unit boundary and be started again, so a short break will do.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub chunkable: bool,
+    /// How many units the job has.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub units: Option<u32>,
+    /// The model it loads. Away jobs on one model run together.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
 }
 
 impl ResourceHints {

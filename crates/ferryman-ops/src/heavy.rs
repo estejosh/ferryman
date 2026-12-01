@@ -258,6 +258,7 @@ mod tests {
             ram_gb: Some(16),
             gpu_mem_gb: None,
             expected_minutes: Some(45),
+            ..ResourceHints::default()
         };
         assert_eq!(
             check_args(&hints),

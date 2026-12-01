@@ -49,9 +49,52 @@ impl Default for Limits {
     }
 }
 
+/// Whether the machine is free for heavy local work, and for how long (idle scheduling).
+/// Passed in on every [`Lane::schedule`]: the lane reads no presence itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Away {
+    /// Nobody is using the machine.
+    pub away: bool,
+    /// Seconds the window is expected to last. Quiet hours know it; a plain break does not
+    /// and is assumed short, so only chunkable jobs fit.
+    pub left_secs: u64,
+}
+
+impl Away {
+    /// Someone is here. For callers that gate nothing.
+    pub const PRESENT: Self = Self {
+        away: false,
+        left_secs: 0,
+    };
+}
+
+/// A job that is only for away time. Absent (the default) means run when the line allows.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Idle {
+    /// Not before this second. 0 means no limit.
+    pub not_before: u64,
+    /// Latest useful second. Carried and shown; not enforced by the lane.
+    pub deadline: Option<u64>,
+    /// Can stop at a unit boundary and start again, so a short break will do.
+    pub chunkable: bool,
+    /// How many units the job has (a unit is where it may stop).
+    pub units: u64,
+    /// How long the whole job takes, in seconds. 0 means unknown.
+    pub estimate_secs: u64,
+}
+
+/// A job under five minutes from done is let finish when its owner returns.
+const NEARLY_DONE_SECS: u64 = 300;
+
 /// Someone waiting for a grant.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Request {
+    /// Set for `when=away` work: gated on presence. Everything else is never gated.
+    #[serde(default)]
+    pub idle: Option<Idle>,
+    /// The model it loads. Away jobs with the same model are served together.
+    #[serde(default)]
+    pub model: Option<String>,
     pub id: String,
     /// What it takes from the budget (for the gpu lane, megabytes of video memory).
     pub cost: u64,
@@ -66,6 +109,17 @@ pub struct Request {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Grant {
+    /// Copied from the request. Set for away work.
+    #[serde(default)]
+    pub idle: Option<Idle>,
+    #[serde(default)]
+    pub model: Option<String>,
+    /// The owner is back: stop at the next unit boundary and release.
+    #[serde(default)]
+    pub yield_now: bool,
+    /// The owner is back but this is nearly done: finish, at low priority.
+    #[serde(default)]
+    pub finish_low: bool,
     pub id: String,
     pub cost: u64,
     pub tenant: Option<String>,
@@ -108,6 +162,9 @@ pub struct Lane {
     grants: Vec<Grant>,
     /// Tenant name -> the last second it was granted or still had work.
     tenants: BTreeMap<String, u64>,
+    /// The model last granted, so the next away job on it goes first (it is still loaded).
+    #[serde(default)]
+    last_model: Option<String>,
 }
 
 impl Lane {
@@ -247,22 +304,71 @@ impl Lane {
         held.chain(queued).collect()
     }
 
+    /// Can this request be granted now? Only away work is ever held back.
+    fn eligible(request: &Request, now: u64, away: Away) -> bool {
+        let Some(idle) = &request.idle else {
+            return true;
+        };
+        away.away
+            && now >= idle.not_before
+            && (idle.chunkable || idle.estimate_secs <= away.left_secs)
+    }
+
     /// Hand out every grant that fits, first in line first, and start any tenant those need.
-    pub fn schedule(&mut self, now: u64) -> Vec<TenantAction> {
+    ///
+    /// Away work waits for `away`. Among away work that may run, the model already loaded
+    /// goes first. When the owner is back, away grants are told to stop at their next unit
+    /// boundary ([`Grant::yield_now`]) unless nearly done ([`Grant::finish_low`]).
+    pub fn schedule(&mut self, now: u64, away: Away) -> Vec<TenantAction> {
         self.sort(now);
+        for g in &mut self.grants {
+            let leaving = g.idle.is_some() && !away.away;
+            let nearly = g.idle.as_ref().is_some_and(|i| {
+                i.estimate_secs > 0
+                    && (g.granted_at + i.estimate_secs).saturating_sub(now) < NEARLY_DONE_SECS
+            });
+            g.yield_now = leaving && !nearly;
+            g.finish_low = leaving && nearly;
+        }
         let mut actions = Vec::new();
-        while !self.queue.is_empty() && self.grants.len() < self.limits.width {
+        while self.grants.len() < self.limits.width {
+            let Some(mut at) = self
+                .queue
+                .iter()
+                .position(|r| Self::eligible(r, now, away))
+            else {
+                break;
+            };
+            // Same model as the one loaded: no reload. Only reorders away work.
+            let loaded = self
+                .grants
+                .iter()
+                .find_map(|g| g.model.as_ref())
+                .or(self.last_model.as_ref());
+            if self.queue[at].idle.is_some()
+                && let Some(i) = self.queue.iter().position(|r| {
+                    r.idle.is_some()
+                        && r.model.is_some()
+                        && r.model.as_ref() == loaded
+                        && Self::eligible(r, now, away)
+                })
+            {
+                at = i;
+            }
             let used: u64 = self.grants.iter().map(|g| g.cost).sum();
-            let head = &self.queue[0];
+            let head = &self.queue[at];
             if self.limits.budget > 0 && used + head.cost > self.limits.budget {
                 break;
             }
             let priority = head.priority;
-            let req = self.queue.remove(0);
+            let req = self.queue.remove(at);
             if let Some(tenant) = &req.tenant
                 && self.tenants.insert(tenant.clone(), now).is_none()
             {
                 actions.push(TenantAction::Start(tenant.clone()));
+            }
+            if req.model.is_some() {
+                self.last_model.clone_from(&req.model);
             }
             self.grants.push(Grant {
                 waited_secs: now.saturating_sub(req.queued_at),
@@ -270,12 +376,26 @@ impl Lane {
                 cost: req.cost,
                 tenant: req.tenant,
                 pid: req.pid,
+                idle: req.idle,
+                model: req.model,
+                yield_now: false,
+                finish_low: false,
                 priority,
                 granted_at: now,
                 lease_until: now + self.limits.lease_secs,
             });
         }
         actions
+    }
+
+    /// What the holder should do now: `(stop at the next unit boundary, finish at low
+    /// priority)`. None when there is no such grant.
+    #[must_use]
+    pub fn directive(&self, id: &str) -> Option<(bool, bool)> {
+        self.grants
+            .iter()
+            .find(|g| g.id == id)
+            .map(|g| (g.yield_now, g.finish_low))
     }
 
     /// The holder renews its lease. False when there is no such grant (it was taken back).
@@ -295,8 +415,10 @@ impl Lane {
     pub fn release(&mut self, id: &str, now: u64) {
         if let Some(pos) = self.grants.iter().position(|g| g.id == id) {
             let grant = self.grants.remove(pos);
+            // A job that yielded to its owner unloads its server now, not after idle_secs.
+            let seen_at = if grant.yield_now { 0 } else { now };
             if let Some(seen) = grant.tenant.and_then(|t| self.tenants.get_mut(&t)) {
-                *seen = now;
+                *seen = seen_at;
             }
         }
     }
@@ -380,6 +502,7 @@ mod tests {
             tenant: None,
             pid: None,
             queued_at,
+            ..Request::default()
         }
     }
 
@@ -393,13 +516,13 @@ mod tests {
         for r in [req("low", 1, 0), req("high", 9, 0), req("mid", 5, 0)] {
             lane.enqueue(r).unwrap();
         }
-        lane.schedule(10);
+        lane.schedule(10, Away::PRESENT);
         assert_eq!(held(&lane), ["high"]);
         lane.release("high", 11);
-        lane.schedule(11);
+        lane.schedule(11, Away::PRESENT);
         assert_eq!(held(&lane), ["mid"]);
         lane.release("mid", 12);
-        lane.schedule(12);
+        lane.schedule(12, Away::PRESENT);
         assert_eq!(held(&lane), ["low"]);
     }
 
@@ -416,7 +539,7 @@ mod tests {
             ..req("small-0", 5, 0)
         })
         .unwrap();
-        lane.schedule(0);
+        lane.schedule(0, Away::PRESENT);
         // The small job leads on priority; the big one does not fit beside it and waits.
         assert_eq!(held(&lane), ["small-0"]);
         // A stream of small, higher-priority jobs arrives and each is served in its turn
@@ -431,7 +554,7 @@ mod tests {
                 ..req(&format!("small-{n}"), 5, now)
             })
             .unwrap();
-            lane.schedule(now);
+            lane.schedule(now, Away::PRESENT);
             if lane.holds("big") {
                 break;
             }
@@ -461,7 +584,7 @@ mod tests {
             ..req("small", 1, 0)
         })
         .unwrap();
-        lane.schedule(0);
+        lane.schedule(0, Away::PRESENT);
         assert_eq!(held(&lane), ["a"]);
         assert_eq!(lane.queued().len(), 2);
     }
@@ -499,7 +622,7 @@ mod tests {
         let mut lane = lane(1, 0);
         lane.enqueue(req("a", 2, 0)).unwrap();
         lane.enqueue(req("b", 1, 30)).unwrap();
-        lane.schedule(40);
+        lane.schedule(40, Away::PRESENT);
         let rows = lane.snapshot(100);
         assert!(rows[0].holder && rows[0].id == "a" && rows[0].wait_secs == 40);
         assert_eq!(rows[1].position, Some(1));
@@ -517,7 +640,7 @@ mod tests {
             ..req("running", 1, 0)
         })
         .unwrap();
-        lane.schedule(0);
+        lane.schedule(0, Away::PRESENT);
         assert!(lane.renew("no-process", 50));
         assert!(lane.reap(100, |_| true).is_empty());
         // Both leases have lapsed at 200. The one with a live process is kept, so the
@@ -537,7 +660,7 @@ mod tests {
             ..req("a", 1, 0)
         })
         .unwrap();
-        assert_eq!(lane.schedule(0), [TenantAction::Start("server".into())]);
+        assert_eq!(lane.schedule(0, Away::PRESENT), [TenantAction::Start("server".into())]);
         lane.release("a", 10);
         assert!(lane.stop_idle_tenants(100).is_empty());
         assert_eq!(
@@ -557,7 +680,7 @@ mod tests {
             })
             .unwrap();
         }
-        lane.schedule(0);
+        lane.schedule(0, Away::PRESENT);
         lane.release("a", 1);
         assert!(lane.stop_idle_tenants(10_000).is_empty());
     }
@@ -567,8 +690,125 @@ mod tests {
         let mut lane = lane(1, 0);
         lane.enqueue(req("a", 1, 0)).unwrap();
         lane.enqueue(req("b", 1, 1)).unwrap();
-        lane.schedule(2);
+        lane.schedule(2, Away::PRESENT);
         let back: Lane = serde_json::from_str(&serde_json::to_string(&lane).unwrap()).unwrap();
         assert_eq!(back, lane);
+    }
+
+    const HERE: Away = Away::PRESENT;
+    const AWAY: Away = Away {
+        away: true,
+        left_secs: 3600,
+    };
+
+    fn night(id: &str, model: &str, idle: Idle) -> Request {
+        Request {
+            idle: Some(idle),
+            model: Some(model.into()),
+            ..req(id, 1, 0)
+        }
+    }
+
+    fn chunky() -> Idle {
+        Idle {
+            chunkable: true,
+            ..Idle::default()
+        }
+    }
+
+    #[test]
+    fn away_work_waits_while_present_and_runs_when_away_but_a_normal_order_never_waits() {
+        let mut lane = lane(2, 0);
+        lane.enqueue(night("render", "m", chunky())).unwrap();
+        lane.enqueue(req("remote-order", 1, 0)).unwrap();
+        lane.schedule(10, HERE);
+        assert_eq!(held(&lane), ["remote-order"], "only the ungated one runs");
+        lane.schedule(20, AWAY);
+        assert_eq!(held(&lane), ["remote-order", "render"]);
+    }
+
+    #[test]
+    fn not_before_and_a_window_that_is_too_short_hold_a_job_back() {
+        let mut lane = lane(1, 0);
+        let whole = Idle {
+            not_before: 100,
+            estimate_secs: 7200,
+            ..Idle::default()
+        };
+        lane.enqueue(night("whole", "m", whole)).unwrap();
+        lane.schedule(50, AWAY);
+        assert!(held(&lane).is_empty(), "before not_before");
+        lane.schedule(150, AWAY);
+        assert!(held(&lane).is_empty(), "a 60 minute break is too short for 2 hours");
+        let night_long = Away {
+            away: true,
+            left_secs: 28_800,
+        };
+        lane.schedule(160, night_long);
+        assert_eq!(held(&lane), ["whole"]);
+    }
+
+    #[test]
+    fn a_waiting_away_job_is_not_blocked_by_one_that_does_not_fit() {
+        let mut lane = lane(1, 0);
+        let long = Idle {
+            estimate_secs: 7200,
+            ..Idle::default()
+        };
+        lane.enqueue(night("long", "a", long)).unwrap();
+        lane.enqueue(night("short", "b", chunky())).unwrap();
+        lane.schedule(0, AWAY);
+        assert_eq!(held(&lane), ["short"]);
+    }
+
+    #[test]
+    fn jobs_on_the_loaded_model_go_first() {
+        let mut lane = lane(1, 0);
+        lane.enqueue(night("a1", "alpha", chunky())).unwrap();
+        lane.enqueue(night("b1", "beta", chunky())).unwrap();
+        lane.enqueue(night("a2", "alpha", chunky())).unwrap();
+        lane.enqueue(night("b2", "beta", chunky())).unwrap();
+        let mut order = Vec::new();
+        for now in 0..4 {
+            lane.schedule(now, AWAY);
+            let id = held(&lane)[0].to_string();
+            lane.release(&id, now);
+            order.push(id);
+        }
+        assert_eq!(order, ["a1", "a2", "b1", "b2"], "each model loads once");
+    }
+
+    #[test]
+    fn on_return_a_job_yields_unless_nearly_done_and_its_server_unloads_at_once() {
+        let mut lane = lane(2, 0);
+        let long = Idle {
+            chunkable: true,
+            estimate_secs: 3600,
+            ..Idle::default()
+        };
+        let short = Idle {
+            chunkable: true,
+            estimate_secs: 600,
+            ..Idle::default()
+        };
+        let mut a = night("long", "m", long);
+        a.tenant = Some("llm".into());
+        lane.enqueue(a).unwrap();
+        lane.enqueue(night("short", "m", short)).unwrap();
+        lane.schedule(0, AWAY);
+        assert_eq!(lane.directive("long"), Some((false, false)));
+        // The owner is back at minute 8: `short` has 2 minutes left, `long` has 52.
+        lane.schedule(480, HERE);
+        assert_eq!(lane.directive("long"), Some((true, false)));
+        assert_eq!(lane.directive("short"), Some((false, true)));
+        // New away work does not start while present.
+        lane.enqueue(night("later", "m", chunky())).unwrap();
+        lane.release("short", 481);
+        lane.schedule(481, HERE);
+        assert_eq!(held(&lane), ["long"]);
+        // It stops at a unit boundary; the server goes down at once, not after idle_secs.
+        lane.release("long", 482);
+        lane.enqueue(req("x", 1, 482)).unwrap();
+        assert!(lane.stop_idle_tenants(483).contains(&TenantAction::Stop("llm".into())));
     }
 }

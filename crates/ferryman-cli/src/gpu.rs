@@ -4,12 +4,12 @@
 //! (a render, a training run, a script that starts its own server) asks here for the card
 //! and gives it back.
 
-use std::process::Command as Process;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use clap::Subcommand;
-use ferryman_ops::gpu::{Ask, Gpu, GpuConfig, Hold, Wait};
+use ferryman_ops::gpu::{Ask, Gpu, GpuConfig, Hold, Wait, yield_file};
+use ferryman_ops::sched::Idle;
 use serde_json::json;
 
 #[derive(Subcommand, Debug, Clone)]
@@ -29,6 +29,8 @@ pub enum GpuCommand {
         /// Give up after this many seconds in the line.
         #[arg(long)]
         wait: Option<u64>,
+        #[command(flatten)]
+        when: WhenArgs,
         #[arg(last = true, required = true)]
         command: Vec<String>,
     },
@@ -47,6 +49,8 @@ pub enum GpuCommand {
         pid: Option<u32>,
         #[arg(long)]
         wait: Option<u64>,
+        #[command(flatten)]
+        when: WhenArgs,
     },
     /// Give the card back, or leave the line.
     Release { id: String },
@@ -62,6 +66,55 @@ pub enum GpuCommand {
         #[arg(long)]
         priority: Option<i64>,
     },
+}
+
+/// `when=away` work: waits for the machine's owner to be away, grouped by model.
+#[derive(clap::Args, Debug, Clone, Default)]
+pub struct WhenArgs {
+    /// `now` (default) or `away`: wait until nobody is using this machine.
+    #[arg(long, value_parser = ["now", "away"], default_value = "now")]
+    when: String,
+    /// With `--when away`: not before this time (epoch seconds or RFC 3339).
+    #[arg(long)]
+    not_before: Option<String>,
+    /// Latest useful time. Shown, not enforced.
+    #[arg(long)]
+    deadline: Option<String>,
+    /// The job can stop at a unit boundary and start again, so a short break will do.
+    #[arg(long)]
+    chunkable: bool,
+    /// How many units the job has (a unit is where it may stop).
+    #[arg(long, default_value_t = 0)]
+    units: u64,
+    /// How long the whole job takes, in minutes.
+    #[arg(long, default_value_t = 0)]
+    estimate_mins: u64,
+    /// The model it loads. Away jobs on one model run together.
+    #[arg(long)]
+    model: Option<String>,
+}
+
+fn epoch(raw: &str) -> Result<u64> {
+    raw.parse().or_else(|_| {
+        let at = chrono::DateTime::parse_from_rfc3339(raw)
+            .with_context(|| format!("'{raw}' is neither epoch seconds nor an RFC 3339 time"))?;
+        Ok(u64::try_from(at.timestamp()).unwrap_or(0))
+    })
+}
+
+impl WhenArgs {
+    fn idle(&self) -> Result<Option<Idle>> {
+        if self.when != "away" {
+            return Ok(None);
+        }
+        Ok(Some(Idle {
+            not_before: self.not_before.as_deref().map(epoch).transpose()?.unwrap_or(0),
+            deadline: self.deadline.as_deref().map(epoch).transpose()?,
+            chunkable: self.chunkable,
+            units: self.units,
+            estimate_secs: self.estimate_mins * 60,
+        }))
+    }
 }
 
 fn open() -> Result<Gpu> {
@@ -95,9 +148,12 @@ pub fn command(command: GpuCommand) -> Result<i32> {
             vram,
             priority,
             wait,
+            when,
             command,
         } => {
             let ask = Ask {
+                idle: when.idle()?,
+                model: when.model.clone(),
                 id: Gpu::new_id(&tenant),
                 who: tenant,
                 vram_mb: vram,
@@ -109,9 +165,10 @@ pub fn command(command: GpuCommand) -> Result<i32> {
             let hold = Hold::new(&gpu, id);
             eprintln!("gpu: granted {}", hold.id());
             let (program, args) = command.split_first().context("no command after --")?;
-            let status = Process::new(program)
+            let status = ferryman_channel::proc::command(program)
                 .args(args)
                 .env("FERRYMAN_GPU_GRANT", hold.id())
+                .env("FERRYMAN_GPU_YIELD_FILE", yield_file(&gpu, hold.id()))
                 .env("FERRYMAN_GPU_VRAM_MB", vram.to_string())
                 .status()
                 .with_context(|| format!("start '{program}'"))?;
@@ -124,6 +181,7 @@ pub fn command(command: GpuCommand) -> Result<i32> {
             priority,
             pid,
             wait,
+            when,
         } => {
             let own = std::process::id();
             let pid = pid.or_else(|| ferryman_ops::gpu::parent_map().get(&own).copied());
@@ -133,6 +191,8 @@ pub fn command(command: GpuCommand) -> Result<i32> {
                 vram_mb: vram,
                 priority,
                 pid,
+                idle: when.idle()?,
+                model: when.model.clone(),
             };
             let id = gpu.acquire(&ask, &wait_for(wait))?;
             println!("{id}");
