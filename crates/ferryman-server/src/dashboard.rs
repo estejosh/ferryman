@@ -6041,6 +6041,9 @@ struct ReviewBody {
     accept: bool,
     #[serde(default)]
     notes: Option<String>,
+    /// quality, incomplete, wrong-task or process; the note decides when absent.
+    #[serde(default)]
+    reason: Option<String>,
 }
 
 /// POST /api/tasks/{id}/review — accept a result, or send it back with notes.
@@ -6097,7 +6100,14 @@ async fn review_task(
         signature: None,
     };
     identity.sign_review(&mut verdict);
-    let path = ferryman_channel::submit_review(&route, &verdict)
+    let reason = match body.reason.as_deref() {
+        Some(r) => Some(ferryman_channel::scores::ReviewReason::parse(r).ok_or((
+            StatusCode::BAD_REQUEST,
+            "reason is quality, incomplete, wrong-task or process".to_string(),
+        ))?),
+        None => None,
+    };
+    let path = ferryman_channel::submit_review_with_reason(&route, &verdict, reason)
         .map_err(|e| (StatusCode::CONFLICT, e.to_string()))?;
     Ok(Json(json!({
         "order_id": id,
