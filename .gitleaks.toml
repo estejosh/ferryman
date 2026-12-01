@@ -13,4 +13,8 @@ description = "Crypto/algorithm terminology in security docs (not secrets)"
 regexes = [
   'XChaCha20-Poly1305',
   'ephemeral/keychain',
+  # The fake key in `an_answer_never_carries_a_secret` (mcp_agent_tests.rs): a test
+  # fixture that checks an answer is scrubbed of a key-shaped string. Matched exactly,
+  # so no real key is covered.
+  'sk-abcdefghijklmnopqrstuvwxyz0123456789',
 ]

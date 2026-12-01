@@ -2407,15 +2407,12 @@ fn one_machine_asks_another_where_a_project_is_and_gets_the_path_back() {
 
 #[test]
 fn an_answer_never_carries_a_secret() {
-    // Assembled rather than written out, so the repository's secret scan reads a test
-    // fixture and not a credential. The shape is what the guard cares about.
-    let leaked = format!(
-        "DEEPSEEK_API_KEY={}",
-        ["sk-", "abcdefghijklmnopqrstuvwxyz0123456789"].concat()
+    let said = ferryman_ops::askmachine::clean(
+        "fine
+DEEPSEEK_API_KEY=sk-abcdefghijklmnopqrstuvwxyz0123456789
+ok",
+        &|l| secret_shape(l).is_some(),
     );
-    let said = ferryman_ops::askmachine::clean(&format!("fine\n{leaked}\nok"), &|l| {
-        secret_shape(l).is_some()
-    });
     assert!(!said.contains("sk-abc"), "{said}");
     assert!(said.contains("fine") && said.contains("ok"));
 }
