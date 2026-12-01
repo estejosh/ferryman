@@ -159,6 +159,8 @@ pub fn record(route: &ProjectRoute, identity: &AgentIdentity, mut grade: Grade) 
     grade.signed_by = identity.name().to_string();
     grade.signature = identity.sign_bytes(payload(&grade).as_bytes());
     crate::atomic_json(&path, &grade)?;
+    // The grade replaces the revision's quality score with grade/10.
+    let _ = crate::scores::apply_grade(route, &grade.order_id, grade.revision, grade.score);
     Ok(true)
 }
 

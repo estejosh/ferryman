@@ -1836,12 +1836,25 @@ enum Channel {
         /// Read the verdict from a file, verbatim. `-` reads standard input.
         #[arg(long)]
         notes_file: Option<PathBuf>,
+        /// Why a send-back: quality, incomplete, wrong-task or process. Without it the
+        /// reason is read from the note. Scores use it (see docs/SCORES.md).
+        #[arg(long, value_parser = ["quality", "incomplete", "wrong-task", "process"])]
+        reason: Option<String>,
         id: String,
     },
     /// Every task and where it has got to.
     Tasks {
         #[arg(long)]
         workspace: Option<PathBuf>,
+    },
+    /// Score every live review on the channel that has no score yet, from its learning
+    /// (see docs/SCORES.md). Run once per machine; re-running converges.
+    ScoresBackfill {
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        /// Every channel under this folder, instead of one project.
+        #[arg(long, conflicts_with = "workspace")]
+        comms: Option<PathBuf>,
     },
     /// How each engine is doing: aggregate the learning database into per-engine
     /// totals, so the fleet knows which CLI wins on this project.
@@ -3790,6 +3803,25 @@ fn switched_on<T>(items: Vec<T>, route: impl Fn(&T) -> &ferryman_channel::Projec
 }
 
 /// The channels a fleet-wide command reads.
+/// One line of backfill counts, in a fixed order, zeros included, so two runs read alike.
+fn describe_backfill(out: &ferryman_channel::scores::Backfill) -> String {
+    const KEYS: [&str; 9] = [
+        "written",
+        "accepted",
+        "quality",
+        "incomplete",
+        "wrong-task",
+        "process",
+        "kept-live",
+        "unmatched",
+        "eval-skipped",
+    ];
+    KEYS.iter()
+        .map(|key| format!("{key} {}", out.count(key)))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 fn target_routes(at: &Targets) -> Result<Vec<ferryman_channel::ProjectRoute>> {
     if let Some(comms) = &at.comms {
         let mut entries: Vec<PathBuf> = std::fs::read_dir(comms)
@@ -13167,14 +13199,60 @@ fn channel(command: Channel) -> Result<()> {
             }
         }
 
+        Channel::ScoresBackfill { workspace, comms } => {
+            // Every project on the ferry root. A channel carried here without an attachment
+            // (most of them) is read from its own folder, which is where its learnings live.
+            let routes: Vec<ferryman_channel::ProjectRoute> =
+                match ferryman_channel::ferry::find_root()
+                    .filter(|_| workspace.is_none() && comms.is_none())
+                {
+                    Some(root) => root
+                        .projects()
+                        .iter()
+                        .map(|entry| {
+                            ferryman_channel::route_for(&entry.channel).unwrap_or_else(|_| {
+                                ferryman_channel::channel_only_route(
+                                    &entry.project_id,
+                                    &entry.channel,
+                                )
+                            })
+                        })
+                        .collect(),
+                    None => target_routes(&Targets {
+                        workspace: workspace.clone(),
+                        comms: comms.clone(),
+                    })?,
+                };
+            let mut total = ferryman_channel::scores::Backfill::default();
+            for route in &routes {
+                let out = ferryman_channel::scores::backfill(route)
+                    .with_context(|| format!("backfill scores for {}", route.project_id))?;
+                println!("{}: {}", route.project_id, describe_backfill(&out));
+                for (key, count) in &out.counts {
+                    *total.counts.entry(key.clone()).or_insert(0) += count;
+                }
+            }
+            println!(
+                "total over {} channel(s): {}",
+                routes.len(),
+                describe_backfill(&total)
+            );
+        }
+
         Channel::Review {
             workspace,
             reviewer,
             accept,
             notes,
             notes_file,
+            reason,
             id,
         } => {
+            let reason = reason
+                .as_deref()
+                .map(ferryman_channel::scores::ReviewReason::parse)
+                .map(|parsed| parsed.context("unknown review reason"))
+                .transpose()?;
             let notes = match (notes, notes_file) {
                 (Some(notes), _) => Some(notes),
                 (None, Some(path)) if path.as_os_str() == "-" => {
@@ -13221,7 +13299,7 @@ fn channel(command: Channel) -> Result<()> {
             if let Some(identity) = sign_as(&route, &reviewer)? {
                 identity.sign_review(&mut verdict);
             }
-            ferryman_channel::submit_review(&route, &verdict)?;
+            ferryman_channel::submit_review_with_reason(&route, &verdict, reason)?;
             let label = ferryman_channel::register::label(&route, &id);
             if accept {
                 println!("accepted revision {revision} of {label}");

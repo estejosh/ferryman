@@ -21,7 +21,7 @@ use anyhow::Result;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::ProjectRoute;
+use crate::{ProjectRoute, TaskResult};
 
 /// One recorded outcome: an engine produced work for a task, and it was
 /// accepted or not.
@@ -218,6 +218,29 @@ pub fn agent_stats(route: &ProjectRoute) -> Result<Vec<EngineStats>> {
     Ok(stats)
 }
 
+/// The engine command that produced a result: what the worker declared, else the agent.
+#[must_use]
+pub(crate) fn produced_by(result: &TaskResult) -> String {
+    result
+        .payload
+        .get("produced_by")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&result.agent)
+        .to_string()
+}
+
+/// The model that produced a result, when the agent declared one.
+#[must_use]
+pub(crate) fn model_of(result: &TaskResult) -> Option<String> {
+    result
+        .payload
+        .get("model")
+        .and_then(|v| v.as_str())
+        .filter(|m| !m.is_empty())
+        .map(str::to_string)
+}
+
 /// Record the outcome of a real review, so the fleet learns from live work.
 ///
 /// Finds the result the review judged and the engine that produced it, then
@@ -236,25 +259,13 @@ pub fn record_outcome(
         return Ok(());
     };
     let tokens = tokens_in(&result.payload);
-    let engine = result
-        .payload
-        .get("produced_by")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-        .unwrap_or(&result.agent)
-        .to_string();
     record_learning(
         route,
         &Learning {
             at: Utc::now(),
-            engine,
+            engine: produced_by(result),
             agent: Some(result.agent.clone()),
-            model: result
-                .payload
-                .get("model")
-                .and_then(|v| v.as_str())
-                .filter(|m| !m.is_empty())
-                .map(str::to_string),
+            model: model_of(result),
             task_id: order_id.to_string(),
             source: "live".to_string(),
             accepted,

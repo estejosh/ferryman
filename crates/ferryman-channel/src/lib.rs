@@ -75,6 +75,7 @@ pub mod recipient;
 pub mod register;
 pub mod release;
 pub mod router;
+pub mod scores;
 pub mod seat;
 pub mod secrets;
 pub mod seed;
@@ -1775,11 +1776,29 @@ pub fn submit_result(route: &ProjectRoute, result: &TaskResult) -> Result<PathBu
         result.agent, result.revision
     ));
     write_task_file(&path, result)?;
+    // Refused by the evidence check on its own (no commit, not an answer): scored 0 now,
+    // with no reviewer, so a tool that keeps doing this is measured without waiting for one.
+    if let Ok(task) = read_task(route, &result.order_id)
+        && evidence::is_refuted(&task.order.payload, result)
+    {
+        let why = evidence::classify(&task.order.payload, result).describe();
+        let _ = scores::record_evidence_failure(route, &task, result, &why);
+    }
     Ok(path)
 }
 
 /// Record a verdict on a revision.
 pub fn submit_review(route: &ProjectRoute, review: &Review) -> Result<PathBuf> {
+    submit_review_with_reason(route, review, None)
+}
+
+/// Record a verdict on a revision, saying why it was sent back. Without a reason, the one
+/// the note reads as is used ([`scores::ReviewReason::from_note`]).
+pub fn submit_review_with_reason(
+    route: &ProjectRoute,
+    review: &Review,
+    reason: Option<scores::ReviewReason>,
+) -> Result<PathBuf> {
     if !is_safe_component(&review.order_id) {
         bail!("order id must be a path-safe identifier")
     }
@@ -1859,6 +1878,12 @@ pub fn submit_review(route: &ProjectRoute, review: &Review) -> Result<PathBuf> {
         review.accepted,
         review.notes.as_deref().unwrap_or(""),
     );
+    if let Ok(task) = read_task(route, &review.order_id) {
+        let reason = reason.unwrap_or_else(|| {
+            scores::ReviewReason::from_note(review.notes.as_deref().unwrap_or_default())
+        });
+        let _ = scores::record_review(route, &task, review, reason);
+    }
     Ok(path)
 }
 
@@ -4630,6 +4655,23 @@ pub fn route_for(start: &Path) -> Result<ProjectRoute> {
     // one that will be incomplete exactly when it matters.
     known::remember(&route);
     Ok(route)
+}
+
+/// A route for a channel carried on this machine with no attachment here (no `.ferryman`
+/// beside a repository). It reads and writes the channel's own files - learnings, tasks,
+/// scores - and names no repository, so it cannot be used to run work.
+#[must_use]
+pub fn channel_only_route(project_id: &str, channel: &Path) -> ProjectRoute {
+    ProjectRoute {
+        project_id: project_id.to_string(),
+        workspace: channel.to_path_buf(),
+        attachment: channel.to_path_buf(),
+        communications: channel.to_path_buf(),
+        shared_remote: String::new(),
+        git_remote: String::new(),
+        git_visibility: "private".into(),
+        agents: read_agent_roster(channel).unwrap_or_default(),
+    }
 }
 
 /// Whether `message_id` has been acknowledged: its acknowledgement file is live, or
@@ -11096,6 +11138,14 @@ mod work_over_files_tests {
         };
         identities["wisp"].sign_review(&mut review);
         submit_review(&route, &review).unwrap();
+        // Every review writes a score: this send-back has no picked reason, so its note decides
+        // (a quality complaint), and the score is 0 for the agent that did the work.
+        let scored = scores::read(&route, "t-1", 1).expect("a review writes a score");
+        assert_eq!(scored.score, 0.0);
+        assert_eq!(scored.reason.as_deref(), Some("quality"));
+        assert_eq!(scored.reviewer.as_deref(), Some("wisp"));
+        assert_eq!(scored.agent, "fang");
+        assert_eq!(scored.source, "review");
         assert_eq!(
             read_task(&route, "t-1").unwrap().state(),
             TaskState::ChangesRequested { revision: 2 }
