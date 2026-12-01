@@ -1248,3 +1248,53 @@ fn a_project_filed_attached_and_listed_while_the_worker_runs_is_served_at_whiche
         );
     }
 }
+
+/// Seating a new project takes exactly one master signing, however many identities it
+/// needs and whether or not its focus is set too.
+#[test]
+fn seating_a_new_project_takes_one_master_signing() {
+    hermetic();
+    let dir = tempfile::tempdir().unwrap();
+    let root = Root::create(&dir.path().join("ferry")).unwrap();
+    project(dir.path(), &root, "alpha", &josh(), true);
+    project(dir.path(), &root, "shelf", &josh(), false);
+    let app = AgentIdentity::from_seed("connector-test", [3u8; 32]);
+    let head = AgentIdentity::from_seed("head-test", [4u8; 32]);
+    let ids: Vec<Identity> = [worker(), head, app]
+        .iter()
+        .map(|i| (i.name().to_owned(), "worker".to_owned(), i.public_key_hex()))
+        .collect();
+    let home = root.comms_home("alpha");
+
+    let asked = Cell::new(0);
+    let seated = seat_project(
+        &root,
+        "shelf",
+        &ids,
+        "josh",
+        Some((&home, "alpha")),
+        &mut as_josh(&asked),
+    )
+    .unwrap();
+    assert_eq!(asked.get(), 1, "one signing for roster, grants and focus");
+    assert_eq!(seated.enrolled.len(), 3);
+    for (name, outcome) in &seated.enrolled {
+        assert!(
+            matches!(outcome, Enrolment::Added { .. }),
+            "{name}: {outcome:?}"
+        );
+        assert!(listed(&root.comms_home("shelf"), name).is_some());
+    }
+    assert!(matches!(seated.focus, Some(Ok(true))), "{:?}", seated.focus);
+
+    // Seated already: nobody is asked again.
+    let asked = Cell::new(0);
+    let again = seat_project(&root, "shelf", &ids, "josh", None, &mut as_josh(&asked)).unwrap();
+    assert_eq!(asked.get(), 0);
+    assert!(
+        again
+            .enrolled
+            .iter()
+            .all(|(_, o)| *o == Enrolment::AlreadyThere)
+    );
+}

@@ -347,6 +347,59 @@ pub enum IntakeCommand {
     },
 }
 
+/// Once the project is set up (in the ferry root), seat it with ONE master signing: every
+/// identity on the head's roster (the fleet's live workers, the head, and the connector
+/// that asked) goes on its roster with the master's grant, and it joins the fleet focus.
+/// Not set up yet: nothing to seat, and no signing is asked for.
+fn seat(project: &str) -> Result<()> {
+    use ferryman_ops::fleet;
+    let Some(root) = ferryman_channel::ferry::find_root() else {
+        return Ok(());
+    };
+    let Some(head) = root
+        .read()
+        .projects
+        .into_iter()
+        .find(|e| e.project_id == HEAD_PROJECT)
+    else {
+        return Ok(());
+    };
+    if !root.read().projects.iter().any(|e| e.project_id == project) {
+        println!(
+            "not set up yet: run `ferry enable`, then `ferry intake accept {project}` again to seat it"
+        );
+        return Ok(());
+    }
+    let master = fleet::dominant_master(&root).context("no master to sign with")?;
+    let identities: Vec<fleet::Identity> = ferryman_channel::read_agent_roster(&head.channel)?
+        .into_iter()
+        .filter(|a| !a.name.eq_ignore_ascii_case(&master))
+        .filter_map(|a| {
+            let key = a.public_key.filter(|k| fleet::is_public_key(k))?;
+            Some((a.name, "worker".to_owned(), key))
+        })
+        .collect();
+    let home = head.channel.clone();
+    let mut signer = crate::bulk_signer(&root);
+    let seated = fleet::seat_project(
+        &root,
+        project,
+        &identities,
+        &master,
+        Some((&home, HEAD_PROJECT)),
+        &mut signer,
+    )?;
+    for (name, outcome) in &seated.enrolled {
+        println!("  {name}: {outcome:?}");
+    }
+    match seated.focus {
+        Some(Ok(_)) => println!("  focus: '{project}' pinned"),
+        Some(Err(why)) => println!("  focus: not set - {why}"),
+        None => {}
+    }
+    Ok(())
+}
+
 pub fn command(command: IntakeCommand) -> Result<()> {
     let Some(dir) = root_dir() else {
         bail!("no ferry root on this machine");
@@ -389,6 +442,7 @@ pub fn command(command: IntakeCommand) -> Result<()> {
             println!(
                 "accepted '{project}': it is in line; set it up with `ferry enable` and seat its app"
             );
+            seat(&project)?;
         }
         IntakeCommand::Reject {
             project,

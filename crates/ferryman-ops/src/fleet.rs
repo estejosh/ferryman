@@ -749,6 +749,94 @@ fn enrol_one(
     })
 }
 
+/// One identity a project will need on its roster: name, role, public key.
+pub type Identity = (String, String, String);
+
+/// What seating a project did.
+#[derive(Debug)]
+pub struct Seated {
+    /// Per identity, what enrolling it did.
+    pub enrolled: Vec<(String, Enrolment)>,
+    /// The project's entry in the fleet focus, when one was asked for: whether it was written.
+    pub focus: Option<Result<bool, String>>,
+}
+
+/// Seat one new project with ONE master signing: every identity it will need goes on its
+/// roster with the master's grant, and (when `focus` names the home channel and project)
+/// the project is pinned in the fleet focus, all under the one identity `signer` hands over.
+/// `signer` is called at most once, and not at all when everything is already in place.
+/// Later additions go through the head under the lease steward, not through here.
+///
+/// # Errors
+/// The project is not in the root.
+pub fn seat_project(
+    root: &Root,
+    project: &str,
+    identities: &[Identity],
+    as_master: &str,
+    focus: Option<(&Path, &str)>,
+    signer: &mut Signer<'_>,
+) -> Result<Seated> {
+    let Some(entry) = root
+        .read()
+        .projects
+        .into_iter()
+        .find(|e| e.project_id == project)
+    else {
+        bail!("'{project}' is not in this ferry root yet");
+    };
+    let mut held: Option<AgentIdentity> = None;
+    let mut once = |entry: &Entry, master: &str| -> Result<AgentIdentity> {
+        if let Some(master) = &held {
+            return Ok(master.clone());
+        }
+        let master = signer(entry, master)?;
+        held = Some(master.clone());
+        Ok(master)
+    };
+    let machine = crate::rootconfig::RootConfig::load(root);
+    let enrolled = identities
+        .iter()
+        .map(|(name, role, key)| {
+            let outcome = out_of_the_swarm(&entry, &machine).map_or_else(
+                || {
+                    enrol_one(root, &entry, name, role, key, as_master, &mut once)
+                        .unwrap_or_else(|e| Enrolment::Skipped(format!("{e:#}")))
+                },
+                Enrolment::Skipped,
+            );
+            (name.clone(), outcome)
+        })
+        .collect();
+    let focus = match focus {
+        Some((channel, home)) => Some(
+            once(&entry, as_master)
+                .and_then(|master| {
+                    ferryman_channel::focus::set(
+                        channel,
+                        home,
+                        &master,
+                        None,
+                        |pins| {
+                            let now = chrono::Utc::now();
+                            ferryman_channel::focus::pin_project(
+                                pins,
+                                project,
+                                ferryman_channel::focus::Tier::Normal,
+                                None,
+                                now,
+                            )
+                        },
+                        chrono::Utc::now(),
+                    )
+                })
+                .map_err(|e| format!("{e:#}")),
+        ),
+        None => None,
+    };
+    Ok(Seated { enrolled, focus })
+}
+
 /// What revoking an identity did in one project.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Revocation {

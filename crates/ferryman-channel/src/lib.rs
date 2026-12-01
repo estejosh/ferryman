@@ -2295,6 +2295,7 @@ pub fn work_among(route: &ProjectRoute, agent: &str, tasks: Vec<Task>) -> Result
 /// give you: agents on one machine are distinguishable, an approved-but-compromised
 /// machine can forge only its own agents rather than everyone's, and the proof survives
 /// the message leaving the folder for Git, a backup, or an audit report.
+#[derive(Clone)]
 pub struct AgentIdentity {
     name: String,
     signing: SigningKey,
