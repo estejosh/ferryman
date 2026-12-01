@@ -39,7 +39,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
@@ -758,7 +758,7 @@ fn rust_tests_only(old: &str, new: &str, hunks: &[Hunk]) -> bool {
 // --- git ---------------------------------------------------------------------------------
 
 fn git_out(dir: &Path, args: &[&str]) -> Result<Vec<u8>> {
-    let output = Command::new("git")
+    let output = crate::proc::command("git")
         .arg("-C")
         .arg(dir)
         .args(args)
@@ -1771,7 +1771,7 @@ mod tests {
             std::env::temp_dir().join(format!("ferryman-automerge-option-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         assert!(
-            Command::new("git")
+            crate::proc::command("git")
                 .arg("-C")
                 .arg(&dir)
                 .args(["init", "-q"])

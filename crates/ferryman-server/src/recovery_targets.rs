@@ -227,11 +227,10 @@ impl RecoveryTarget for GitRecoveryTarget {
 }
 
 async fn git(directory: &Path, args: &[&str]) -> Result<()> {
-    let output = tokio::process::Command::new("git")
-        .args(args)
-        .current_dir(directory)
-        .output()
-        .await?;
+    let mut command = tokio::process::Command::new("git");
+    #[cfg(windows)]
+    command.creation_flags(ferryman_channel::proc::no_window_flags());
+    let output = command.args(args).current_dir(directory).output().await?;
     if output.status.success() {
         Ok(())
     } else {
@@ -247,7 +246,6 @@ async fn git(directory: &Path, args: &[&str]) -> Result<()> {
 mod tests {
     use super::*;
     use sha2::Digest;
-    use std::process::Command;
 
     #[tokio::test]
     async fn private_git_target_round_trips_an_encrypted_blob() {
@@ -255,7 +253,7 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         let repository = root.join("recovery.git");
         assert!(
-            Command::new("git")
+            ferryman_channel::proc::command("git")
                 .args(["init", "--bare", repository.to_string_lossy().as_ref()])
                 .status()
                 .unwrap()

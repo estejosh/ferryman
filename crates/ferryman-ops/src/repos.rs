@@ -224,7 +224,7 @@ fn git_with(
     extra_path: &[PathBuf],
     limit: Option<Duration>,
 ) -> std::io::Result<std::process::Output> {
-    let mut command = Command::new("git");
+    let mut command = ferryman_channel::proc::command("git");
     if let Some(dir) = dir {
         command.arg("-C").arg(dir);
     }

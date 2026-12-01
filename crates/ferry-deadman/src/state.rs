@@ -198,7 +198,7 @@ pub fn exclude_from_git_index(repo: &Path) {
     if !crate::beacon::is_git_repo(repo) {
         return;
     }
-    let Ok(gitdir) = std::process::Command::new("git")
+    let Ok(gitdir) = crate::proc::command("git")
         .arg("-C")
         .arg(repo)
         .args(["rev-parse", "--absolute-git-dir"])

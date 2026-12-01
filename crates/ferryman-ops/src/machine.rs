@@ -26,8 +26,6 @@
 #[cfg(any(target_os = "linux", windows))]
 use std::fs;
 use std::path::{Path, PathBuf};
-#[cfg(any(target_os = "linux", windows))]
-use std::process::Command;
 
 /// How a worker was found.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -542,7 +540,7 @@ pub fn doctor_line(scan: &Scan) -> (bool, String) {
 /// A command run quietly, its standard output when it succeeded.
 #[cfg(any(target_os = "linux", windows))]
 fn quietly(program: &str, args: &[&str]) -> Option<String> {
-    let mut command = Command::new(program);
+    let mut command = ferryman_channel::proc::command(program);
     command.args(args);
     #[cfg(windows)]
     {

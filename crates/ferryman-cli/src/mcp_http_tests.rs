@@ -24,6 +24,8 @@ struct Fleet {
 
 /// Three projects; APP is a Worker in alpha, a Member in beta and an Orchestrator in gamma.
 fn fleet() -> Fleet {
+    // Never the real ferry root this checkout may sit in: join requests would land there.
+    ferryman_channel::ferry::isolate_root_search_for_this_thread();
     let dir = tempfile::tempdir().unwrap();
     ferryman_channel::licensing::use_machine_state_dir_per_thread(dir.path().join("state"));
     let mut routes = Vec::new();
@@ -73,7 +75,9 @@ fn fleet() -> Fleet {
 
 fn all(fleet: &Fleet, remote: bool) -> AllProjects {
     let routes = fleet.routes.clone();
-    AllProjects::new(APP, false, remote, Arc::new(move || routes.clone())).unwrap()
+    let mut all = AllProjects::new(APP, false, remote, Arc::new(move || routes.clone())).unwrap();
+    all.intake = Some(fleet.dir.path().join("intake"));
+    all
 }
 
 fn levels(result: &Value) -> Vec<(String, String)> {
@@ -134,6 +138,14 @@ fn all_projects_calls_need_a_project_and_keep_the_per_project_checks() {
     );
     let unknown = local.call("ferry_catchup", &json!({ "project": "nope" }));
     assert_eq!(unknown["isError"], true);
+    // No such project, and nothing said about it: say how to ask to join.
+    let why = unknown["structuredContent"]["reason"].as_str().unwrap();
+    assert!(why.contains("there is no project 'nope' yet"), "{why}");
+    assert!(why.contains("about="), "{why}");
+    // The project exists but this identity has no seat there (gamma over HTTP).
+    let unseated = all(&fleet, true).call("ferry_catchup", &json!({ "project": "gamma" }));
+    let why = unseated["structuredContent"]["reason"].as_str().unwrap();
+    assert!(why.contains("not seated in project 'gamma'"), "{why}");
     // A worker in alpha still cannot create an order; a member in beta can post.
     let worker = local.call(
         "ferry_orders",
@@ -918,4 +930,80 @@ async fn http_pairing_is_still_required_and_a_paired_app_gets_its_own_worker_ide
             access::APP_ROLE
         );
     }
+}
+
+/// A project the fleet does not have asks to join: filed, told to the head as an order in the
+/// ferryman project, and answered: accepted and in line, or rejected with the reason and the fix.
+#[test]
+fn a_new_project_asks_to_join_and_is_always_answered() {
+    use crate::intake;
+    let fleet = fleet();
+    // beta's channel stands in for the head's project.
+    let mut head = fleet.routes[1].clone();
+    head.project_id = intake::HEAD_PROJECT.into();
+    let routes = vec![fleet.routes[0].clone(), head.clone()];
+    let mut app = AllProjects::new(APP, false, true, Arc::new(move || routes.clone())).unwrap();
+    let dir = fleet.dir.path().join("intake");
+    app.intake = Some(dir.clone());
+
+    let asked = app.call(
+        "ferry_join",
+        &json!({ "project": "shelfstable", "about": "a pantry app; needs art made on the GPU" }),
+    );
+    assert_eq!(asked["isError"], false, "{asked}");
+    assert_eq!(asked["structuredContent"]["join_request"], "waiting");
+    let tasks: Vec<String> = std::fs::read_dir(head.communications.join("tasks"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        tasks.iter().any(|t| t.starts_with("join-shelfstable-")),
+        "{tasks:?}"
+    );
+
+    // Rejected: the requester sees why and what would fix it.
+    intake::decide(
+        &dir,
+        "shelfstable",
+        false,
+        Some("no repo named"),
+        Some("say where its code lives"),
+        "head",
+        chrono::Utc::now(),
+    )
+    .unwrap();
+    let told = app.call("ferry_join", &json!({ "project": "shelfstable" }));
+    assert_eq!(told["structuredContent"]["join_request"], "rejected");
+    let text = told["content"][0]["text"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string()
+        + &told.to_string();
+    assert!(
+        text.contains("no repo named") && text.contains("say where its code lives"),
+        "{told}"
+    );
+
+    // Fixed and asked again (here as an order, which is what the app tried first), then accepted.
+    let again = app.call(
+        "ferry_orders",
+        &json!({ "project": "shelfstable", "action": "create", "title": "art for the pantry app; code in repos/shelfstable" }),
+    );
+    assert_eq!(
+        again["structuredContent"]["join_request"], "waiting",
+        "{again}"
+    );
+    intake::decide(
+        &dir,
+        "shelfstable",
+        true,
+        None,
+        None,
+        "head",
+        chrono::Utc::now(),
+    )
+    .unwrap();
+    let accepted = app.call("ferry_join", &json!({ "project": "shelfstable" }));
+    assert_eq!(accepted["structuredContent"]["join_request"], "accepted");
+    assert_eq!(accepted["structuredContent"]["place"], 1);
 }

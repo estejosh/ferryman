@@ -246,7 +246,7 @@ pub fn perform() -> ExitCode {
 fn exec(exe: &Path) -> ExitCode {
     use std::os::unix::process::CommandExt as _;
     println!("restarting after the update: {}", exe.display());
-    let error = std::process::Command::new(exe)
+    let error = ferryman_channel::proc::command(exe)
         .args(args())
         .env_remove(NOT_BEFORE_VAR)
         .exec();
@@ -264,7 +264,7 @@ fn exec(_exe: &Path) -> ExitCode {
 }
 
 fn spawn_detached(exe: &Path) -> ExitCode {
-    let mut command = std::process::Command::new(exe);
+    let mut command = ferryman_channel::proc::command(exe);
     command.args(args()).env(
         NOT_BEFORE_VAR,
         (unix_now() + DETACHED_DELAY_SECS).to_string(),

@@ -1147,7 +1147,7 @@ mod tests {
         std::fs::create_dir_all(&other).unwrap();
         let route = route_in(dir.path(), &channel);
         assert!(memory_bank_checked(&route).is_some());
-        let made = std::process::Command::new("cmd")
+        let made = crate::proc::command("cmd")
             .args(["/C", "mklink", "/J"])
             .arg(channel.join("memory-bank"))
             .arg(&other)

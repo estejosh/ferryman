@@ -7,6 +7,7 @@ mod focus;
 mod gitanchor;
 mod gpu;
 mod hive;
+mod intake;
 mod lane;
 mod lanes;
 mod license;
@@ -560,6 +561,12 @@ enum Command {
     Gpu {
         #[command(subcommand)]
         command: gpu::GpuCommand,
+    },
+    /// Join requests from projects the fleet does not have yet: list them, accept one (it
+    /// goes in line) or reject one with the reason and the fix. Undecided ones escalate.
+    Intake {
+        #[command(subcommand)]
+        command: intake::IntakeCommand,
     },
     /// Run the `[health]` checks from ferry.toml and say what fails; exit 1 if any does.
     /// `heal` only repairs stale mounts (run it before a container job); exit 1 if one
@@ -5240,6 +5247,7 @@ async fn run(cli: Cli) -> Result<()> {
                 std::process::exit(1);
             }
         }
+        Command::Intake { command } => intake::command(command)?,
         Command::Gpu { command } => {
             let code = gpu::command(command)?;
             if code != 0 {
@@ -5405,13 +5413,15 @@ async fn run(cli: Cli) -> Result<()> {
             if !no_open && !read_only {
                 let url = format!("http://{addr}");
                 let opened = if cfg!(windows) {
-                    std::process::Command::new("cmd")
+                    ferryman_channel::proc::command("cmd")
                         .args(["/C", "start", "", &url])
                         .spawn()
                 } else if cfg!(target_os = "macos") {
-                    std::process::Command::new("open").arg(&url).spawn()
+                    ferryman_channel::proc::command("open").arg(&url).spawn()
                 } else {
-                    std::process::Command::new("xdg-open").arg(&url).spawn()
+                    ferryman_channel::proc::command("xdg-open")
+                        .arg(&url)
+                        .spawn()
                 };
                 if opened.is_err() {
                     println!("  (could not open a browser here - visit the address above)");
@@ -5960,7 +5970,7 @@ enum DashboardOutcome {
 /// plenty of people commit under nothing else.
 #[must_use]
 fn git_configured_email() -> Option<String> {
-    let output = std::process::Command::new("git")
+    let output = ferryman_channel::proc::command("git")
         .args(["config", "--no-includes", "--get", "user.email"])
         .output()
         .ok()?;
@@ -8468,7 +8478,7 @@ async fn accept_invite(code: &str, into: Option<PathBuf>, email: Option<String>)
         }
     };
     let exe = std::env::current_exe().context("find ferry")?;
-    let mut cmd = std::process::Command::new(exe);
+    let mut cmd = ferryman_channel::proc::command(exe);
     cmd.arg("enable")
         .arg("--workspace")
         .arg(&workspace)
@@ -8989,6 +8999,22 @@ async fn run_fleet(
         }
         if let Some(notices) = notices_pass.as_mut() {
             notices.pass(report).await;
+        }
+        // Join requests nobody has answered by their deadline go back to the head, on the
+        // machine that serves the head's project.
+        if let Some((head, config)) = fleet
+            .served
+            .iter()
+            .find(|(route, _)| route.project_id == intake::HEAD_PROJECT)
+            && let Some(dir) = intake::root_dir()
+        {
+            let signer =
+                ferryman_channel::AgentIdentity::load_existing(&config.agent, &head.attachment)
+                    .ok()
+                    .flatten();
+            for problem in intake::sweep_and_notify(&dir, head, signer.as_ref()) {
+                report.warn(&problem);
+            }
         }
         // The gpu lane: stop idle tenant servers and take back grants whose holder is gone,
         // even when nobody is asking for the card.
@@ -14967,7 +14993,7 @@ fn release_command(command: ReleaseCommand) -> Result<()> {
 
 /// The commit a workspace is sitting on, short form.
 fn head_commit(workspace: &std::path::Path) -> Result<String> {
-    let output = std::process::Command::new("git")
+    let output = ferryman_channel::proc::command("git")
         .args([
             "-C",
             &workspace.display().to_string(),

@@ -375,7 +375,7 @@ fn is_version_line(text: &str) -> bool {
 
 /// Whether a manifest's change, between two recorded heads, only moves versions.
 fn dependency_bump_only(workspace: &Path, before: &str, after: &str, file: &str) -> bool {
-    let Ok(output) = std::process::Command::new("git")
+    let Ok(output) = crate::proc::command("git")
         .arg("-C")
         .arg(workspace)
         .args(["diff", "--unified=0", before, after, "--", file])

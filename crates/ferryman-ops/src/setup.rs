@@ -34,7 +34,6 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 use ferryman_channel::ferry::Root;
@@ -219,7 +218,7 @@ impl Report {
 
 /// Run a program quietly; its standard output when it succeeded.
 pub fn run_quietly(program: &str, args: &[String]) -> Option<String> {
-    let mut command = Command::new(program);
+    let mut command = ferryman_channel::proc::command(program);
     command.args(args);
     #[cfg(windows)]
     {
@@ -427,7 +426,9 @@ fn xml_escape(text: &str) -> String {
 
 /// The scheduled-task definition: at logon of the user, no time limit, restarted every
 /// minute on failure, one instance at a time. Interactive token, so the user's own
-/// credential helper (git over https) is available to it.
+/// credential helper (git over https) is available to it. Started under `conhost --headless`:
+/// `-WindowStyle Hidden` alone still flashes a console on every start and restart, and
+/// background tools never open a window (Josh, 30 Nov 2026).
 #[must_use]
 pub fn task_xml(spec: &Spec, description: &str, wrapper: &Path) -> String {
     let user = if spec.user.is_empty() {
@@ -456,8 +457,8 @@ pub fn task_xml(spec: &Spec, description: &str, wrapper: &Path) -> String {
          \x20   <RestartOnFailure><Interval>PT1M</Interval><Count>999</Count></RestartOnFailure>\r\n\
          \x20 </Settings>\r\n\
          \x20 <Actions Context=\"Author\"><Exec>\r\n\
-         \x20   <Command>powershell.exe</Command>\r\n\
-         \x20   <Arguments>-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File \"{wrapper}\"</Arguments>\r\n\
+         \x20   <Command>%SystemRoot%\\System32\\conhost.exe</Command>\r\n\
+         \x20   <Arguments>--headless powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File \"{wrapper}\"</Arguments>\r\n\
          \x20   <WorkingDirectory>{workdir}</WorkingDirectory>\r\n\
          \x20 </Exec></Actions>\r\n\
          </Task>\r\n",

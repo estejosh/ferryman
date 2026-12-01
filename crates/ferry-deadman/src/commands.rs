@@ -304,7 +304,7 @@ fn seal_and_write_all(repo: &Path, state: &mut State, eff: &Effective) -> Result
 #[cfg(windows)]
 fn notify_shell(hook: &str) -> std::process::Command {
     use std::os::windows::process::CommandExt;
-    let mut command = std::process::Command::new("cmd");
+    let mut command = crate::proc::command("cmd");
     command.arg("/C");
     command.raw_arg(hook);
     command
@@ -313,7 +313,7 @@ fn notify_shell(hook: &str) -> std::process::Command {
 /// See the Windows counterpart above.
 #[cfg(not(windows))]
 fn notify_shell(hook: &str) -> std::process::Command {
-    let mut command = std::process::Command::new("sh");
+    let mut command = crate::proc::command("sh");
     command.arg("-c").arg(hook);
     command
 }

@@ -71,7 +71,7 @@ pub fn token_from_environment() -> Option<Token> {
             return Some(token);
         }
     }
-    let output = std::process::Command::new("gh")
+    let output = ferryman_channel::proc::command("gh")
         .args(["auth", "token"])
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())

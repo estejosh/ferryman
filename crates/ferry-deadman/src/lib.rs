@@ -13,6 +13,7 @@ pub mod config;
 pub mod duration;
 pub mod error;
 pub mod fingerprint;
+pub mod proc;
 pub mod state;
 pub mod tlock;
 

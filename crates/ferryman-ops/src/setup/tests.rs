@@ -1,6 +1,7 @@
 use super::*;
 use crate::machine::{self, Worker};
 use ferryman_channel::{AgentIdentity, AgentRoute, ProjectRoute};
+use std::process::Command;
 
 fn hermetic() {
     ferryman_channel::licensing::use_machine_state_dir_per_thread(

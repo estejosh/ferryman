@@ -63,6 +63,7 @@ pub mod overlap;
 pub mod owner;
 pub mod policy;
 pub mod portable_auth;
+pub mod proc;
 pub mod quantly;
 pub mod questions;
 pub mod readcache;
@@ -4162,7 +4163,7 @@ pub fn discover_attachment(start: &Path) -> Option<PathBuf> {
 /// The repository's common git directory (`.git` of the main checkout), when `start` is in
 /// a git repository. Linked worktrees all report the same one.
 fn git_common_dir(start: &Path) -> Option<PathBuf> {
-    let output = std::process::Command::new("git")
+    let output = crate::proc::command("git")
         .arg("-C")
         .arg(start)
         .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
@@ -4845,7 +4846,7 @@ mod child_environment_scrub {
 }
 
 fn system_git_command(directory: &Path, arguments: &[&str]) -> Command {
-    let mut command = Command::new("git");
+    let mut command = crate::proc::command("git");
     scrub_sensitive_child_environment(&mut command);
     command
         .args([
@@ -6353,7 +6354,7 @@ impl GitRunner for SystemGit {
     }
 
     fn verify_private(&mut self, expected_name: &str) -> Result<bool> {
-        let mut command = Command::new("gh");
+        let mut command = crate::proc::command("gh");
         scrub_sensitive_child_environment(&mut command);
         command.args([
             "repo",
@@ -9177,11 +9178,11 @@ mod tests {
     #[test]
     fn subprocess_timeout_kills_a_stalled_command() {
         let mut command = if cfg!(windows) {
-            let mut command = Command::new("powershell.exe");
+            let mut command = crate::proc::command("powershell.exe");
             command.args(["-NoProfile", "-Command", "Start-Sleep -Seconds 2"]);
             command
         } else {
-            let mut command = Command::new("sh");
+            let mut command = crate::proc::command("sh");
             command.args(["-c", "sleep 2"]);
             command
         };
@@ -9209,7 +9210,7 @@ mod tests {
     }
 
     fn test_git(directory: &Path, arguments: &[&str]) -> String {
-        let output = Command::new("git")
+        let output = crate::proc::command("git")
             .arg("-C")
             .arg(directory)
             .args(arguments)
@@ -9697,7 +9698,7 @@ mod serverless_tests {
     fn a_linked_worktree_finds_the_channel_of_its_main_checkout() {
         let (temp, workspace) = attached();
         let git = |dir: &Path, args: &[&str]| {
-            let ok = std::process::Command::new("git")
+            let ok = crate::proc::command("git")
                 .arg("-C")
                 .arg(dir)
                 .args(args)

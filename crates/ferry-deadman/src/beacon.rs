@@ -1,5 +1,4 @@
 use std::path::Path;
-use std::process::Command;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -238,7 +237,7 @@ fn fetch_round_signature(p: &DrandParams, round: u64) -> Result<Option<Vec<u8>>>
 
 /// Run `git` with arguments, returning stdout; stderr is folded into errors.
 pub fn run_git(cwd: Option<&Path>, args: &[&str]) -> Result<String> {
-    let mut cmd = Command::new("git");
+    let mut cmd = crate::proc::command("git");
     if let Some(dir) = cwd {
         cmd.arg("-C").arg(dir);
     }
@@ -262,7 +261,7 @@ pub fn run_git(cwd: Option<&Path>, args: &[&str]) -> Result<String> {
 
 /// True if `path` is inside a git work tree / repository.
 pub fn is_git_repo(path: &Path) -> bool {
-    Command::new("git")
+    crate::proc::command("git")
         .arg("-C")
         .arg(path)
         .args(["rev-parse", "--git-dir"])
@@ -274,7 +273,7 @@ pub fn is_git_repo(path: &Path) -> bool {
 
 /// HEAD commit id, or `None` on an unborn branch (no commits yet).
 pub fn git_head(repo: &Path) -> Result<Option<String>> {
-    let mut cmd = Command::new("git");
+    let mut cmd = crate::proc::command("git");
     cmd.arg("-C").arg(repo).args(["rev-parse", "HEAD"]);
     let out = cmd
         .stdin(std::process::Stdio::null())

@@ -15,7 +15,6 @@
 
 use std::{
     path::{Path, PathBuf},
-    process::Command,
     time::Duration,
 };
 
@@ -267,7 +266,7 @@ fn services() -> Vec<(String, String)> {
     if !cfg!(target_os = "linux") {
         return Vec::new();
     }
-    let Ok(out) = Command::new("systemctl")
+    let Ok(out) = ferryman_channel::proc::command("systemctl")
         .args([
             "--user",
             "list-units",
@@ -581,7 +580,7 @@ pub fn act(facts: &Facts, action: Action) -> Vec<String> {
         Action::RepairLayout => done.extend(repair_layout(facts)),
         Action::RestartWorkers => {
             for unit in facts.failed_services() {
-                let ok = Command::new("systemctl")
+                let ok = ferryman_channel::proc::command("systemctl")
                     .args(["--user", "restart", unit])
                     .status()
                     .is_ok_and(|s| s.success());

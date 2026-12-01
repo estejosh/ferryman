@@ -30,7 +30,7 @@
 //! shown them. A deterministic High at the repeat-failure moment blocks even when no
 //! engine is available to ask: the finding is then recorded as the scan's own.
 
-use std::{path::Path, process::Command};
+use std::path::Path;
 
 use anyhow::Result;
 use chrono::{DateTime, Utc};
@@ -879,7 +879,7 @@ fn read_capped_line<R: std::io::BufRead>(
 /// push the rest out of the scan. `None` when git fails.
 fn read_diff(workspace: &Path, spec: &str) -> Option<DiffRead> {
     use std::io::BufReader;
-    let mut child = Command::new("git")
+    let mut child = ferryman_channel::proc::command("git")
         .arg("-C")
         .arg(workspace)
         .args([
@@ -959,7 +959,7 @@ fn read_diff(workspace: &Path, spec: &str) -> Option<DiffRead> {
 }
 
 fn git_ok(workspace: &Path, args: &[&str]) -> bool {
-    Command::new("git")
+    ferryman_channel::proc::command("git")
         .arg("-C")
         .arg(workspace)
         .args(args)
@@ -979,7 +979,7 @@ fn has_commit(workspace: &Path, rev: &str) -> bool {
 
 /// The commit a ref names here, when it names one.
 fn tip_of(workspace: &Path, refname: &str) -> Option<String> {
-    let output = Command::new("git")
+    let output = ferryman_channel::proc::command("git")
         .arg("-C")
         .arg(workspace)
         .args(["rev-parse", "--verify", "--quiet", END_OF_OPTIONS])
@@ -1004,7 +1004,7 @@ fn fetch_from_origin(workspace: &Path, what: &str) -> bool {
     if !git_ok(workspace, &["remote", "get-url", "origin"]) {
         return false;
     }
-    let Ok(mut child) = Command::new("git")
+    let Ok(mut child) = ferryman_channel::proc::command("git")
         .arg("-C")
         .arg(workspace)
         .args([
@@ -1939,7 +1939,7 @@ mod tests {
     }
 
     fn git(dir: &Path, args: &[&str]) -> String {
-        let out = Command::new("git")
+        let out = ferryman_channel::proc::command("git")
             .arg("-C")
             .arg(dir)
             .args([
@@ -3513,7 +3513,7 @@ mod tests {
     }
 
     fn run_origin(path: &Path) {
-        let out = Command::new("git")
+        let out = ferryman_channel::proc::command("git")
             .args(["init", "-q", "--bare"])
             .arg(path)
             .output()

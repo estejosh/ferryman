@@ -1,6 +1,7 @@
 use super::*;
 use crate::machine::{Kind, Worker};
 use ferryman_channel::ferry::Root;
+use std::process::Command;
 
 fn hermetic() {
     ferryman_channel::licensing::use_machine_state_dir_per_thread(

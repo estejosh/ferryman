@@ -482,7 +482,7 @@ fn full_sha(workspace: &std::path::Path, rev: &str) -> Option<String> {
     if !is_commit_name(rev) {
         return None;
     }
-    let output = std::process::Command::new("git")
+    let output = crate::proc::command("git")
         .arg("-C")
         .arg(workspace)
         .args(["rev-parse", "--verify", "--quiet", "--end-of-options"])
@@ -693,7 +693,7 @@ mod tests {
     /// A repository with two commits at `route.workspace`; returns (first, second) full SHAs.
     fn two_commits(route: &ProjectRoute) -> (String, String) {
         let git = |args: &[&str]| -> String {
-            let out = std::process::Command::new("git")
+            let out = crate::proc::command("git")
                 .arg("-C")
                 .arg(&route.workspace)
                 .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
@@ -763,7 +763,7 @@ mod tests {
         let mut route = route(dir.path());
         let (_, second) = two_commits(&route);
         let git = |args: &[&str]| {
-            let out = std::process::Command::new("git")
+            let out = crate::proc::command("git")
                 .arg("-C")
                 .arg(&route.workspace)
                 .args(args)
