@@ -460,7 +460,7 @@ pub fn core_tools() -> Vec<Value> {
         ),
         tool(
             "ferry_talk",
-            "Messages between agents. read returns only new ones; post sends text to the agent named in to.",
+            "Agent messages, never work (work is ferry_orders create). read: only new ones; post: text to the agent in to.",
             &json!({"type":"object","properties":{
                 "action":{"enum":["read","post"]},
                 "to":text("post: the agent's name, from the alive list in join"),
@@ -3316,10 +3316,17 @@ impl AllProjects {
                 .find(|(route, _)| route.project_id == id)
                 .cloned()
                 .ok_or_else(|| {
-                    bad(format!(
-                        "you are not seated in project '{id}'. {}",
-                        seats(open)
-                    ))
+                    if (self.source)().iter().any(|route| route.project_id == id) {
+                        bad(format!(
+                            "you are not seated in project '{id}'. {}",
+                            seats(open)
+                        ))
+                    } else {
+                        bad(format!(
+                            "there is no project '{id}' in this fleet yet. Do not post the work into another project: ask the human (ferry_ask_human, in a project where you are seated) to create it, with your recommendation. Workers act only on orders, never on messages. {}",
+                            seats(open)
+                        ))
+                    }
                 }),
             None if open.len() == 1 => Ok(open[0].clone()),
             None if open.is_empty() => Err(bad(
