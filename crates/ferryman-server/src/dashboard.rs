@@ -4482,6 +4482,9 @@ async fn roster(
     let levels = ferryman_channel::access::levels(&route.communications, &route.project_id);
     let level_enforced =
         ferryman_channel::access::enforced(&route.communications, &route.project_id);
+    // The key steward's view of each agent (ADR 0034): lease state, expiry, last heartbeat.
+    let stewards =
+        ferryman_channel::steward::status(&route, chrono::Utc::now()).map_err(internal)?;
     let items = agents
         .iter()
         .map(|agent| {
@@ -4526,6 +4529,9 @@ async fn roster(
                     .iter()
                     .find(|n| n.agent.eq_ignore_ascii_case(&agent.name))
                     .map(|n| n.reason.clone()),
+                "steward": stewards
+                    .iter()
+                    .find(|s| s.agent.eq_ignore_ascii_case(&agent.name)),
             })
         })
         .collect();

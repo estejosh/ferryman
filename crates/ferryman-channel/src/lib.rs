@@ -77,6 +77,7 @@ pub mod secrets;
 pub mod seed;
 pub mod skills;
 pub mod source;
+pub mod steward;
 pub mod stuck;
 pub mod suggestions;
 pub mod syncscope;
@@ -424,15 +425,38 @@ impl ProjectRoute {
         bridge_field(&self.attachment, "integration_mode") == "multi-agent"
     }
 
-    /// Whether this project requires a master grant before an agent may work.
+    /// How this project's master grants are checked (ADR 0034 section 2).
     ///
-    /// `grants = "required"` in `bridge.toml`; absent or `"open"` means full
-    /// permissions — the default for a user's own projects, who wants to work
-    /// without asking anyone.
+    /// `grants = "required"` enforces; `"audit"` makes the same checks but only writes
+    /// `grant-would-deny` to the ledger; absent or `"open"` checks nothing.
+    #[must_use]
+    pub fn grant_mode(&self) -> GrantMode {
+        match bridge_field(&self.attachment, "grants").as_str() {
+            "required" => GrantMode::Required,
+            "audit" => GrantMode::Audit,
+            _ => GrantMode::Open,
+        }
+    }
+
+    /// Whether this project's grants are checked at all (`audit` or `required`).
+    ///
+    /// Absent or `"open"` means full permissions — the default for a user's own
+    /// projects, who wants to work without asking anyone.
     #[must_use]
     pub fn requires_grants(&self) -> bool {
-        bridge_field(&self.attachment, "grants") == "required"
+        self.grant_mode() != GrantMode::Open
     }
+}
+
+/// The three settings of `grants` in `bridge.toml`. See [`ProjectRoute::grant_mode`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GrantMode {
+    /// Nothing is checked.
+    Open,
+    /// Every check `Required` makes is made; a would-be denial is recorded and the work goes on.
+    Audit,
+    /// A would-be denial stops the work.
+    Required,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

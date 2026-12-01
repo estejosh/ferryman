@@ -241,8 +241,31 @@ pub fn issue_grant(
     resource: Option<&str>,
     ttl: Duration,
 ) -> Result<LeaseToken> {
-    if !is_safe_component(subject) {
-        bail!("grant subject must be a path-safe identifier");
+    issue_grant_as(
+        route,
+        issuer,
+        subject,
+        &crate::new_run_id(),
+        scope,
+        resource,
+        ttl,
+    )
+}
+
+/// Issue an access grant under an id the caller names. The key steward's lease for an agent
+/// is `steward-<agent>` (ADR 0034), one file renewed in place; a revocation under that id
+/// then holds for good, so a tripped agent is not quietly re-issued.
+pub fn issue_grant_as(
+    route: &ProjectRoute,
+    issuer: &AgentIdentity,
+    subject: &str,
+    grant_id: &str,
+    scope: Vec<String>,
+    resource: Option<&str>,
+    ttl: Duration,
+) -> Result<LeaseToken> {
+    if !is_safe_component(subject) || !is_safe_component(grant_id) {
+        bail!("grant subject and id must be path-safe identifiers");
     }
     if ttl <= Duration::zero() {
         bail!("grant TTL must be positive");
@@ -256,11 +279,11 @@ pub fn issue_grant(
         expires_at: now + ttl,
         signed_by: None,
         signature: None,
-        grant_id: Some(crate::new_run_id()),
+        grant_id: Some(grant_id.to_owned()),
         resource: resource.map(str::to_owned),
     };
     (token.signed_by, token.signature) = sign_envelope(issuer, lease_payload(&token));
-    let path = grant_path(route, subject, token.grant_id.as_deref().expect("just set"));
+    let path = grant_path(route, subject, grant_id);
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }

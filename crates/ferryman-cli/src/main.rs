@@ -1971,6 +1971,14 @@ enum Channel {
         #[command(subcommand)]
         action: LeaseAction,
     },
+    /// The key steward (ADR 0034): each agent's steward lease, when it ends, when it was last
+    /// seen, and the denials it would have had under `audit`.
+    Steward {
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        #[command(subcommand)]
+        action: StewardAction,
+    },
     /// Bridge one Telegram chat to this channel: a message becomes a signed order,
     /// and a result comes back to the chat. Runs until stopped.
     ///
@@ -2828,6 +2836,17 @@ enum MasterAction {
     /// List the master's grants and whether each verifies.
     Grants,
 }
+/// Subcommands for [`Channel::Steward`].
+#[derive(Subcommand, Clone)]
+enum StewardAction {
+    /// One line per agent: admitted or not, lease state, expiry, last heartbeat, and the
+    /// would-be denials of the last seven days.
+    Status {
+        /// The project, checked against the one in this directory. Omit it to use that one.
+        project: Option<String>,
+    },
+}
+
 /// Subcommands for [`Channel::Lease`].
 #[derive(Subcommand, Clone)]
 enum LeaseAction {
@@ -9055,6 +9074,7 @@ async fn run_fleet(
                 continue;
             }
             expire_when_due(route, expiry_pass, report);
+            steward_when_due(route, &config.agent, expiry_pass, report);
             serve_asks(route, config, report).await;
             match agent::work_once(route, config, report).await {
                 Ok(0) => {}
@@ -9286,6 +9306,46 @@ fn expire_when_due(
             }
         }
         Err(error) => report.warn(&format!("{}: expiry: {error:#}", route.project_id)),
+    }
+}
+
+/// The key steward's pass (ADR 0034, section 1), on the same ten-minute beat as expiry. It
+/// does nothing unless this machine's agent is the project's declared master.
+fn steward_when_due(
+    route: &ferryman_channel::ProjectRoute,
+    agent: &str,
+    due: bool,
+    report: &impl ferryman_ops::Progress,
+) {
+    if !due {
+        return;
+    }
+    let Ok(Some(me)) = ferryman_channel::AgentIdentity::load_existing(agent, &route.attachment)
+    else {
+        return;
+    };
+    let dir = ferryman_channel::notices::dir();
+    match ferryman_channel::steward::run(route, &me, chrono::Utc::now(), dir.as_deref()) {
+        Ok(pass) => {
+            for (what, names) in [
+                ("issued", &pass.issued),
+                ("renewed", &pass.renewed),
+                ("lapsed", &pass.lapsed),
+                ("revoked", &pass.revoked),
+            ] {
+                if !names.is_empty() {
+                    report.info(&format!(
+                        "{}: steward {what} {}",
+                        route.project_id,
+                        names.join(", ")
+                    ));
+                }
+            }
+            for line in pass.refused.iter().chain(&pass.errors) {
+                report.warn(&format!("{}: steward: {line}", route.project_id));
+            }
+        }
+        Err(error) => report.warn(&format!("{}: steward: {error:#}", route.project_id)),
     }
 }
 
@@ -13613,6 +13673,39 @@ fn channel(command: Channel) -> Result<()> {
         // Dispatched in `run`, which has the async runtime its long poll needs.
         Channel::Telegram { .. } => {
             bail!("internal: the telegram bridge is dispatched before this point")
+        }
+
+        Channel::Steward { workspace, action } => {
+            let route = here(workspace)?;
+            match action {
+                StewardAction::Status { project } => {
+                    if project.is_some_and(|wanted| wanted != route.project_id) {
+                        bail!(
+                            "this directory is project '{}', not the one named",
+                            route.project_id
+                        );
+                    }
+                    let rows = ferryman_channel::steward::status(&route, chrono::Utc::now())?;
+                    println!(
+                        "agent            role          admitted  lease    expires                    last seen                  would-denies 7d"
+                    );
+                    for row in rows {
+                        let when = |at: Option<chrono::DateTime<chrono::Utc>>| {
+                            at.map_or("-".to_owned(), |at| at.to_rfc3339())
+                        };
+                        println!(
+                            "{:<16} {:<13} {:<9} {:<8} {:<26} {:<26} {}",
+                            row.agent,
+                            row.role,
+                            if row.admitted { "yes" } else { "no" },
+                            row.lease,
+                            when(row.expires_at),
+                            when(row.last_heartbeat),
+                            row.would_denies_7d
+                        );
+                    }
+                }
+            }
         }
 
         Channel::Lease { workspace, action } => {

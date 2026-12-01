@@ -3532,21 +3532,43 @@ fn hold_off(
     ) {
         return Ok(Some(why));
     }
-    // In a grant-gated team, only a worker works without the master's grant; any
-    // other role waits for one. Full-permissions projects (`grants = "open"`) skip
-    // this. See `master::may_work`.
-    if route.requires_grants()
-        && !ferryman_channel::master::may_work(route, &config.agent, &config.role)?
+    grant_hold(route, config)
+}
+
+/// The master's grant check for this agent (ADR 0034 section 2). In a grant-gated team, only
+/// a worker works without the master's grant; any other role waits for one. Full-permissions
+/// projects (`grants = "open"`) skip this. See `master::may_work`.
+///
+/// Under `required` a would-be denial is the reason to hold. Under `audit` it is only written
+/// to the ledger, and the work goes on.
+fn grant_hold(route: &ProjectRoute, config: &AgentConfig) -> Result<Option<String>> {
+    if !route.requires_grants()
+        || ferryman_channel::master::may_work(route, &config.agent, &config.role)?
     {
-        return Ok(Some(if config.role.eq_ignore_ascii_case("worker") {
-            format!("{} has been revoked in this team", config.agent)
-        } else {
-            format!(
-                "{} is not granted the '{}' role in this team; the master approves it with \
-                 'ferry team approve {}' or on the dashboard's Agents page",
-                config.agent, config.role, config.agent
-            )
-        }));
+        return Ok(None);
+    }
+    let reason = if config.role.eq_ignore_ascii_case("worker") {
+        format!("{} has been revoked in this team", config.agent)
+    } else {
+        format!(
+            "{} is not granted the '{}' role in this team; the master approves it with \
+             'ferry team approve {}' or on the dashboard's Agents page",
+            config.agent, config.role, config.agent
+        )
+    };
+    if route.grant_mode() != ferryman_channel::GrantMode::Audit {
+        return Ok(Some(reason));
+    }
+    if let Some(signer) =
+        ferryman_channel::AgentIdentity::load_existing(&config.agent, &route.attachment)?
+    {
+        ferryman_channel::steward::note_would_deny(
+            route,
+            &signer,
+            &config.agent,
+            &config.role,
+            &reason,
+        )?;
     }
     Ok(None)
 }
@@ -10485,5 +10507,107 @@ mod engine_usage_tests {
         assert!(!theirs.contains("paper trading"), "{theirs}");
         // Quantly's own is untouched.
         assert!(profile_block(&quantly, "wisp").contains("paper trading only"));
+    }
+}
+
+#[cfg(test)]
+mod grant_hold_tests {
+    use super::*;
+    use ferryman_channel::AgentIdentity;
+    use ferryman_channel::AgentRoute;
+    use ferryman_channel::ledger;
+    use ferryman_channel::master::{grant_member, initialize_master, revoke_member};
+    use std::fs;
+
+    /// A team in which the master `ada` has revoked the worker `bob`, with `bob` configured to run here.
+    fn revoked_worker(dir: &Path, grants: Option<&str>) -> (ProjectRoute, AgentConfig) {
+        let workspace = dir.join("project");
+        let attachment = workspace.join(".ferryman");
+        let communications = attachment.join("ferryman");
+        let mut route = ProjectRoute {
+            project_id: "hone".into(),
+            workspace,
+            attachment,
+            communications,
+            shared_remote: "hone-ferryman".into(),
+            git_remote: String::new(),
+            git_visibility: String::new(),
+            agents: Vec::new(),
+        };
+        fs::create_dir_all(&route.communications).unwrap();
+        if let Some(mode) = grants {
+            fs::write(
+                route.attachment.join("bridge.toml"),
+                format!("project = \"hone\"\ngrants = \"{mode}\"\n"),
+            )
+            .unwrap();
+        }
+        let ada = AgentIdentity::from_seed("ada", [7u8; 32]);
+        let bob = AgentIdentity::load_or_create("bob", &route.attachment).unwrap();
+        route.agents = vec![
+            AgentRoute {
+                name: "ada".into(),
+                role: "orchestrator".into(),
+                capabilities: Vec::new(),
+                public_key: Some(ada.public_key_hex()),
+                encryption_key: None,
+            },
+            AgentRoute {
+                name: "bob".into(),
+                role: "worker".into(),
+                capabilities: Vec::new(),
+                public_key: Some(bob.public_key_hex()),
+                encryption_key: None,
+            },
+        ];
+        initialize_master(&route, &ada, "ada").unwrap();
+        grant_member(
+            &route,
+            &ada,
+            "bob",
+            &bob.public_key_hex(),
+            vec!["hone".into()],
+            vec!["worker".into()],
+            vec!["code".into()],
+        )
+        .unwrap();
+        revoke_member(&route, &ada, "bob", "left the team").unwrap();
+        fs::write(
+            AgentConfig::path(&route.attachment),
+            "agent = \"bob\"\ncommand = \"claude\"\n",
+        )
+        .unwrap();
+        let config = AgentConfig::load(&route.attachment).unwrap();
+        (route, config)
+    }
+
+    #[test]
+    fn required_holds_a_revoked_worker() {
+        let dir = tempfile::tempdir().unwrap();
+        let (route, config) = revoked_worker(dir.path(), Some("required"));
+        let held = grant_hold(&route, &config).unwrap();
+        assert!(held.is_some_and(|why| why.contains("revoked")));
+    }
+
+    #[test]
+    fn audit_records_the_would_be_denial_and_lets_the_work_go_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let (route, config) = revoked_worker(dir.path(), Some("audit"));
+        assert_eq!(grant_hold(&route, &config).unwrap(), None);
+        let entries = ledger::read_ledger(&route).unwrap().entries;
+        let entry = entries
+            .iter()
+            .find(|e| e.kind == "grant-would-deny")
+            .expect("the would-be denial is in the ledger");
+        assert_eq!(entry.actor, "bob");
+    }
+
+    #[test]
+    fn open_checks_nothing_and_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (route, config) = revoked_worker(dir.path(), None);
+        assert_eq!(grant_hold(&route, &config).unwrap(), None);
+        let entries = ledger::read_ledger(&route).unwrap().entries;
+        assert!(entries.iter().all(|e| e.kind != "grant-would-deny"));
     }
 }
