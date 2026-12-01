@@ -406,9 +406,10 @@ pub fn core_tools() -> Vec<Value> {
         ),
         tool(
             "ferry_join",
-            "Start here. Returns your name, level, your seats (projects, with what each is about), who leads and, on the first call, the guide. More than fit: call again with since = next.",
+            "Start here: your name, level, seats (projects, what each is about), who leads; the guide on first call. More: call again with since = next.",
             &json!({"type":"object","properties":{
                 "since":text("the next cursor from the last join, for the next page of projects"),
+                "about":text("a new project: what it is"),
                 "directives_seen":{"type":"integer","description":"directives version last read; join says what changed"}}}),
             &[
                 "agent",
@@ -3215,6 +3216,8 @@ pub struct AllProjects {
     source: RouteSource,
     /// The guide has been sent with a join already.
     guided: std::sync::atomic::AtomicBool,
+    /// Where join requests for projects the fleet does not have yet are kept.
+    pub intake: Option<std::path::PathBuf>,
 }
 
 impl AllProjects {
@@ -3226,6 +3229,7 @@ impl AllProjects {
             remote,
             source,
             guided: std::sync::atomic::AtomicBool::new(false),
+            intake: crate::intake::root_dir(),
         })
     }
 
@@ -3291,6 +3295,12 @@ impl AllProjects {
         if !name.starts_with("ferry_") {
             return Err(bad(format!("unknown tool: {name}")));
         }
+        // A project the fleet does not have: a join request, never an error or a stray post.
+        if let Some(id) = project.as_deref()
+            && !(self.source)().iter().any(|route| route.project_id == id)
+        {
+            return self.join_request(id, &args);
+        }
         let (route, _) = self.pick(&open, project.as_deref())?;
         let agent = Agent::new(route, &self.me, self.admin)?;
         // The guide goes out once per connection, not once per project.
@@ -3316,17 +3326,10 @@ impl AllProjects {
                 .find(|(route, _)| route.project_id == id)
                 .cloned()
                 .ok_or_else(|| {
-                    if (self.source)().iter().any(|route| route.project_id == id) {
-                        bad(format!(
-                            "you are not seated in project '{id}'. {}",
-                            seats(open)
-                        ))
-                    } else {
-                        bad(format!(
-                            "there is no project '{id}' in this fleet yet. Do not post the work into another project: ask the human (ferry_ask_human, in a project where you are seated) to create it, with your recommendation. Workers act only on orders, never on messages. {}",
-                            seats(open)
-                        ))
-                    }
+                    bad(format!(
+                        "you are not seated in project '{id}'. {}",
+                        seats(open)
+                    ))
                 }),
             None if open.len() == 1 => Ok(open[0].clone()),
             None if open.is_empty() => Err(bad(
@@ -3334,6 +3337,45 @@ impl AllProjects {
             )),
             None => Err(bad(format!("pass project on this call. {}", seats(open)))),
         }
+    }
+
+    /// A call naming a project the fleet does not have files a join request (with `about`,
+    /// or an order's title and task), or reports the one already filed. Ferryman decides:
+    /// accepted and put in line, or rejected with the reason and the fix.
+    fn join_request(&self, id: &str, args: &Value) -> Result<Value> {
+        use crate::intake;
+        let Some(dir) = self.intake.as_deref() else {
+            return Err(bad(format!(
+                "there is no project '{id}' here, and this machine keeps no join requests. Do not post the work into another project"
+            )));
+        };
+        let about = ["about", "task", "title", "text"]
+            .iter()
+            .find_map(|key| arg_str(args, key).filter(|v| !v.trim().is_empty()));
+        let (request, filed) = intake::file(dir, id, &self.me, about, Utc::now())
+            .map_err(|e| bad(format!("{e:#}")))?;
+        let Some(request) = request else {
+            return Err(bad(format!(
+                "there is no project '{id}' yet. To ask to join, say what it is: ferry_join project={id} about=\"what it is and what you need done\". Ferryman accepts it and puts it in line, or says why not. Do not post the work into another project"
+            )));
+        };
+        let routes = (self.source)();
+        let head = routes.iter().find(|r| r.project_id == intake::HEAD_PROJECT);
+        let signer = head.and_then(|r| {
+            AgentIdentity::load_existing(&self.me, &r.attachment)
+                .ok()
+                .flatten()
+        });
+        if let Some(route) = head {
+            if filed {
+                let _ = intake::notify_head(route, signer.as_ref(), &request);
+            }
+            let _ = intake::sweep_and_notify(dir, route, signer.as_ref());
+        }
+        let existing: Vec<String> = routes.iter().map(|r| r.project_id.clone()).collect();
+        let place = intake::place(dir, id, &existing);
+        let (text, data) = intake::answer(&request, place);
+        Ok(finish(Reply::new(text, data), "ferry_join"))
     }
 
     /// The guide with this identity's levels, for `ferry_help` with no project.
