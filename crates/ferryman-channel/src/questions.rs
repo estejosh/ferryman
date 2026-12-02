@@ -43,6 +43,19 @@ pub const ACCESS: &str = "access";
 /// Yesterday's improvements across the fleet: what was built, how it was graded and what
 /// it cost. A notice; its one button only says it was read.
 pub const DIGEST: &str = "digest";
+/// A proposal that an agent be head of the project: Approve or Decline. The question id is
+/// `head-<agent>`. Approving makes the master's dashboard sign the words that name the agent,
+/// which the agent then claims; see [`crate::head`].
+pub const HEAD: &str = "head";
+
+/// The agent a [`HEAD`] question proposes, read from its id.
+#[must_use]
+pub fn head_candidate(question: &Question) -> Option<&str> {
+    (question.kind == HEAD)
+        .then(|| question.id.strip_prefix("head-"))
+        .flatten()
+        .filter(|agent| !agent.is_empty())
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Question {

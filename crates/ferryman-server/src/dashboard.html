@@ -1004,10 +1004,25 @@ pages.home = async () => {
   const open = (counts.Open || 0) + (counts.Offered || 0);
   const stale = (counts.Stale || 0);
 
+  let approvals = [];
+  try { approvals = (await api("/api/approvals")).items || []; } catch (_) { /* signed out */ }
+  const approvalRow = (a) => `
+    <div class="row" style="display:flex;gap:12px;align-items:center;padding:12px 16px">
+      <div style="flex:1"><b>${esc(a.title)}</b>
+        <div class="s" style="color:var(--dim)">Asked by ${esc(a.asked_by)}, ${esc(new Date(a.asked_at).toLocaleString())}</div></div>
+      ${(a.options || []).map((o) => `<button class="btn${o === "Approve" ? " primary" : ""}" data-approve-project="${esc(a.project)}" data-approve-id="${esc(a.id)}" data-approve-answer="${esc(o)}">${esc(o)}</button>`).join("")}
+    </div>`;
+
   return `
     <div class="head">
       <div><h1>Home</h1><p>What the fleet is doing right now, read from the channel.</p></div>
     </div>
+    <div class="tabs"><button aria-selected="true">Needs your approval${approvals.length ? ` (${approvals.length})` : ""}</button></div>
+    <div class="panel" style="margin-bottom:22px">${
+      approvals.length
+        ? approvals.map(approvalRow).join("")
+        : `<div class="empty">Nothing needs your approval right now.</div>`
+    }<div class="s" id="approve-msg" style="padding:0 16px 10px;color:var(--dim)"></div></div>
     ${unverified ? `<div class="notice"><b>Attention</b><div>${unverified}
       ${unverified === 1 ? "record does" : "records do"} not carry a valid signature.
       Anything unverifiable is shown as it is, never treated as fine.</div></div>` : ""}
@@ -3379,6 +3394,24 @@ async function render() {
   wireVault();
   wireConnect();
   wireNewOrder();
+  wireApprovals();
+}
+
+// Approve or Decline on the home page: answers the question as the signed-in master.
+function wireApprovals() {
+  $$("[data-approve-id]").forEach((b) => b.addEventListener("click", async () => {
+    const msg = $("#approve-msg");
+    $$("[data-approve-id]").forEach((o) => { o.disabled = true; });
+    try {
+      await api(`/api/questions/${encodeURIComponent(b.dataset.approveId)}/answer?project=${encodeURIComponent(b.dataset.approveProject)}`, {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ answer: b.dataset.approveAnswer }) });
+      await render();
+    } catch (err) {
+      if (msg) msg.textContent = `Could not do that: ${err.message}`;
+      $$("[data-approve-id]").forEach((o) => { o.disabled = false; });
+    }
+  }));
 }
 
 $$("#nav-main button, #nav-system button").forEach((b) => {

@@ -403,6 +403,7 @@ pub fn router(state: DashboardState) -> Router {
         .route("/api/release/{version}/deny", post(deny_release))
         .route("/api/team/invite", post(invite_teammate))
         .route("/api/questions/{id}/answer", post(answer_question))
+        .route("/api/approvals", get(approvals))
         .route("/api/master/init", post(master_init))
         .route("/api/master/claim-all", post(master_claim_all))
         .route("/api/head/revoke", post(head_revoke))
@@ -1772,10 +1773,10 @@ async fn answer_question(
     let Some(question) = ferryman_channel::questions::read(&route, &id) else {
         return Err((StatusCode::NOT_FOUND, format!("there is no question {id}")));
     };
-    if question.kind != ferryman_channel::questions::ACCESS {
+    if !ANSWERED_HERE.contains(&question.kind.as_str()) {
         return Err((
             StatusCode::BAD_REQUEST,
-            "only questions about access are answered here".to_string(),
+            "only questions about access and head agents are answered here".to_string(),
         ));
     }
     let answer = body.answer.trim();
@@ -1804,10 +1805,22 @@ async fn answer_question(
     let recorded =
         ferryman_channel::questions::answer(&route, &id, answer, current.name(), &current)
             .map_err(|error| (StatusCode::FORBIDDEN, format!("{error:#}")))?;
+    // Approving a head agent is the master naming them: signed words the agent claims on.
+    if recorded.answer == "Approve"
+        && let Some(agent) = ferryman_channel::questions::head_candidate(&question)
+    {
+        ferryman_channel::head::record_said(
+            &route.communications,
+            &route.project_id,
+            &current,
+            &format!("{agent}, you're head agent for {}.", route.project_id),
+        )
+        .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, format!("{error:#}")))?;
+    }
     let _ = ferryman_channel::ledger::append_ledger_entry(
         &route,
         &current,
-        "access",
+        &question.kind,
         current.name(),
         &format!(
             "answered \"{}\" to: {}",
@@ -1821,6 +1834,54 @@ async fn answer_question(
         "answer": recorded.answer,
         "answered_at": recorded.answered_at.to_rfc3339(),
     })))
+}
+
+/// The question kinds the dashboard's Approve and Decline buttons answer.
+const ANSWERED_HERE: [&str; 2] = [
+    ferryman_channel::questions::ACCESS,
+    ferryman_channel::questions::HEAD,
+];
+
+/// GET /api/approvals - everything across the fleet waiting for the master's Approve or
+/// Decline, in plain words, oldest first.
+async fn approvals(State(state): State<DashboardState>) -> Json<Value> {
+    let mut items: Vec<(chrono::DateTime<chrono::Utc>, Value)> = Vec::new();
+    let mut routes: Vec<ProjectRoute> = ferryman_channel::ferry::find_root()
+        .map(|root| {
+            root.projects()
+                .iter()
+                .filter_map(|entry| entry.route(&root).ok().map(|(route, _)| route))
+                .collect()
+        })
+        .unwrap_or_default();
+    if !routes.iter().any(|route| route.project_id == state.route.project_id) {
+        routes.push((*state.route).clone());
+    }
+    for route in routes {
+        let project = route.project_id.clone();
+        for question in ferryman_channel::questions::pending(&route) {
+            if !ANSWERED_HERE.contains(&question.kind.as_str()) {
+                continue;
+            }
+            let title = match ferryman_channel::questions::head_candidate(&question) {
+                Some(agent) => format!("Make {agent} the head agent of {project}"),
+                None => question.text.lines().next().unwrap_or_default().to_string(),
+            };
+            items.push((
+                question.asked_at,
+                json!({
+                    "project": project,
+                    "id": question.id,
+                    "title": title,
+                    "asked_by": question.asked_by,
+                    "asked_at": question.asked_at.to_rfc3339(),
+                    "options": question.options,
+                }),
+            ));
+        }
+    }
+    items.sort_by_key(|(at, _)| *at);
+    Json(json!({ "items": items.into_iter().map(|(_, item)| item).collect::<Vec<_>>() }))
 }
 
 #[derive(Deserialize)]
@@ -9233,6 +9294,48 @@ mod tests {
         assert!(row("dave")["access_ends"].is_null(), "{view}");
         assert_eq!(row("dave")["access_lapsed"], false);
         assert_eq!(view["pending_access"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn the_master_approves_a_head_agent_from_the_home_page() {
+        let dir = tempfile::tempdir().unwrap();
+        let team = team_with_master(dir.path()).await;
+        let live = route_with_live_roster(&team.route);
+        ferryman_channel::questions::ask(
+            &live,
+            &team.alice,
+            "head-kit",
+            ferryman_channel::questions::HEAD,
+            "Make kit head agent",
+            &["Approve".to_string(), "Decline".to_string()],
+            None,
+        )
+        .unwrap();
+        let view = get_json(&team.app, "/api/approvals", Some(&team.token)).await;
+        let ours = view["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["id"] == "head-kit")
+            .cloned()
+            .unwrap_or_else(|| panic!("listed: {view}"));
+        assert!(ours["title"].as_str().unwrap().starts_with("Make kit the head agent of "));
+
+        let done = post(
+            &team.app,
+            "/api/questions/head-kit/answer",
+            r#"{"answer":"Approve"}"#,
+            Some(&team.token),
+        )
+        .await;
+        assert_eq!(done.status(), StatusCode::OK);
+        let said = std::fs::read_dir(live.communications.join("said"))
+            .unwrap()
+            .map(|entry| std::fs::read_to_string(entry.unwrap().path()).unwrap())
+            .collect::<String>();
+        assert!(said.contains("kit, you're head agent for"), "{said}");
+        let view = get_json(&team.app, "/api/approvals", Some(&team.token)).await;
+        assert!(!view.to_string().contains("head-kit"), "{view}");
     }
 
     #[tokio::test]
