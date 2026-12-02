@@ -108,7 +108,12 @@ impl WhenArgs {
             return Ok(None);
         }
         Ok(Some(Idle {
-            not_before: self.not_before.as_deref().map(epoch).transpose()?.unwrap_or(0),
+            not_before: self
+                .not_before
+                .as_deref()
+                .map(epoch)
+                .transpose()?
+                .unwrap_or(0),
             deadline: self.deadline.as_deref().map(epoch).transpose()?,
             chunkable: self.chunkable,
             units: self.units,

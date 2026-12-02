@@ -332,11 +332,7 @@ impl Lane {
         }
         let mut actions = Vec::new();
         while self.grants.len() < self.limits.width {
-            let Some(mut at) = self
-                .queue
-                .iter()
-                .position(|r| Self::eligible(r, now, away))
-            else {
+            let Some(mut at) = self.queue.iter().position(|r| Self::eligible(r, now, away)) else {
                 break;
             };
             // Same model as the one loaded: no reload. Only reorders away work.
@@ -660,7 +656,10 @@ mod tests {
             ..req("a", 1, 0)
         })
         .unwrap();
-        assert_eq!(lane.schedule(0, Away::PRESENT), [TenantAction::Start("server".into())]);
+        assert_eq!(
+            lane.schedule(0, Away::PRESENT),
+            [TenantAction::Start("server".into())]
+        );
         lane.release("a", 10);
         assert!(lane.stop_idle_tenants(100).is_empty());
         assert_eq!(
@@ -739,7 +738,10 @@ mod tests {
         lane.schedule(50, AWAY);
         assert!(held(&lane).is_empty(), "before not_before");
         lane.schedule(150, AWAY);
-        assert!(held(&lane).is_empty(), "a 60 minute break is too short for 2 hours");
+        assert!(
+            held(&lane).is_empty(),
+            "a 60 minute break is too short for 2 hours"
+        );
         let night_long = Away {
             away: true,
             left_secs: 28_800,
@@ -809,6 +811,9 @@ mod tests {
         // It stops at a unit boundary; the server goes down at once, not after idle_secs.
         lane.release("long", 482);
         lane.enqueue(req("x", 1, 482)).unwrap();
-        assert!(lane.stop_idle_tenants(483).contains(&TenantAction::Stop("llm".into())));
+        assert!(
+            lane.stop_idle_tenants(483)
+                .contains(&TenantAction::Stop("llm".into()))
+        );
     }
 }
