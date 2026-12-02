@@ -6556,6 +6556,17 @@ mod tests {
         std::fs::write(dir.path().join("worker-fang.lock"), "999999999").unwrap();
         assert!(WorkerLock::take(dir.path(), "fang").unwrap().is_some());
     }
+
+    #[test]
+    fn a_lock_held_by_a_reused_pid_does_not_block_the_worker() {
+        // The pid is alive (this test process) but it is not the process that wrote the
+        // lock: the start time differs, so the worker must take the lock over.
+        let dir = tempfile::tempdir().unwrap();
+        let text = rec(std::process::id(), 1, &boot_id());
+        std::fs::write(dir.path().join("worker-fang.lock"), text).unwrap();
+        assert!(WorkerLock::take(dir.path(), "fang").unwrap().is_some());
+    }
+
     #[test]
     fn retire_refuses_while_that_worker_is_alive() {
         let dir = tempfile::tempdir().unwrap();
