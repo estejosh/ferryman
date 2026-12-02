@@ -231,10 +231,33 @@ impl Decision {
 /// Refusing on missing information would turn a diagnostic gap into an outage.
 #[must_use]
 pub fn available_memory_mb() -> Option<u64> {
+    // A test that asks the same machine the same question must get the same answer wherever it
+    // is run. `hermetic_machine` pins this to a generous figure, so the swarm tests exercise
+    // `parallel_width` and the policy's width rather than the free memory of whichever CI
+    // runner happens to be executing them.
+    #[cfg(test)]
+    if let Some(mb) = AVAILABLE_MB.with(std::cell::Cell::get) {
+        return Some(mb);
+    }
     let mut system = sysinfo::System::new();
     system.refresh_memory();
     let available = system.available_memory();
     (available > 0).then_some(available / 1024 / 1024)
+}
+
+// What this thread's tests should be told is free, instead of reading the machine.
+//
+// A seven-gigabyte macOS runner with a few browsers' worth of cache in use reports less than
+// 4 GB free and legitimately caps a test's parallel width at one or two - which changes what
+// the test is measuring. Tests call this from `hermetic_machine`; no production path does.
+#[cfg(test)]
+thread_local! {
+    static AVAILABLE_MB: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_available_memory_mb_for_this_thread(mb: Option<u64>) {
+    AVAILABLE_MB.with(|slot| slot.set(mb));
 }
 
 /// Memory one running order is assumed to need, for [`parallel_width`].

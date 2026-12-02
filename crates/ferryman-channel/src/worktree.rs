@@ -242,6 +242,45 @@ fn worktree_holder(repo: &Path) -> String {
     )
 }
 
+/// The directory where a worktree for `(repo, branch)` lives or would be created, resolved
+/// the same way by every caller so creation and teardown can never disagree.
+///
+/// Resolution, in order:
+///
+/// 1. The legacy location beside the repository, when a worktree is already sitting there -
+///    an install that has been running for weeks keeps its work in progress.
+/// 2. Stepped around when that sibling is a LIVE worktree of *another* repository: two repos
+///    side by side, given the same order id and agent, both want this exact path, and the
+///    second must neither be handed the first one's checkout nor delete it as stale.
+/// 3. Otherwise, inside the ferry root's `work/` when there is one - one subdirectory per
+///    repository, not one flat pile of branches, so two projects in the same root that share
+///    a short order id never collide. (In layout 2 the project already is the folder.)
+/// 4. Otherwise, beside the repository, as before.
+fn worktree_dir(repo: &Path, branch: &str) -> Result<PathBuf> {
+    let parent = repo
+        .parent()
+        .context("repo has no parent to hold a worktree")?;
+    let plain = parent.join(branch);
+    let occupied_by_another = plain.exists() && is_git_repo(&plain) && !belongs_to(&plain, repo);
+    let beside = if occupied_by_another {
+        parent.join(format!("{branch}-{}", worktree_holder(repo)))
+    } else {
+        plain
+    };
+    if beside.exists() {
+        return Ok(beside);
+    }
+    match crate::ferry::find_root_from(repo).or_else(crate::ferry::find_root) {
+        Some(root) => {
+            let work = root
+                .worktrees_for_repo(repo)
+                .unwrap_or_else(|| root.work().join(worktree_holder(repo)));
+            Ok(work.join(branch))
+        }
+        None => Ok(beside),
+    }
+}
+
 /// Create a worktree for an (order, agent) pair next to `repo`, returning the
 /// worktree path and the branch. Idempotent: a re-dispatched task finds its own
 /// worktree again instead of creating a second one.
@@ -255,62 +294,12 @@ pub fn create_worktree(repo: &Path, order_id: &str, agent: &str) -> Result<(Path
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let repo_dir = repo.to_str().context("repo path is not valid UTF-8")?;
     let branch = branch_name(order_id, agent);
-    // Where a worktree goes.
-    //
-    // It used to be `repo.parent()` - beside the user's repository. That litters a
-    // directory that is not ours, and it is also why scanning that directory finds
-    // things which are not projects: a task worktree looks exactly like a sibling
-    // checkout. Transient, Ferryman-owned scratch belongs in the ferry root's `work/`.
-    //
-    // The old location is still honoured when a worktree is already sitting there, so an
-    // install that has been running for weeks does not suddenly abandon work in
-    // progress - and a machine with no ferry root behaves exactly as it always did.
-    let parent = repo
-        .parent()
-        .context("repo has no parent to hold a worktree")?;
-    let plain = parent.join(&branch);
-    // The legacy location is stepped around in exactly one case: a LIVE worktree of
-    // another repository is sitting in it. Two repos side by side, given the same order
-    // id and the same agent, both want this exact path - and the second must neither be
-    // handed the first one's checkout nor delete it as stale. A broken leftover is a
-    // different thing and is still reclaimed below; only somebody's working checkout is
-    // sacred.
-    let occupied_by_another = plain.exists() && is_git_repo(&plain) && !belongs_to(&plain, repo);
-    let beside = if occupied_by_another {
-        parent.join(format!("{branch}-{}", worktree_holder(repo)))
-    } else {
-        plain
-    };
-    let dir = if beside.exists() {
-        beside
-    } else {
-        match crate::ferry::find_root_from(repo).or_else(crate::ferry::find_root) {
-            Some(root) => {
-                // One subdirectory per repository, not one flat pile of branches.
-                //
-                // The branch name is (order, agent). That was unambiguous while worktrees
-                // lived beside their own repo, because the repo's own path did the
-                // disambiguating. Under one shared ferry root it stops being: order ids
-                // are short human names like `update-0828`, and two projects in the same
-                // root can easily both have one. Both would resolve to the same
-                // directory, the second would find a valid checkout sitting there and
-                // reuse it, and an agent would run a whole task - and commit - in the
-                // wrong repository. Centralising `work/` is what introduced that, so
-                // centralising `work/` is what has to pay for it.
-                //
-                // In layout 2 the project already is the folder (`projects/<id>/work`),
-                // so there is nothing to disambiguate and no holder subdirectory; a
-                // project placed by hand keeps the work folder it recorded.
-                let work = root
-                    .worktrees_for_repo(repo)
-                    .unwrap_or_else(|| root.work().join(worktree_holder(repo)));
-                std::fs::create_dir_all(&work)
-                    .with_context(|| format!("create {}", work.display()))?;
-                work.join(&branch)
-            }
-            None => beside,
-        }
-    };
+    let dir = worktree_dir(repo, &branch)?;
+    // The ferry-root `work/` case is a nested directory that may not exist yet; the legacy
+    // sibling's parent (the repository's own parent) always does.
+    if let Some(holder) = dir.parent() {
+        std::fs::create_dir_all(holder).with_context(|| format!("create {}", holder.display()))?;
+    }
     if dir.exists() {
         // Reuse is deliberate - a re-dispatched task should land in its own worktree
         // rather than a fresh one - but only if this is still a working tree of this
@@ -629,8 +618,7 @@ pub fn push_branch(repo: &Path, remote: &str, branch: &str) -> Result<()> {
 /// and wrong as an automatic step after a task; see [`retire_worktree`].
 pub fn remove_worktree(repo: &Path, branch: &str) -> Result<()> {
     let repo_dir = repo.to_str().context("repo path is not valid UTF-8")?;
-    let parent = repo.parent().context("repo has no parent")?;
-    let dir = parent.join(branch);
+    let dir = worktree_dir(repo, branch)?;
     if dir.exists() {
         let status = crate::proc::command("git")
             .args([
@@ -671,8 +659,7 @@ pub fn remove_worktree(repo: &Path, branch: &str) -> Result<()> {
 /// goes only when it holds nothing that was not already reachable from `base`.
 pub fn retire_worktree(repo: &Path, branch: &str, base: &str) -> Result<bool> {
     let repo_dir = repo.to_str().context("repo path is not valid UTF-8")?;
-    let parent = repo.parent().context("repo has no parent")?;
-    let dir = parent.join(branch);
+    let dir = worktree_dir(repo, branch)?;
     if dir.exists() {
         let status = crate::proc::command("git")
             .args([
