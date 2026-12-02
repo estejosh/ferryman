@@ -1863,9 +1863,21 @@ async fn approvals(State(state): State<DashboardState>) -> Json<Value> {
             if !ANSWERED_HERE.contains(&question.kind.as_str()) {
                 continue;
             }
-            let title = match ferryman_channel::questions::head_candidate(&question) {
-                Some(agent) => format!("Make {agent} the head agent of {project}"),
-                None => question.text.lines().next().unwrap_or_default().to_string(),
+            let (title, why) = match ferryman_channel::questions::head_candidate(&question) {
+                Some(agent) => (
+                    format!("Make {agent} the head agent of {project}"),
+                    format!(
+                        "The head agent runs {project} day to day: it hands out the work, checks \
+                         what comes back and merges it. Approving signs your words naming \
+                         {agent}; you can clear it any time on the Teammates page. Declining \
+                         changes nothing."
+                    ),
+                ),
+                None => {
+                    let mut lines = question.text.lines();
+                    let title = lines.next().unwrap_or_default().to_string();
+                    (title, lines.collect::<Vec<_>>().join(" ").trim().to_string())
+                }
             };
             items.push((
                 question.asked_at,
@@ -1873,6 +1885,7 @@ async fn approvals(State(state): State<DashboardState>) -> Json<Value> {
                     "project": project,
                     "id": question.id,
                     "title": title,
+                    "why": why,
                     "asked_by": question.asked_by,
                     "asked_at": question.asked_at.to_rfc3339(),
                     "options": question.options,

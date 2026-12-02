@@ -1004,25 +1004,11 @@ pages.home = async () => {
   const open = (counts.Open || 0) + (counts.Offered || 0);
   const stale = (counts.Stale || 0);
 
-  let approvals = [];
-  try { approvals = (await api("/api/approvals")).items || []; } catch (_) { /* signed out */ }
-  const approvalRow = (a) => `
-    <div class="row" style="display:flex;gap:12px;align-items:center;padding:12px 16px">
-      <div style="flex:1"><b>${esc(a.title)}</b>
-        <div class="s" style="color:var(--dim)">Asked by ${esc(a.asked_by)}, ${esc(new Date(a.asked_at).toLocaleString())}</div></div>
-      ${(a.options || []).map((o) => `<button class="btn${o === "Approve" ? " primary" : ""}" data-approve-project="${esc(a.project)}" data-approve-id="${esc(a.id)}" data-approve-answer="${esc(o)}">${esc(o)}</button>`).join("")}
-    </div>`;
-
   return `
     <div class="head">
       <div><h1>Home</h1><p>What the fleet is doing right now, read from the channel.</p></div>
     </div>
-    <div class="tabs"><button aria-selected="true">Needs your approval${approvals.length ? ` (${approvals.length})` : ""}</button></div>
-    <div class="panel" style="margin-bottom:22px">${
-      approvals.length
-        ? approvals.map(approvalRow).join("")
-        : `<div class="empty">Nothing needs your approval right now.</div>`
-    }<div class="s" id="approve-msg" style="padding:0 16px 10px;color:var(--dim)"></div></div>
+    ${await approvalsPanel()}
     ${unverified ? `<div class="notice"><b>Attention</b><div>${unverified}
       ${unverified === 1 ? "record does" : "records do"} not carry a valid signature.
       Anything unverifiable is shown as it is, never treated as fine.</div></div>` : ""}
@@ -1142,12 +1128,35 @@ pages.review = async () => {
   const rows = state.tasks.filter((t) => ["AwaitingReview", "ChangesRequested"].includes(stateOf(t).word));
   return `
     <div class="head">
-      <div><h1>Needs review</h1><p>Results waiting on a verdict. Accepting lands the work; sending it back returns it to the same holder with your notes.</p></div>
+      <div><h1>Needs review</h1><p>Everything waiting on you, in every project: requests to approve, then finished work to check.</p></div>
     </div>
+    ${await approvalsPanel()}
+    <div class="tabs"><button aria-selected="true">Finished work to check${rows.length ? ` (${rows.length})` : ""}</button></div>
+    <div class="s" style="color:var(--dim);margin:0 0 8px">Accepting lands the work; sending it back returns it to the same agent with your notes.</div>
     <div class="panel">${
       rows.length ? rows.map(taskRow).join("")
-      : `<div class="empty">Nothing is waiting on you.</div>`}</div>`;
+      : `<div class="empty">No finished work is waiting to be checked in this project.</div>`}</div>`;
 };
+
+// Requests waiting on the master's Approve or Decline, across every project, each saying
+// in plain words what it does and why. Shared by Home and Needs review.
+async function approvalsPanel() {
+  let approvals = state.approvals || [];
+  try { approvals = state.approvals = (await api("/api/approvals")).items || []; } catch (_) { /* signed out */ }
+  const row = (a) => `
+    <div class="row" style="display:flex;gap:12px;align-items:center;padding:14px 16px">
+      <div style="flex:1"><b>${esc(a.title)}</b>
+        ${a.why ? `<div style="margin-top:4px">${esc(a.why)}</div>` : ""}
+        <div class="s" style="color:var(--dim);margin-top:4px">Project: ${esc(a.project)}. Asked by ${esc(a.asked_by)}, ${esc(new Date(a.asked_at).toLocaleString())}.</div></div>
+      ${(a.options || []).map((o) => `<button class="btn${o === "Approve" ? " primary" : ""}" data-approve-project="${esc(a.project)}" data-approve-id="${esc(a.id)}" data-approve-answer="${esc(o)}">${esc(o)}</button>`).join("")}
+    </div>`;
+  return `
+    <div class="tabs"><button aria-selected="true">Requests for your approval${approvals.length ? ` (${approvals.length})` : ""}</button></div>
+    <div class="panel" style="margin-bottom:22px">${
+      approvals.length ? approvals.map(row).join("")
+      : `<div class="empty">No requests are waiting for your approval.</div>`
+    }<div class="s" id="approve-msg" style="padding:0 16px 10px;color:var(--dim)"></div></div>`;
+}
 
 /* What an agent may do here, and - for the master - the one click that allows it. A
    worker needs no approval; any other role needs the master's signed grant, which the
@@ -3549,10 +3558,18 @@ async function refresh() {
     state.roster = Array.isArray(d) ? d : (d.agents || d.roster || []);
   }
 
-  $("#count-tasks").textContent = state.tasks.length;
-  $("#count-review").textContent = state.tasks.filter(
-    (t) => stateOf(t).word === "AwaitingReview").length;
-  $("#count-agents").textContent = state.roster.length;
+  try { state.approvals = (await api("/api/approvals")).items || []; } catch (_) { /* signed out */ }
+  // Plain counts: tasks not finished yet, everything waiting on you, agents seen lately.
+  const unfinished = state.tasks.filter((t) => !["Accepted", "Done"].includes(stateOf(t).word)).length;
+  $("#count-tasks").textContent = unfinished;
+  $("#count-tasks").title = `${unfinished} not finished, of ${state.tasks.length} in this project`;
+  const toCheck = state.tasks.filter((t) => stateOf(t).word === "AwaitingReview").length;
+  const asks = (state.approvals || []).length;
+  $("#count-review").textContent = toCheck + asks;
+  $("#count-review").title = `${asks} request${asks === 1 ? "" : "s"} to approve, ${toCheck} finished task${toCheck === 1 ? "" : "s"} to check`;
+  const lately = state.roster.filter((a) => a.last_active && (Date.now() - new Date(a.last_active)) < 14 * 86400e3).length;
+  $("#count-agents").textContent = lately;
+  $("#count-agents").title = `${lately} active in the last two weeks, of ${state.roster.length} names`;
   // Suggestions waiting for the master: zero for a project that never opened an inbox.
   $("#count-suggestions").textContent =
     suggestions.status === "fulfilled" && suggestions.value && suggestions.value.available
