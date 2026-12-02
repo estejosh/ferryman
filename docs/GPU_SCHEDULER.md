@@ -37,6 +37,10 @@ lease_secs = 120   # a grant not renewed for this long is taken back if nothing 
 idle_secs = 300    # a tenant server with no work this long is stopped
 age_secs = 60      # seconds waited per point of priority gained; 0 turns aging off
 keep = ["shell"]   # process names (a part is enough) never reported as unmanaged
+active_secs = 1200 # input within this many seconds is "active": light work only
+light_start_mb = 8192  # light budget while active, to begin with
+light_step_mb = 2048   # the light budget rises this much a day until a complaint
+foreground = []    # process names that are a foreground GPU app; light work pauses while one runs
 
 [gpu.tenants.model-server]
 start = "start-model-server"   # launches the server and returns; safe to run when it is up
@@ -66,11 +70,15 @@ A `[gpu]` table that cannot be read is an error, not a guess. `width = 0` is ref
 - `ferry gpu bump <id> [--priority <n>]`
   The master's lever: put a waiting request first, or give it a priority. Nothing else
   jumps the line.
+- `ferry gpu complain`
+  Light work is too heavy for the person at the machine: the light budget drops a step and
+  stops rising. See [GPU_MODES.md](GPU_MODES.md) for away and active, the light budget and
+  foreground apps.
 
 ## Where state lives
 
-The lane is a small file in machine state (`<machine state>/gpu/lane.json`) behind a file
-lock, so the worker and any number of `ferry gpu` commands see one line. There is no
+The lane is a small file in machine state (`<machine state>/gpu/lane.json`, and the light
+budget beside it in `light.json`) behind a file lock, so the worker and any number of `ferry gpu` commands see one line. There is no
 daemon. Whoever touches the lane turns it; the all-projects worker also turns it once per
 pass, which is what stops an idle tenant when nobody is asking.
 

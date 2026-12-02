@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use clap::Subcommand;
-use ferryman_ops::gpu::{Ask, Gpu, GpuConfig, Hold, Wait};
+use ferryman_ops::gpu::{Ask, Gpu, GpuConfig, Hold, Light, Wait};
 use serde_json::json;
 
 #[derive(Subcommand, Debug, Clone)]
@@ -50,12 +50,15 @@ pub enum GpuCommand {
     },
     /// Give the card back, or leave the line.
     Release { id: String },
-    /// The line: who holds the card, who waits, in what order, and what holds memory
-    /// without a grant.
+    /// The line: the mode (away or active), the light budget, who holds the card, who waits,
+    /// in what order, and what holds memory without a grant.
     Status {
         #[arg(long)]
         json: bool,
     },
+    /// Light work is too heavy for the person at the machine. The light budget drops one
+    /// step and stays there; it stops rising. The Telegram button calls this.
+    Complain,
     /// Put a waiting request first in line, or give it a priority. The master's lever.
     Bump {
         id: String,
@@ -80,6 +83,41 @@ fn wait_for(secs: Option<u64>) -> Wait {
         timeout: secs.map(Duration::from_secs),
         ..Wait::default()
     }
+}
+
+/// `12s`, `34m`, `2h 5m`.
+fn ago(secs: u64) -> String {
+    match secs {
+        s if s < 120 => format!("{s}s"),
+        s if s < 7200 => format!("{}m", s / 60),
+        s => format!("{}h {}m", s / 3600, s % 3600 / 60),
+    }
+}
+
+/// The mode and the light budget, as lines a person reads.
+fn mode_lines(light: &Light, config: &GpuConfig) -> Vec<String> {
+    let idle = light.input_idle_secs;
+    let mode = match (light.away, idle) {
+        (true, idle) => format!(
+            "mode: away, no input for {} (heavy work gets the whole card)",
+            ago(idle.unwrap_or(0))
+        ),
+        (false, Some(idle)) => format!("mode: active, input {} ago (light work only)", ago(idle)),
+        (false, None) => "mode: active, input unknown (light work only)".to_string(),
+    };
+    let mut budget = format!("light budget: {} MB", light.budget(config));
+    if light.frozen {
+        budget += " (frozen by a complaint)";
+    } else {
+        budget += &format!(
+            ", rises {} MB a day until a complaint",
+            config.light_step_mb
+        );
+    }
+    if !light.away && light.foreground {
+        budget += ", PAUSED: a foreground GPU app is running";
+    }
+    vec![mode, budget]
 }
 
 /// `ferry gpu ...`. The number is the exit code `ferry` should leave with.
@@ -148,15 +186,34 @@ pub fn command(command: GpuCommand) -> Result<i32> {
             }
             Ok(0)
         }
+        GpuCommand::Complain => {
+            let budget = gpu.complain(ferryman_ops::gpu::now())?;
+            println!("gpu: light budget is {budget} MB and stays there (it no longer rises)");
+            Ok(0)
+        }
         GpuCommand::Status { json } => {
-            let (rows, tenants) = gpu.snapshot(ferryman_ops::gpu::now())?;
+            let now = ferryman_ops::gpu::now();
+            gpu.refresh(now, 0)?;
+            let light = gpu.light()?;
+            let cap = light.cap(&gpu.config);
+            let (rows, tenants) = gpu.snapshot(now)?;
             let unmanaged = gpu.unmanaged_now()?;
             if json {
                 let procs: Vec<_> = unmanaged
                     .iter()
                     .map(|p| json!({"pid": p.pid, "name": p.name, "vram_mb": p.vram_mb}))
                     .collect();
-                let out = json!({"rows": rows, "tenants": tenants, "unmanaged": procs});
+                let mode = json!({
+                    "mode": if light.away { "away" } else { "active" },
+                    "input_idle_secs": light.input_idle_secs,
+                    "foreground_running": light.foreground,
+                    "light_budget_mb": light.budget(&gpu.config),
+                    "light_budget_frozen": light.frozen,
+                    "paused": cap.is_some_and(|c| c.paused),
+                    "card_budget_mb": gpu.config.vram_mb,
+                });
+                let out =
+                    json!({"mode": mode, "rows": rows, "tenants": tenants, "unmanaged": procs});
                 println!("{}", serde_json::to_string_pretty(&out)?);
                 return Ok(0);
             }
@@ -165,6 +222,9 @@ pub fn command(command: GpuCommand) -> Result<i32> {
                 "gpu lane: width {}, budget {} MB",
                 limits.width, limits.budget
             );
+            for line in mode_lines(&light, &gpu.config) {
+                println!("{line}");
+            }
             if rows.is_empty() {
                 println!("  nobody holds the card and nobody is waiting");
             }
@@ -172,8 +232,13 @@ pub fn command(command: GpuCommand) -> Result<i32> {
                 let place = row
                     .position
                     .map_or_else(|| "holds".to_string(), |n| format!("#{n}"));
+                let waits = cap
+                    .filter(|c| !row.holder && row.cost > c.max)
+                    .map_or(String::new(), |c| {
+                        format!("  (waits for away: over the {} MB light budget)", c.max)
+                    });
                 println!(
-                    "  {place:<6} {:<28} {:>6} MB  waited {:>4}s  priority {} (now {})",
+                    "  {place:<6} {:<28} {:>6} MB  waited {:>4}s  priority {} (now {}){waits}",
                     row.id, row.cost, row.wait_secs, row.priority, row.effective
                 );
             }

@@ -119,3 +119,27 @@ fn status_json_lists_rows_tenants_and_unmanaged_holders() {
     assert_eq!(json["rows"][0]["holder"], true);
     assert!(json["tenants"].is_array() && json["unmanaged"].is_array());
 }
+
+#[test]
+fn a_complaint_drops_the_light_budget_and_status_shows_the_mode_and_budget() {
+    let w = world();
+    let before = out(&w.ferry(&["gpu", "status"]));
+    assert!(before.contains("mode: "), "{before}");
+    assert!(before.contains("light budget: 8192 MB"), "{before}");
+
+    let done = w.ferry(&["gpu", "complain"]);
+    assert!(done.status.success(), "{}", err(&done));
+    assert!(out(&done).contains("6144 MB"), "{}", out(&done));
+
+    let after = out(&w.ferry(&["gpu", "status"]));
+    assert!(
+        after.contains("light budget: 6144 MB (frozen by a complaint)"),
+        "{after}"
+    );
+    let json: serde_json::Value =
+        serde_json::from_str(&out(&w.ferry(&["gpu", "status", "--json"]))).unwrap();
+    assert_eq!(json["mode"]["light_budget_mb"], 6144);
+    assert_eq!(json["mode"]["light_budget_frozen"], true);
+    let mode = json["mode"]["mode"].as_str().unwrap_or_default();
+    assert!(mode == "away" || mode == "active", "{mode}");
+}

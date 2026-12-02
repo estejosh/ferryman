@@ -35,6 +35,19 @@ pub struct Limits {
     pub idle_secs: u64,
     /// Seconds waited per point of priority gained. 0 turns aging off.
     pub age_secs: u64,
+    /// A smaller allowance while someone is at the machine. None means the whole budget.
+    /// Set per pass from the lane's state, never saved with it.
+    #[serde(skip)]
+    pub cap: Option<Cap>,
+}
+
+/// A smaller allowance than the budget, for a time when the card is in use by a person.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Cap {
+    /// The most `cost` one request may ask for. Bigger requests wait, and do not block the line.
+    pub max: u64,
+    /// Nothing is granted at all while paused (a foreground app is using the card).
+    pub paused: bool,
 }
 
 impl Default for Limits {
@@ -45,6 +58,7 @@ impl Default for Limits {
             lease_secs: 120,
             idle_secs: 300,
             age_secs: 60,
+            cap: None,
         }
     }
 }
@@ -248,17 +262,30 @@ impl Lane {
     }
 
     /// Hand out every grant that fits, first in line first, and start any tenant those need.
+    ///
+    /// Under a [`Cap`], a request bigger than the cap is passed over and stays in line, so it
+    /// does not hold up the small ones; nothing is granted while the cap is paused.
     pub fn schedule(&mut self, now: u64) -> Vec<TenantAction> {
         self.sort(now);
         let mut actions = Vec::new();
-        while !self.queue.is_empty() && self.grants.len() < self.limits.width {
+        let mut at = 0;
+        while at < self.queue.len() && self.grants.len() < self.limits.width {
+            let cost = self.queue[at].cost;
+            if let Some(cap) = self.limits.cap {
+                if cap.paused {
+                    break;
+                }
+                if cost > cap.max {
+                    at += 1;
+                    continue;
+                }
+            }
             let used: u64 = self.grants.iter().map(|g| g.cost).sum();
-            let head = &self.queue[0];
-            if self.limits.budget > 0 && used + head.cost > self.limits.budget {
+            if self.limits.budget > 0 && used + cost > self.limits.budget {
                 break;
             }
-            let priority = head.priority;
-            let req = self.queue.remove(0);
+            let priority = self.queue[at].priority;
+            let req = self.queue.remove(at);
             if let Some(tenant) = &req.tenant
                 && self.tenants.insert(tenant.clone(), now).is_none()
             {
@@ -369,7 +396,47 @@ mod tests {
             lease_secs: 60,
             idle_secs: 300,
             age_secs: 60,
+            cap: None,
         })
+    }
+
+    fn capped(max: u64, paused: bool) -> Option<Cap> {
+        Some(Cap { max, paused })
+    }
+
+    #[test]
+    fn under_a_cap_a_bigger_request_waits_and_does_not_hold_up_the_small_ones() {
+        let mut lane = lane(2, 0);
+        lane.limits.cap = capped(1_000, false);
+        lane.enqueue(Request {
+            cost: 6_000,
+            ..req("big", 9, 0)
+        })
+        .unwrap();
+        lane.enqueue(Request {
+            cost: 500,
+            ..req("small", 1, 0)
+        })
+        .unwrap();
+        lane.schedule(0);
+        assert_eq!(held(&lane), ["small"]);
+        assert_eq!(lane.queued().len(), 1);
+        // Once the cap is lifted (the person went away) the big one is next.
+        lane.limits.cap = None;
+        lane.schedule(1);
+        assert_eq!(held(&lane), ["small", "big"]);
+    }
+
+    #[test]
+    fn a_paused_cap_grants_nothing_until_it_resumes() {
+        let mut lane = lane(1, 0);
+        lane.limits.cap = capped(1_000, true);
+        lane.enqueue(req("a", 0, 0)).unwrap();
+        lane.schedule(0);
+        assert!(held(&lane).is_empty());
+        lane.limits.cap = capped(1_000, false);
+        lane.schedule(1);
+        assert_eq!(held(&lane), ["a"]);
     }
 
     fn req(id: &str, priority: i64, queued_at: u64) -> Request {

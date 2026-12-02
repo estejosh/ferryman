@@ -27,9 +27,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use fs2::FileExt;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
-use crate::sched::{Lane, Limits, Request, Row, TenantAction};
+use crate::governor;
+use crate::sched::{Cap, Lane, Limits, Request, Row, TenantAction};
 
 /// A managed server. Started with the first grant that names it, stopped when idle.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
@@ -58,6 +59,16 @@ pub struct GpuConfig {
     /// Process names (a part is enough) that are never reported: the desktop, games.
     pub keep: Vec<String>,
     pub tenants: BTreeMap<String, Tenant>,
+    /// Input within this many seconds means someone is at the machine ("active"). Longer
+    /// without input is "away", when heavy work gets the whole card. See [`Light`].
+    pub active_secs: u64,
+    /// Video memory light work may use while someone is active, to begin with.
+    pub light_start_mb: u64,
+    /// How much the light budget rises each day, and drops on a complaint.
+    pub light_step_mb: u64,
+    /// Process names (a part is enough) that are a foreground GPU app, such as a game. While
+    /// one runs, no light work is admitted.
+    pub foreground: Vec<String>,
 }
 
 impl Default for GpuConfig {
@@ -71,6 +82,10 @@ impl Default for GpuConfig {
             age_secs: limits.age_secs,
             keep: Vec::new(),
             tenants: BTreeMap::new(),
+            active_secs: 20 * 60,
+            light_start_mb: 8 * 1024,
+            light_step_mb: 2 * 1024,
+            foreground: Vec::new(),
         }
     }
 }
@@ -111,8 +126,134 @@ impl GpuConfig {
             lease_secs: self.lease_secs,
             idle_secs: self.idle_secs,
             age_secs: self.age_secs,
+            cap: None,
         }
     }
+}
+
+/// One day, in seconds: the light budget rises by one step per day since the last raise.
+pub const DAY_SECS: u64 = 86_400;
+
+/// How often the machine is sensed. Every pass of the lane asks; this is what keeps a
+/// waiting `ferry gpu run` from asking the OS about input once a second.
+pub const SENSE_EVERY_SECS: u64 = 30;
+
+/// What the machine shows right now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Sense {
+    /// Seconds since the last keyboard or mouse input. None when it cannot be asked.
+    pub input_idle_secs: Option<u64>,
+    /// A foreground GPU app (a game, say) is running.
+    pub foreground: bool,
+}
+
+/// The light budget and the last sensed mode, in `<gpu dir>/light.json`.
+///
+/// Away: no input for `active_secs`. Then heavy work has the whole card. Active (anything
+/// else, including input that cannot be read): light work only, up to the light budget.
+/// The budget starts at `light_start_mb`, rises by `light_step_mb` a day until a complaint,
+/// and then stays where the complaint left it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Light {
+    /// None until the first sense sets it to `light_start_mb`.
+    pub budget_mb: Option<u64>,
+    /// When the budget last rose (or was started). The next rise is a day after this.
+    pub raised_at: u64,
+    /// Set by a complaint. The budget no longer rises.
+    pub frozen: bool,
+    /// Last sense: away. False until sensed, which is active.
+    pub away: bool,
+    /// Last sense: a foreground GPU app is running.
+    pub foreground: bool,
+    /// Last sense: when (0 is never), and the input idle seconds seen.
+    pub sensed_at: u64,
+    pub input_idle_secs: Option<u64>,
+}
+
+impl Light {
+    /// The light budget now, MB.
+    #[must_use]
+    pub fn budget(&self, config: &GpuConfig) -> u64 {
+        self.budget_mb.unwrap_or(config.light_start_mb)
+    }
+
+    /// Start the budget, or raise it one step for each day since the last raise. Frozen
+    /// budgets do not rise.
+    fn raise(&mut self, config: &GpuConfig, now: u64) {
+        match self.budget_mb {
+            None => {
+                self.budget_mb = Some(config.light_start_mb);
+                self.raised_at = now;
+            }
+            Some(budget) if !self.frozen && now >= self.raised_at + DAY_SECS => {
+                let days = (now - self.raised_at) / DAY_SECS;
+                self.budget_mb =
+                    Some(budget.saturating_add(days.saturating_mul(config.light_step_mb)));
+                self.raised_at += days * DAY_SECS;
+            }
+            Some(_) => {}
+        }
+    }
+
+    /// Record one sense at `now`: the daily rise first, then the mode.
+    pub fn sense(&mut self, config: &GpuConfig, sense: Sense, now: u64) {
+        self.raise(config, now);
+        self.away = sense
+            .input_idle_secs
+            .is_some_and(|idle| idle >= config.active_secs);
+        self.foreground = sense.foreground;
+        self.input_idle_secs = sense.input_idle_secs;
+        self.sensed_at = now;
+    }
+
+    /// Someone complained that light work is too heavy: the budget drops one step and stays.
+    /// Returns the new budget.
+    pub fn complain(&mut self, config: &GpuConfig, now: u64) -> u64 {
+        self.raise(config, now);
+        let budget = self.budget(config).saturating_sub(config.light_step_mb);
+        self.budget_mb = Some(budget);
+        self.frozen = true;
+        budget
+    }
+
+    /// The cap the lane schedules under: None while away (the whole card), otherwise the
+    /// light budget, never above the card's own budget, and paused while a foreground app runs.
+    #[must_use]
+    pub fn cap(&self, config: &GpuConfig) -> Option<Cap> {
+        if self.away {
+            return None;
+        }
+        let budget = self.budget(config);
+        let max = if config.vram_mb > 0 {
+            budget.min(config.vram_mb)
+        } else {
+            budget
+        };
+        Some(Cap {
+            max,
+            paused: self.foreground,
+        })
+    }
+}
+
+/// Seconds since the last keyboard or mouse input. None where there is no desktop to ask.
+fn input_idle_secs() -> Option<u64> {
+    match governor::presence() {
+        governor::Presence::Active(idle) => Some(idle.as_secs()),
+        governor::Presence::Unknown => None,
+    }
+}
+
+/// Names of every running process, lower case.
+fn process_names() -> Vec<String> {
+    use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
+    let mut system = System::new();
+    system.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing());
+    system
+        .processes()
+        .values()
+        .map(|p| p.name().to_string_lossy().to_ascii_lowercase())
+        .collect()
 }
 
 /// Seconds since the epoch.
@@ -185,8 +326,10 @@ impl Gpu {
         )
     }
 
-    /// Run `f` on the lane with the file lock held; save what it did.
-    fn with<T>(&self, f: impl FnOnce(&mut Lane) -> T) -> Result<T> {
+    /// Run `f` on the lane and the light state with the file lock held; save what it did.
+    /// The lane's cap is set from the light state first, so every caller schedules under the
+    /// mode last sensed.
+    fn locked<T>(&self, f: impl FnOnce(&mut Lane, &mut Light) -> T) -> Result<T> {
         fs::create_dir_all(&self.dir)?;
         let lock = OpenOptions::new()
             .create(true)
@@ -199,13 +342,81 @@ impl Gpu {
             .ok()
             .and_then(|text| serde_json::from_str(&text).ok())
             .unwrap_or_default();
+        let light_path = self.dir.join("light.json");
+        let mut light: Light = fs::read_to_string(&light_path)
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default();
         lane.limits = self.config.limits();
-        let out = f(&mut lane);
+        lane.limits.cap = light.cap(&self.config);
+        let out = f(&mut lane, &mut light);
         let tmp = self.dir.join("lane.json.tmp");
         fs::write(&tmp, serde_json::to_vec_pretty(&lane)?)?;
         fs::rename(&tmp, &path)?;
+        let tmp = self.dir.join("light.json.tmp");
+        fs::write(&tmp, serde_json::to_vec_pretty(&light)?)?;
+        fs::rename(&tmp, &light_path)?;
         File::unlock(&lock)?;
         Ok(out)
+    }
+
+    fn with<T>(&self, f: impl FnOnce(&mut Lane) -> T) -> Result<T> {
+        self.locked(|lane, _| f(lane))
+    }
+
+    /// Sense the machine, unless the last sense is newer than `every` seconds, and record
+    /// what it means: away or active, the light budget (raised a day at a time), and whether
+    /// light work is paused. Pass 0 to sense now.
+    ///
+    /// # Errors
+    /// The lane's state could not be read or written.
+    pub fn refresh(&self, now: u64, every: u64) -> Result<()> {
+        let fresh = self.locked(|_, light| {
+            light.sensed_at != 0 && now.saturating_sub(light.sensed_at) < every
+        })?;
+        if fresh {
+            return Ok(());
+        }
+        let sense = self.sense_machine()?;
+        self.locked(|_, light| light.sense(&self.config, sense, now))
+    }
+
+    fn sense_machine(&self) -> Result<Sense> {
+        let foreground = {
+            let names = process_names();
+            let wanted: Vec<String> = self
+                .config
+                .foreground
+                .iter()
+                .map(|w| w.to_ascii_lowercase())
+                .collect();
+            names
+                .iter()
+                .any(|name| wanted.iter().any(|w| !w.is_empty() && name.contains(w)))
+                // Anything else holding card memory that no grant or tenant explains.
+                || !self.unmanaged_now()?.is_empty()
+        };
+        Ok(Sense {
+            input_idle_secs: input_idle_secs(),
+            foreground,
+        })
+    }
+
+    /// Complain that light work is too heavy: the budget drops one step and stays there.
+    /// Returns the new budget, MB.
+    ///
+    /// # Errors
+    /// The lane's state could not be read or written.
+    pub fn complain(&self, now: u64) -> Result<u64> {
+        self.locked(|_, light| light.complain(&self.config, now))
+    }
+
+    /// The light state as last saved.
+    ///
+    /// # Errors
+    /// The state could not be read.
+    pub fn light(&self) -> Result<Light> {
+        self.locked(|_, light| light.clone())
     }
 
     /// Take back what is gone, hand out what fits, stop what is idle. Returns what the
@@ -258,6 +469,7 @@ impl Gpu {
     /// # Errors
     /// The lane's state could not be read or written.
     pub fn step(&self) -> Result<Vec<String>> {
+        self.refresh(now(), SENSE_EVERY_SECS)?;
         let actions = self.tick(now(), crate::agent::process_alive)?;
         Ok(self.apply(&actions, &mut shell))
     }
@@ -634,6 +846,93 @@ mod tests {
             .filter(|r| r.holder)
             .map(|r| r.id)
             .collect()
+    }
+
+    fn sense(idle: Option<u64>, foreground: bool) -> Sense {
+        Sense {
+            input_idle_secs: idle,
+            foreground,
+        }
+    }
+
+    #[test]
+    fn the_light_budget_starts_rises_a_step_a_day_and_stays_after_a_complaint() {
+        let config = GpuConfig::default();
+        let (mut light, t0) = (Light::default(), 1_000_000);
+        light.sense(&config, sense(Some(0), false), t0);
+        assert_eq!(light.budget(&config), 8192);
+        light.sense(&config, sense(Some(0), false), t0 + DAY_SECS - 1);
+        assert_eq!(light.budget(&config), 8192, "no rise before a day");
+        light.sense(&config, sense(Some(0), false), t0 + DAY_SECS);
+        assert_eq!(light.budget(&config), 10240);
+        // Three days in all: two steps are owed for the days since the last rise.
+        light.sense(&config, sense(Some(0), false), t0 + 3 * DAY_SECS + 5);
+        assert_eq!(light.budget(&config), 14336);
+        assert_eq!(light.complain(&config, t0 + 3 * DAY_SECS + 6), 12288);
+        light.sense(&config, sense(Some(0), false), t0 + 10 * DAY_SECS);
+        assert_eq!(light.budget(&config), 12288, "frozen after a complaint");
+        assert!(light.frozen);
+    }
+
+    #[test]
+    fn away_gives_the_whole_card_and_active_work_is_capped_and_paused_by_a_foreground_app() {
+        let config = GpuConfig {
+            vram_mb: 24_000,
+            ..GpuConfig::default()
+        };
+        let mut light = Light::default();
+        let idle_long = config.active_secs;
+        light.sense(&config, sense(Some(idle_long), false), 10);
+        assert_eq!(light.cap(&config), None, "away: no cap, the whole card");
+        light.sense(&config, sense(Some(60), false), 20);
+        assert_eq!(
+            light.cap(&config),
+            Some(Cap {
+                max: 8192,
+                paused: false
+            })
+        );
+        light.sense(&config, sense(None, false), 30);
+        assert_eq!(
+            light.cap(&config).map(|c| c.max),
+            Some(8192),
+            "unknown input is active"
+        );
+        light.sense(&config, sense(Some(60), true), 40);
+        assert!(light.cap(&config).is_some_and(|c| c.paused));
+        // The card's own budget is the ceiling for the light budget.
+        let small = GpuConfig {
+            vram_mb: 6_000,
+            ..GpuConfig::default()
+        };
+        assert_eq!(light.cap(&small).map(|c| c.max), Some(6_000));
+    }
+
+    #[test]
+    fn the_light_settings_come_from_ferry_toml() {
+        let dir = tempfile::tempdir().unwrap();
+        let gpu = gpu(
+            dir.path(),
+            "active_secs = 60\nlight_start_mb = 4096\nlight_step_mb = 1024\nforeground = [\"game.exe\"]\n",
+        );
+        assert_eq!(gpu.config.active_secs, 60);
+        assert_eq!(gpu.config.light_start_mb, 4096);
+        assert_eq!(gpu.config.light_step_mb, 1024);
+        assert_eq!(gpu.config.foreground, ["game.exe"]);
+    }
+
+    #[test]
+    fn a_complaint_sets_the_budget_the_lane_schedules_under() {
+        let dir = tempfile::tempdir().unwrap();
+        let gpu = gpu(dir.path(), "");
+        assert_eq!(
+            gpu.complain(now()).unwrap(),
+            6144,
+            "8192 MB less one 2048 MB step"
+        );
+        assert!(gpu.light().unwrap().frozen);
+        let cap = gpu.locked(|lane, _| lane.limits.cap).unwrap();
+        assert_eq!(cap.map(|c| c.max), Some(6144));
     }
 
     #[test]
