@@ -73,19 +73,19 @@ async fn a_project_another_machine_made_is_served_by_the_running_worker_on_the_n
     );
     let dir = tempfile::tempdir().unwrap();
     let josh = AgentIdentity::from_seed("josh", [7u8; 32]);
-    let beastly_machine = AgentIdentity::from_seed("beastly-ferry", [11u8; 32]);
-    let beastly_worker = AgentIdentity::from_seed("beastly-worker", [12u8; 32]);
-    let worker = AgentIdentity::from_seed("grouchly-worker", [22u8; 32]);
+    let far_machine = AgentIdentity::from_seed("far-ferry", [11u8; 32]);
+    let far_worker = AgentIdentity::from_seed("far-worker", [12u8; 32]);
+    let worker = AgentIdentity::from_seed("near-worker", [22u8; 32]);
 
-    // beastly: the fleet's master made the fleet folder, admitted beastly, and a project
+    // far: the fleet's master made the fleet folder, admitted far, and a project
     // was made there.
-    let b = Root::create(&dir.path().join("beastly").join("ferry")).unwrap();
+    let b = Root::create(&dir.path().join("far").join("ferry")).unwrap();
     home::init(&b, &josh).unwrap();
-    home::enrol(&b, &beastly_machine).unwrap();
-    home::admit(&b, &josh, "beastly-ferry", "beastly").unwrap();
+    home::enrol(&b, &far_machine).unwrap();
+    home::admit(&b, &josh, "far-ferry", "far").unwrap();
     let channel = b.comms_home("snifrig");
     fs::create_dir_all(&channel).unwrap();
-    let workspace = dir.path().join("beastly").join("snifrig");
+    let workspace = dir.path().join("far").join("snifrig");
     fs::create_dir_all(&workspace).unwrap();
     git(&workspace, &["init", "-q", "-b", "main"]);
     let master_entry = AgentRoute {
@@ -108,7 +108,7 @@ async fn a_project_another_machine_made_is_served_by_the_running_worker_on_the_n
     ferryman_channel::register_agent(&route, &master_entry).unwrap();
     ferryman_channel::master::initialize_master(&route, &josh, "josh").unwrap();
     b.adopt("snifrig", &channel, Some(&workspace)).unwrap();
-    // The remote beastly's clone came from, where grouchly can reach it.
+    // The remote far's clone came from, where near can reach it.
     let seed = dir.path().join("seed");
     fs::create_dir_all(&seed).unwrap();
     git(&seed, &["init", "-q", "-b", "main"]);
@@ -122,32 +122,32 @@ async fn a_project_another_machine_made_is_served_by_the_running_worker_on_the_n
             master: Some("josh".into()),
         },
     )]);
-    home::publish_directory_with(&b, "beastly", &beastly_machine, &adverts).unwrap();
+    home::publish_directory_with(&b, "far", &far_machine, &adverts).unwrap();
     home::publish_machine(
         &b,
-        "beastly",
-        &beastly_machine,
+        "far",
+        &far_machine,
         &Facts {
             version: "0.6.2".into(),
             worker: Some(WorkerId {
-                name: beastly_worker.name().into(),
-                public_key: beastly_worker.public_key_hex(),
+                name: far_worker.name().into(),
+                public_key: far_worker.public_key_hex(),
             }),
             ..Facts::default()
         },
     )
     .unwrap();
 
-    // grouchly: the same fleet folder arrived by sync; its all-projects worker is running
+    // near: the same fleet folder arrived by sync; its all-projects worker is running
     // and serves nothing yet.
-    let g = Root::create(&dir.path().join("grouchly").join("ferry")).unwrap();
+    let g = Root::create(&dir.path().join("near").join("ferry")).unwrap();
     copy_fleet(&b, &g);
-    let home_dir = dir.path().join("grouchly").join("home").join(".ferryman");
+    let home_dir = dir.path().join("near").join("home").join(".ferryman");
     fs::create_dir_all(&home_dir).unwrap();
     worker.seat_in(&home_dir).unwrap();
     fs::write(
         AgentConfig::path(&home_dir),
-        "agent = \"grouchly-worker\"\ncommand = \"claude\"\nmax_parallel = \"2\"\n",
+        "agent = \"near-worker\"\ncommand = \"claude\"\nmax_parallel = \"2\"\n",
     )
     .unwrap();
     let config = AgentConfig::load(&home_dir).unwrap();
@@ -177,7 +177,7 @@ async fn a_project_another_machine_made_is_served_by_the_running_worker_on_the_n
         .collect();
     assert_eq!(served, vec!["snifrig"], "said: {:?}", said.0.borrow());
     assert_eq!(locks.len(), 1);
-    assert!(said.has("snifrig arrived from beastly: filed, cloning"));
+    assert!(said.has("snifrig arrived from far: filed, cloning"));
     assert!(said.has("now serving snifrig"));
     let entry = g.read().projects.into_iter().next().unwrap();
     assert_eq!(entry.repo, Some(g.managed_clone_of("snifrig")));
