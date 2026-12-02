@@ -41,3 +41,9 @@ pub const ISSUES_URL: &str = match option_env!("FERRYMAN_ISSUES_URL") {
     Some(value) => value,
     None => "https://github.com/estejosh/ferryman/issues/new/choose",
 };
+
+/// Public support contact, configurable when building Ferryman.
+pub const SUPPORT_CONTACT: &str = match option_env!("FERRYMAN_SUPPORT_CONTACT") {
+    Some(value) => value,
+    None => "hello@fungibility.group",
+};

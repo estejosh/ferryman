@@ -5221,12 +5221,13 @@ async fn run(cli: Cli) -> Result<()> {
                 println!(
                     "Nothing was sent. To help with soak testing, open an issue at\n  \
                      {}\n\
-                     and paste the report above, or email it to lafamiliahale@gmail.com.\n\
+                     and paste the report above, or email it to {}.\n\
                      \n\
                      If you would rather it went straight to the maintainers, set\n  \
                      FERRYMAN_SOAK_URL=<url>\n\
                      and run 'ferry soak --send'. There is no setting that sends on its own.",
-                    ferryman_channel::product::ISSUES_URL
+                    ferryman_channel::product::ISSUES_URL,
+                    ferryman_channel::product::SUPPORT_CONTACT
                 );
             }
         }
