@@ -43,24 +43,86 @@ pub fn command(command: SchedCommand) -> Result<i32> {
     let now = ferryman_ops::gpu::now();
     match command {
         SchedCommand::Stop { reason, json } => {
-            // No CPU-heavy lane exists yet, so there are no CPU jobs to hand over.
-            let (stop, mut problems) = fullstop::engage(now, &reason, &[], &Os)?;
+            // The jobs this machine started: the worker lists each engine process there, with
+            // the start time it read from the OS, so a pid reused by someone else is never
+            // suspended. They are suspended, not killed, and continued on resume.
+            let jobs = fullstop::jobs();
+            let pids: Vec<u32> = jobs.iter().map(|job| job.pid).collect();
+            let (stop, mut problems) = fullstop::engage(now, &reason, &pids, &Os)?;
             problems.extend(gpu_step()?);
-            say(json, "full stop in force", Some(&stop), &problems);
+            let (recorded, record_problems) = record(
+                "full-stop",
+                &format!(
+                    "full stop pressed: {reason}; no new work until {}; {} CPU job(s) suspended; \
+                     the GPU lane is halted and its tenant servers unloaded",
+                    until_text(stop.until),
+                    stop.suspended.len(),
+                ),
+            );
+            problems.extend(record_problems);
+            say(
+                json,
+                "full stop in force",
+                Some(&stop),
+                true,
+                &problems,
+                recorded,
+            );
         }
         SchedCommand::Resume { json } => match fullstop::end(&Os)? {
             Some((stop, mut problems)) => {
                 problems.extend(gpu_step()?);
-                say(json, "full stop ended", Some(&stop), &problems);
+                let (recorded, record_problems) = record(
+                    "full-stop-end",
+                    &format!(
+                        "full stop ended by resume; {} suspended CPU job(s) continued and the \
+                         waiting line starts again",
+                        stop.suspended.len(),
+                    ),
+                );
+                problems.extend(record_problems);
+                say(
+                    json,
+                    "full stop ended",
+                    Some(&stop),
+                    false,
+                    &problems,
+                    recorded,
+                );
             }
-            None => say(json, "no full stop was in force", None, &[]),
+            None => say(json, "no full stop was in force", None, false, &[], false),
         },
-        SchedCommand::Status { json } => match fullstop::current(now) {
-            Some(stop) => say(json, "full stop in force", Some(&stop), &[]),
-            None => say(json, "no full stop", None, &[]),
-        },
+        SchedCommand::Status { json } => {
+            let jobs = fullstop::jobs();
+            match fullstop::current(now) {
+                Some(stop) => say(
+                    json,
+                    &format!("full stop in force ({} jobs suspended)", jobs.len()),
+                    Some(&stop),
+                    true,
+                    &[],
+                    false,
+                ),
+                None => say(json, "no full stop", None, false, &[], false),
+            }
+        }
     }
     Ok(0)
+}
+
+/// Record the stop in the fleet channel as a signed entry. `false` when there is no fleet
+/// channel here, which is not a failure: the stop itself is local.
+fn record(kind: &str, summary: &str) -> (bool, Vec<String>) {
+    match fullstop::record_for_machine(kind, summary) {
+        Ok(Some(_)) => (true, Vec::new()),
+        Ok(None) => (false, Vec::new()),
+        Err(error) => (
+            false,
+            vec![format!(
+                "the full stop was not recorded in the fleet channel: {error:#}"
+            )],
+        ),
+    }
 }
 
 /// One turn of the GPU lane, so a stop or a resume takes effect now.
@@ -75,15 +137,23 @@ fn gpu_step() -> Result<Vec<String>> {
     Gpu::new(dir, config).step()
 }
 
-fn say(json: bool, headline: &str, stop: Option<&Stop>, problems: &[String]) {
+fn say(
+    json: bool,
+    headline: &str,
+    stop: Option<&Stop>,
+    in_force: bool,
+    problems: &[String],
+    recorded: bool,
+) {
     let until = stop.map(|s| until_text(s.until));
     if json {
         let value = json!({
-            "full_stop": stop.is_some(),
+            "full_stop": in_force,
             "since": stop.map(|s| s.since),
             "until": stop.map(|s| s.until),
             "reason": stop.map(|s| s.reason.clone()),
             "suspended": stop.map(|s| s.suspended.clone()),
+            "recorded_in_channel": recorded,
             "problems": problems,
         });
         println!("{value}");

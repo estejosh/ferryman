@@ -789,9 +789,16 @@ stop = \"stop-llm\"
         gpu.step_at(100, alive, &mut run, &mut kill).unwrap();
         assert!(gpu.snapshot(100).unwrap().0.iter().any(|r| r.holder));
 
-        // Pressed at 105. The same turn kills the holder, stops the server and takes the grant.
+        // Pressed at 105. The same turn kills the holder, stops the server and takes the grant,
+        // so the card and its memory are free at once - within the meeting button's five
+        // seconds, which is the whole point of it.
+        let pressed = std::time::Instant::now();
         crate::fullstop::engage(105, "meeting", &[], &crate::fullstop::Os).unwrap();
         let problems = gpu.step_at(105, alive, &mut run, &mut kill).unwrap();
+        assert!(
+            pressed.elapsed() < std::time::Duration::from_secs(5),
+            "the card and its server must be free within five seconds"
+        );
         assert!(problems.is_empty(), "{problems:?}");
         assert_eq!(*killed.borrow(), [777]);
         assert_eq!(*ran.borrow(), ["start-llm", "stop-llm"]);

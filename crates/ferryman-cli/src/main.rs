@@ -9030,13 +9030,28 @@ async fn run_fleet(
             }
         }
         // A full stop that ran out its three hours ends here, whatever lanes this machine
-        // has, so its suspended jobs are continued without anyone pressing resume.
+        // has, so its suspended jobs are continued without anyone pressing resume. The end is
+        // recorded in the channel like a resume, so the fleet sees why the machine came back.
         match ferryman_ops::fullstop::enforce(ferryman_ops::gpu::now(), &ferryman_ops::fullstop::Os)
         {
-            Ok(Some((_, problems))) => {
+            Ok(Some((stop, problems))) => {
                 report.info("a full stop reached its three-hour limit and ended");
                 for problem in problems {
                     report.warn(&problem);
+                }
+                let summary = format!(
+                    "full stop reached its three-hour limit ({}); {} suspended CPU job(s) \
+                     continued and the waiting line starts again",
+                    stop.reason,
+                    stop.suspended.len()
+                );
+                match ferryman_ops::fullstop::record_for_machine("full-stop-end", &summary) {
+                    Ok(_) => {}
+                    Err(error) => {
+                        report.warn(&format!(
+                            "the end of the full stop was not recorded: {error:#}"
+                        ));
+                    }
                 }
             }
             Ok(None) => {}

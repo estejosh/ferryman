@@ -1561,12 +1561,40 @@ impl TaskHeartbeat {
         if let Err(error) = ferryman_channel::write_heartbeat(&self.route, &heartbeat) {
             tracing::warn!("could not write heartbeat for {}: {error:#}", self.order_id);
         }
+        self.note_job();
+    }
+
+    /// Put this run's engine process on the machine's list of heavy jobs, so a full stop
+    /// (`crate::fullstop`) suspends exactly what this machine started.
+    ///
+    /// The start time is read from the OS rather than assumed: it is what lets a later stop
+    /// tell this process from an unrelated one that happens to have taken its number.
+    fn note_job(&self) {
+        if self.pid <= 1 {
+            return;
+        }
+        let Some(started_at) = crate::fullstop::process_start(self.pid) else {
+            return;
+        };
+        let job = crate::fullstop::LocalJob {
+            pid: self.pid,
+            order_id: self.order_id.clone(),
+            agent: self.agent.clone(),
+            project: self.route.project_id.clone(),
+            started_at,
+        };
+        if let Err(error) = crate::fullstop::note_job(&job) {
+            tracing::warn!("could not list the running job for a full stop: {error:#}");
+        }
     }
 }
 
 impl Drop for TaskHeartbeat {
     fn drop(&mut self) {
         ferryman_channel::remove_heartbeat(&self.route, &self.order_id, &self.agent);
+        // The run is over, so a full stop must not find it. Best effort: the file is also
+        // checked against the live process table when it is read.
+        crate::fullstop::forget_job(self.pid);
     }
 }
 
@@ -1681,9 +1709,13 @@ async fn run_agent(
 
     // The watchdog poll. A few times a second is invisible while a task runs - and this
     // function only runs while a task runs - but bounds how long a freeze can last.
-    let mut poll = tokio::time::interval(Duration::from_millis(500));
+    let poll_every = Duration::from_millis(500);
+    let mut poll = tokio::time::interval(poll_every);
     poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let deadline = Instant::now() + config.timeout;
+    // Time this run spent suspended by a full stop. It is not silence and it is not the run's
+    // clock, so neither the stall guard nor the overall timeout may count it.
+    let mut stopped = Duration::ZERO;
 
     loop {
         if let Some(status) = child.try_wait()? {
@@ -1710,11 +1742,23 @@ async fn run_agent(
                 + Duration::from_secs(ferryman_channel::HEARTBEAT_INTERVAL_SECS as u64);
         }
 
+        // A full stop (`crate::fullstop`) suspends this job rather than killing it. A
+        // suspended engine prints nothing and takes longer than its timeout in wall-clock
+        // time, and killing it for either would turn the meeting button into the very thing
+        // it is not: a way to lose the work. Heartbeats above keep the channel seeing a live
+        // run, so nothing else mistakes this for a dead worker either.
+        if crate::fullstop::holds() {
+            stopped += poll_every;
+            continue;
+        }
+
         // A frozen agent holds the claim forever while the machine stays busy for
-        // nothing. Kill it; the task fails and can be retried by someone else.
+        // nothing. Kill it; the task fails and can be retried by someone else. Time spent
+        // suspended by a full stop is not silence: subtract it, or the first tick after a
+        // resume would read the whole meeting as one long freeze.
         if !config.stall.is_zero() {
-            let silent_ms =
-                clock_start.elapsed().as_millis() as u64 - last_output.load(Ordering::Relaxed);
+            let silent_ms = (clock_start.elapsed().saturating_sub(stopped).as_millis() as u64)
+                .saturating_sub(last_output.load(Ordering::Relaxed));
             if silent_ms >= config.stall.as_millis() as u64 {
                 kill_child(&mut child).await;
                 let _ = stdout_task.await;
@@ -1732,7 +1776,7 @@ async fn run_agent(
 
         // An agent that keeps printing but never finishes must not hold the claim
         // forever either. This is the overall bound, distinct from the stall guard.
-        if Instant::now() >= deadline {
+        if Instant::now() >= deadline + stopped {
             kill_child(&mut child).await;
             let _ = stdout_task.await;
             let _ = stderr_task.await;
@@ -3517,6 +3561,16 @@ fn hold_off(
     config: &AgentConfig,
     work_waiting: bool,
 ) -> Result<Option<String>> {
+    // Josh's meeting button outranks everything, including a deliberate pause: no new work
+    // starts while a full stop holds, whatever lane it would have run in. Anything already
+    // running is suspended rather than killed (`crate::fullstop`), and resumed with it.
+    if let Some(stop) = crate::fullstop::current(crate::gpu::now()) {
+        return Ok(Some(format!(
+            "a full stop is in force ({}) - no new work until it ends; run 'ferry sched resume' \
+             or the tray's Resume to start again",
+            stop.reason
+        )));
+    }
     if !work_waiting {
         return Ok(crate::governor::paused());
     }
@@ -5840,6 +5894,50 @@ pub fn pending(route: &ProjectRoute) -> Result<Vec<(String, Recommendation)>> {
 
 #[cfg(test)]
 mod tests {
+    /// A full stop is Josh's meeting button: while it holds, the worker claims nothing, so
+    /// no new heavy work starts on the machine whatever lane it would have run in.
+    #[test]
+    fn a_full_stop_stops_the_worker_claiming_anything() {
+        let dir = tempfile::tempdir().unwrap();
+        ferryman_channel::licensing::use_machine_state_dir_per_thread(dir.path().join("machine"));
+        let state = ferryman_channel::licensing::machine_state_dir().unwrap();
+        let route = ProjectRoute {
+            project_id: "p".into(),
+            workspace: dir.path().to_path_buf(),
+            attachment: dir.path().join("attachment"),
+            communications: dir.path().join("channel"),
+            shared_remote: String::new(),
+            git_remote: String::new(),
+            git_visibility: String::new(),
+            agents: Vec::new(),
+        };
+        let config = AgentConfig::parse(
+            "agent = \"a\"\nrole = \"worker\"\ncommand = \"claude\"\nargs = [\"-p\"]\n",
+        )
+        .unwrap();
+
+        std::fs::write(
+            state.join("fullstop.json"),
+            format!(
+                "{{\"since\": 0, \"until\": {}, \"reason\": \"in a meeting\", \"suspended\": []}}",
+                u64::MAX
+            ),
+        )
+        .unwrap();
+        let held = hold_off(&route, &config, false).unwrap().unwrap();
+        assert!(held.contains("full stop is in force"), "{held}");
+        assert!(
+            held.contains("in a meeting"),
+            "the reason is carried: {held}"
+        );
+
+        std::fs::remove_file(state.join("fullstop.json")).unwrap();
+        assert_eq!(
+            hold_off(&route, &config, false).unwrap(),
+            None,
+            "with the stop ended, nothing holds the claim any more"
+        );
+    }
 
     /// A sandboxed agent must be able to reach the credential it authenticates with.
     ///

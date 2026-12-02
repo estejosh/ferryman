@@ -70,6 +70,8 @@ struct Tray {
     /// Full stop for a meeting (Josh, 1 Dec): the same switch as `ferry sched stop`.
     full_stop: MenuItem,
     full_stopped: bool,
+    /// Whether the glyph on screen is the stopped one, so it is redrawn only on a change.
+    icon_stopped: bool,
     /// Rebuilt only when the text changes: replacing menu text every two seconds makes
     /// an open menu flicker and, on Windows, can close it under the cursor.
     shown: String,
@@ -84,6 +86,7 @@ impl Tray {
             pause: MenuItem::new("Pause", true, None),
             full_stop: MenuItem::new("Full stop (3 hours)", true, None),
             full_stopped: false,
+            icon_stopped: false,
             shown: String::new(),
             paused: false,
         })
@@ -106,10 +109,11 @@ impl Tray {
             TrayIconBuilder::new()
                 .with_menu(Box::new(menu))
                 .with_tooltip("Ferryman")
-                .with_icon(icon()?)
+                .with_icon(glyph(self.full_stopped)?)
                 .build()
                 .context("create the tray icon")?,
         );
+        self.icon_stopped = self.full_stopped;
         Ok(())
     }
 
@@ -128,6 +132,34 @@ impl Tray {
         } else {
             "Full stop (3 hours)"
         });
+
+        // The glyph itself shows the stop. Josh does not open a menu to find out whether his
+        // machine is working, and at the moment he presses it he is about to walk away from
+        // it. Redrawn only when the state changes, so an idle tray touches nothing.
+        if let Some(icon) = self.icon.take() {
+            if self.icon_stopped != self.full_stopped {
+                match glyph(self.full_stopped) {
+                    Ok(image) => match icon.set_icon(Some(image)) {
+                        Ok(()) => {
+                            self.icon_stopped = self.full_stopped;
+                            let tooltip = if self.full_stopped {
+                                "Ferryman - FULL STOP"
+                            } else {
+                                "Ferryman"
+                            };
+                            let _ = icon.set_tooltip(Some(tooltip));
+                        }
+                        Err(error) => {
+                            eprintln!("ferryman-tray: could not change the icon: {error}");
+                        }
+                    },
+                    Err(error) => {
+                        eprintln!("ferryman-tray: could not draw the stopped icon: {error:#}");
+                    }
+                }
+            }
+            self.icon = Some(icon);
+        }
 
         let text = match (stop, paused) {
             (Some(stop), _) => {
@@ -256,18 +288,65 @@ fn ferry_program() -> std::path::PathBuf {
         .unwrap_or_else(|| name.into())
 }
 
-/// The tray glyph.
+/// The tray glyph: Josh's mark, and the same mark with a red bar across it while a full
+/// stop holds.
 ///
 /// The 32px mark, because that is the size Ferryman's icon is drawn for in the taskbar;
 /// the icon carries its own navy tile, so it reads on any taskbar. Embedded in
 /// the binary rather than read from disk, so the tray cannot start up without its icon.
-fn icon() -> Result<tray_icon::Icon> {
+/// The stopped form is drawn from the same PNG - dimmed, with a red bar - so the state is
+/// visible at a glance without shipping a second asset or a second drawing.
+fn glyph(stopped: bool) -> Result<tray_icon::Icon> {
+    let image = glyph_image(stopped)?;
+    let (width, height) = image.dimensions();
+    tray_icon::Icon::from_rgba(image.into_raw(), width, height).context("build the tray icon")
+}
+
+/// The mark as pixels: Josh's logo on its navy tile, dimmed with a red bar across it while a
+/// full stop holds. Separate from [`glyph`] so a test can look at the pixels.
+fn glyph_image(stopped: bool) -> Result<image::RgbaImage> {
     // Josh's logo on its navy tile; it reads on dark and light taskbars alike
     // (assets/brand, built from his sheet).
     const PNG: &[u8] = include_bytes!("../../../assets/brand/png/ferryman-32-dark.png");
-    let image = image::load_from_memory(PNG)
+    let mut image = image::load_from_memory(PNG)
         .context("decode the embedded tray icon")?
         .into_rgba8();
-    let (width, height) = image.dimensions();
-    tray_icon::Icon::from_rgba(image.into_raw(), width, height).context("build the tray icon")
+    if stopped {
+        for pixel in image.pixels_mut() {
+            let [red, green, blue, alpha] = pixel.0;
+            let grey = (u32::from(red) + u32::from(green) + u32::from(blue)) / 3;
+            let dim = u8::try_from(grey / 2).unwrap_or(0);
+            *pixel = image::Rgba([dim, dim, dim, alpha]);
+        }
+        let (width, height) = image.dimensions();
+        let top = height * 2 / 5;
+        let bottom = (height * 3 / 5).max(top + 1);
+        for y in top..bottom {
+            for x in 0..width {
+                image.put_pixel(x, y, image::Rgba([200, 32, 32, 255]));
+            }
+        }
+    }
+    Ok(image)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The stopped state is on the glyph, not only in a menu nobody opens during a meeting.
+    #[test]
+    fn the_stopped_glyph_is_the_mark_with_a_red_bar() {
+        let running = glyph_image(false).unwrap();
+        let stopped = glyph_image(true).unwrap();
+        assert_eq!(running.dimensions(), stopped.dimensions());
+        let red = |image: &image::RgbaImage| {
+            image
+                .pixels()
+                .filter(|p| p[0] > 150 && p[1] < 80 && p[2] < 80 && p[3] > 200)
+                .count()
+        };
+        assert_eq!(red(&running), 0, "the ordinary mark carries no red bar");
+        assert!(red(&stopped) > 100, "the stopped mark shows one");
+    }
 }
