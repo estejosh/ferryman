@@ -29,6 +29,10 @@
 //! area reflow from fourteen icons to thirteen.
 
 #![forbid(unsafe_code)]
+// A tray is a background tool: on Windows it must never open a console window (Josh, 30 Nov:
+// an empty terminal popped up and stole focus). Errors go nowhere a user can see here, so
+// the tray says what failed in its own menu instead.
+#![cfg_attr(windows, windows_subsystem = "windows")]
 
 use std::time::{Duration, Instant};
 
@@ -63,6 +67,9 @@ struct Tray {
     icon: Option<TrayIcon>,
     status: MenuItem,
     pause: MenuItem,
+    /// Full stop for a meeting (Josh, 1 Dec): the same switch as `ferry sched stop`.
+    full_stop: MenuItem,
+    full_stopped: bool,
     /// Rebuilt only when the text changes: replacing menu text every two seconds makes
     /// an open menu flicker and, on Windows, can close it under the cursor.
     shown: String,
@@ -75,6 +82,8 @@ impl Tray {
             icon: None,
             status: MenuItem::new("checking…", false, None),
             pause: MenuItem::new("Pause", true, None),
+            full_stop: MenuItem::new("Full stop (3 hours)", true, None),
+            full_stopped: false,
             shown: String::new(),
             paused: false,
         })
@@ -89,6 +98,7 @@ impl Tray {
         menu.append(&self.status)?;
         menu.append(&PredefinedMenuItem::separator())?;
         menu.append(&self.pause)?;
+        menu.append(&self.full_stop)?;
         menu.append(&PredefinedMenuItem::separator())?;
         menu.append(&MenuItem::with_id("quit", "Quit", true, None))?;
 
@@ -110,9 +120,22 @@ impl Tray {
         self.pause
             .set_text(if self.paused { "Resume" } else { "Pause" });
 
-        let text = match paused {
-            Some(note) => format!("Paused - {note}"),
-            None => match ferryman_ops::governor::presence() {
+        let now = ferryman_ops::gpu::now();
+        let stop = ferryman_ops::fullstop::current(now);
+        self.full_stopped = stop.is_some();
+        self.full_stop.set_text(if self.full_stopped {
+            "Resume (end full stop)"
+        } else {
+            "Full stop (3 hours)"
+        });
+
+        let text = match (stop, paused) {
+            (Some(stop), _) => {
+                let minutes = stop.until.saturating_sub(now) / 60;
+                format!("FULL STOP - {}h {}m left", minutes / 60, minutes % 60)
+            }
+            (None, Some(note)) => format!("Paused - {note}"),
+            (None, None) => match ferryman_ops::governor::presence() {
                 ferryman_ops::governor::Presence::Active(idle)
                     if idle < Duration::from_secs(300) =>
                 {
@@ -128,6 +151,27 @@ impl Tray {
             self.status.set_text(&text);
             self.shown = text;
         }
+    }
+
+    /// Start or end the full stop by running `ferry sched`, so the tray and the command line
+    /// do exactly the same thing. The child is started with no window (see `proc::command`).
+    fn toggle_full_stop(&mut self) {
+        let program = ferry_program();
+        let result = if self.full_stopped {
+            ferryman_channel::proc::command(&program)
+                .args(["sched", "resume"])
+                .status()
+        } else {
+            ferryman_channel::proc::command(&program)
+                .args(["sched", "stop", "--reason", "pressed from the tray"])
+                .status()
+        };
+        match result {
+            Ok(status) if status.success() => {}
+            Ok(status) => eprintln!("ferryman-tray: `ferry sched` exited with {status}"),
+            Err(error) => eprintln!("ferryman-tray: could not run `ferry sched`: {error}"),
+        }
+        self.refresh();
     }
 
     fn toggle_pause(&mut self) {
@@ -193,11 +237,23 @@ impl ApplicationHandler for Tray {
             }
             if event.id == self.pause.id().clone() {
                 self.toggle_pause();
+            } else if event.id == self.full_stop.id().clone() {
+                self.toggle_full_stop();
             }
         }
         self.refresh();
         loop_.set_control_flow(ControlFlow::WaitUntil(Instant::now() + REFRESH));
     }
+}
+
+/// The `ferry` program beside this tray if there is one, otherwise whatever `PATH` has.
+fn ferry_program() -> std::path::PathBuf {
+    let name = if cfg!(windows) { "ferry.exe" } else { "ferry" };
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join(name)))
+        .filter(|path| path.exists())
+        .unwrap_or_else(|| name.into())
 }
 
 /// The tray glyph.

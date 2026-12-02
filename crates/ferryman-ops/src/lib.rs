@@ -30,6 +30,7 @@ pub mod eval;
 pub mod find;
 pub mod fleet;
 pub mod fleethome;
+pub mod fullstop;
 pub mod governor;
 pub mod gpu;
 pub mod grade;

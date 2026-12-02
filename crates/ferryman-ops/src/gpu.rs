@@ -252,14 +252,65 @@ impl Gpu {
         problems
     }
 
-    /// One turn of the lane: [`Gpu::tick`] then [`Gpu::apply`], with the real process table
-    /// and a real shell.
+    /// One turn of the lane: [`Gpu::tick`] then [`Gpu::apply`], with the real process table,
+    /// a real shell and a real kill. While a full stop holds, the turn is [`Gpu::halt`].
     ///
     /// # Errors
     /// The lane's state could not be read or written.
     pub fn step(&self) -> Result<Vec<String>> {
-        let actions = self.tick(now(), crate::agent::process_alive)?;
-        Ok(self.apply(&actions, &mut shell))
+        self.step_at(
+            now(),
+            crate::agent::process_alive,
+            &mut shell,
+            &mut crate::agent::kill_pid,
+        )
+    }
+
+    /// [`Gpu::step`] with the clock, the process table, the shell and the killer supplied.
+    ///
+    /// # Errors
+    /// The lane's state could not be read or written.
+    pub fn step_at(
+        &self,
+        now: u64,
+        alive: impl Fn(u32) -> bool,
+        run: &mut dyn FnMut(&str) -> bool,
+        kill: &mut dyn FnMut(u32),
+    ) -> Result<Vec<String>> {
+        if crate::fullstop::current(now).is_some() {
+            return self.halt(run, kill);
+        }
+        let actions = self.tick(now, alive)?;
+        Ok(self.apply(&actions, run))
+    }
+
+    /// Full stop (see [`crate::fullstop`]): every grant's job is killed, every tenant up is
+    /// stopped, and nothing is granted until the stop ends. A grant with no process id
+    /// cannot be killed, so its job keeps the card until it exits; that is reported.
+    fn halt(
+        &self,
+        run: &mut dyn FnMut(&str) -> bool,
+        kill: &mut dyn FnMut(u32),
+    ) -> Result<Vec<String>> {
+        let (held, actions) = self.with(|lane| {
+            let held: Vec<(String, Option<u32>)> = lane
+                .grants()
+                .iter()
+                .map(|g| (g.id.clone(), g.pid))
+                .collect();
+            (held, lane.halt())
+        })?;
+        let mut problems = Vec::new();
+        for (id, pid) in held {
+            match pid {
+                Some(pid) => kill(pid),
+                None => problems.push(format!(
+                    "'{id}' has no process id, so its job keeps the card until it exits"
+                )),
+            }
+        }
+        problems.extend(self.apply(&actions, run));
+        Ok(problems)
     }
 
     /// Join the line.
@@ -710,6 +761,73 @@ mod tests {
         let actions = gpu.tick(400, |_| true).unwrap();
         gpu.apply(&actions, &mut run);
         assert_eq!(*ran.borrow(), ["start-llm", "stop-llm", "start-llm"]);
+    }
+
+    #[test]
+    fn a_full_stop_kills_the_card_holder_and_unloads_the_server_at_once_then_the_line_resumes() {
+        let dir = tempfile::tempdir().unwrap();
+        ferryman_channel::licensing::use_machine_state_dir_per_thread(dir.path().join("machine"));
+        let gpu = gpu(
+            dir.path(),
+            "[gpu.tenants.llm]
+start = \"start-llm\"
+stop = \"stop-llm\"
+",
+        );
+        let ran = std::cell::RefCell::new(Vec::<String>::new());
+        let killed = std::cell::RefCell::new(Vec::<u32>::new());
+        let mut run = |c: &str| {
+            ran.borrow_mut().push(c.to_string());
+            true
+        };
+        let mut kill = |pid: u32| killed.borrow_mut().push(pid);
+        let alive = |_: u32| true;
+
+        let mut job = ask("job", "llm", 10);
+        job.pid = Some(777);
+        gpu.enqueue(&job, 100).unwrap();
+        gpu.step_at(100, alive, &mut run, &mut kill).unwrap();
+        assert!(gpu.snapshot(100).unwrap().0.iter().any(|r| r.holder));
+
+        // Pressed at 105. The same turn kills the holder, stops the server and takes the grant.
+        crate::fullstop::engage(105, "meeting", &[], &crate::fullstop::Os).unwrap();
+        let problems = gpu.step_at(105, alive, &mut run, &mut kill).unwrap();
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(*killed.borrow(), [777]);
+        assert_eq!(*ran.borrow(), ["start-llm", "stop-llm"]);
+        assert!(gpu.snapshot(105).unwrap().0.iter().all(|r| !r.holder));
+
+        // Nothing is granted while the stop holds, not even a new request.
+        gpu.enqueue(&ask("next", "llm", 10), 106).unwrap();
+        gpu.step_at(106, alive, &mut run, &mut kill).unwrap();
+        let rows = gpu.snapshot(106).unwrap().0;
+        assert!(rows.iter().all(|r| !r.holder) && rows.len() == 1);
+        assert_eq!(*ran.borrow(), ["start-llm", "stop-llm"]);
+
+        // Resumed: the waiting request gets the card and its server starts again.
+        crate::fullstop::end(&crate::fullstop::Os).unwrap();
+        gpu.step_at(107, alive, &mut run, &mut kill).unwrap();
+        assert!(gpu.snapshot(107).unwrap().0.iter().any(|r| r.holder));
+        assert_eq!(*ran.borrow(), ["start-llm", "stop-llm", "start-llm"]);
+    }
+
+    #[test]
+    fn a_full_stop_gives_the_card_back_by_itself_after_three_hours() {
+        let dir = tempfile::tempdir().unwrap();
+        ferryman_channel::licensing::use_machine_state_dir_per_thread(dir.path().join("machine"));
+        let gpu = gpu(dir.path(), "");
+        let mut run = |_: &str| true;
+        let mut kill = |_: u32| {};
+        let alive = |_: u32| true;
+        crate::fullstop::engage(0, "meeting", &[], &crate::fullstop::Os).unwrap();
+        gpu.enqueue(&ask("a", "x", 10), 1).unwrap();
+        gpu.step_at(crate::fullstop::LIMIT_SECS - 1, alive, &mut run, &mut kill)
+            .unwrap();
+        assert!(gpu.snapshot(1).unwrap().0.iter().all(|r| !r.holder));
+        // No resume was pressed; the limit alone lets the line move.
+        gpu.step_at(crate::fullstop::LIMIT_SECS, alive, &mut run, &mut kill)
+            .unwrap();
+        assert!(gpu.snapshot(1).unwrap().0.iter().any(|r| r.holder));
     }
 
     #[test]

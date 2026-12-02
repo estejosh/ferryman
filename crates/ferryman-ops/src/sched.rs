@@ -347,6 +347,16 @@ impl Lane {
         stopped
     }
 
+    /// Full stop: take every grant back and stop every tenant up. The queue is kept, so the
+    /// waiting requests are served once the stop ends.
+    pub fn halt(&mut self) -> Vec<TenantAction> {
+        self.grants.clear();
+        std::mem::take(&mut self.tenants)
+            .into_keys()
+            .map(TenantAction::Stop)
+            .collect()
+    }
+
     /// A tenant that could not be started is not up: the next request starts it again.
     pub fn forget_tenant(&mut self, name: &str) {
         self.tenants.remove(name);
@@ -560,6 +570,22 @@ mod tests {
         lane.schedule(0);
         lane.release("a", 1);
         assert!(lane.stop_idle_tenants(10_000).is_empty());
+    }
+
+    #[test]
+    fn a_full_stop_takes_every_grant_and_stops_every_tenant_and_keeps_the_queue() {
+        let mut lane = lane(2, 0);
+        lane.enqueue(Request {
+            tenant: Some("llm".into()),
+            ..req("a", 1, 0)
+        })
+        .unwrap();
+        lane.schedule(0);
+        lane.enqueue(req("b", 1, 1)).unwrap();
+        assert_eq!(lane.halt(), [TenantAction::Stop("llm".into())]);
+        assert!(lane.grants().is_empty());
+        assert_eq!(lane.tenants().count(), 0);
+        assert_eq!(lane.queued().len(), 1, "the waiting request stays in line");
     }
 
     #[test]

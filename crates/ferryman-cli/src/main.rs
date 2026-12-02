@@ -22,6 +22,7 @@ mod mcp_setup;
 mod notify;
 mod restart;
 mod route;
+mod sched;
 mod suggest;
 mod telegram;
 mod tgmap;
@@ -561,6 +562,12 @@ enum Command {
     Gpu {
         #[command(subcommand)]
         command: gpu::GpuCommand,
+    },
+    /// The full stop: one switch that stops this machine's heavy work for a meeting, for
+    /// three hours unless resumed. The tray's button does the same.
+    Sched {
+        #[command(subcommand)]
+        command: sched::SchedCommand,
     },
     /// Join requests from projects the fleet does not have yet: list them, accept one (it
     /// goes in line) or reject one with the reason and the fix. Undecided ones escalate.
@@ -5254,6 +5261,12 @@ async fn run(cli: Cli) -> Result<()> {
                 std::process::exit(code);
             }
         }
+        Command::Sched { command } => {
+            let code = sched::command(command)?;
+            if code != 0 {
+                std::process::exit(code);
+            }
+        }
         Command::Telegram {
             agent,
             comms,
@@ -9015,6 +9028,19 @@ async fn run_fleet(
             for problem in intake::sweep_and_notify(&dir, head, signer.as_ref()) {
                 report.warn(&problem);
             }
+        }
+        // A full stop that ran out its three hours ends here, whatever lanes this machine
+        // has, so its suspended jobs are continued without anyone pressing resume.
+        match ferryman_ops::fullstop::enforce(ferryman_ops::gpu::now(), &ferryman_ops::fullstop::Os)
+        {
+            Ok(Some((_, problems))) => {
+                report.info("a full stop reached its three-hour limit and ended");
+                for problem in problems {
+                    report.warn(&problem);
+                }
+            }
+            Ok(None) => {}
+            Err(error) => report.warn(&format!("full stop: {error:#}")),
         }
         // The gpu lane: stop idle tenant servers and take back grants whose holder is gone,
         // even when nobody is asking for the card.

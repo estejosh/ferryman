@@ -2485,7 +2485,7 @@ pub fn worker_alive(attachment: &Path, agent: &str) -> bool {
 
 /// Kill a lingering orphan process by pid, best effort. Only ever this machine's own
 /// children: a worker never judges another machine's processes.
-fn kill_pid(pid: u32) {
+pub(crate) fn kill_pid(pid: u32) {
     #[cfg(unix)]
     let _ = ferryman_channel::proc::command("kill")
         .arg(pid.to_string())
