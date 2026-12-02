@@ -28,7 +28,7 @@ use anyhow::{Context, Result, bail};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
-const REPO: &str = "estejosh/ferryman";
+use ferryman_channel::product::{RELEASE_API_URL, RELEASE_DOWNLOAD_URL};
 
 /// The release target this build is for.
 ///
@@ -64,9 +64,7 @@ pub async fn latest_release() -> Result<String> {
         .user_agent(concat!("ferry/", env!("CARGO_PKG_VERSION")))
         .timeout(std::time::Duration::from_secs(20))
         .build()?
-        .get(format!(
-            "https://api.github.com/repos/{REPO}/releases/latest"
-        ))
+        .get(RELEASE_API_URL)
         .send()
         .await
         .context("ask GitHub for the latest release")?;
@@ -164,7 +162,7 @@ async fn apply_inner(tag: &str, pinned: Option<&str>) -> Result<String> {
         )
     };
     let archive = archive_name(target);
-    let base = format!("https://github.com/{REPO}/releases/download/{tag}");
+    let base = format!("{RELEASE_DOWNLOAD_URL}/{tag}");
 
     let bytes = fetch(&format!("{base}/{archive}")).await?;
     let expected = if let Some(pinned) = pinned {

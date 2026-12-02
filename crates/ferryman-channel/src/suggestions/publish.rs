@@ -31,12 +31,7 @@ use super::inbox::{Inbox, InboxRef, LABELS};
 use super::invite::Invite;
 use super::record::{OFFER_FILE, Offer, TERMS_FILE};
 
-pub const INSTALL_URL: &str = "https://github.com/estejosh/ferryman";
-pub const RELEASES_URL: &str = "https://github.com/estejosh/ferryman/releases/latest";
-pub const INSTALL_SH: &str =
-    "curl -fsSL https://raw.githubusercontent.com/estejosh/ferryman/main/scripts/install.sh | sh";
-pub const INSTALL_PS1: &str =
-    "irm https://raw.githubusercontent.com/estejosh/ferryman/main/scripts/install.ps1 | iex";
+use crate::product::{INSTALL_PS1_URL, INSTALL_SH_URL, INSTALL_URL, RELEASES_URL};
 pub const BEGIN: &str = "<!-- ferryman-suggest:begin -->";
 pub const END: &str = "<!-- ferryman-suggest:end -->";
 
@@ -102,7 +97,7 @@ us, and {days} days to answer one.\n\
 ### Join in four steps\n\
 \n\
 1. **Install Ferryman.** You need only the `ferry` program, no Syncthing and no project of your \
-own: [download it]({RELEASES_URL}), or run `{INSTALL_SH}` (Windows: `{INSTALL_PS1}`), and ignore \
+own: [download it]({RELEASES_URL}), or run `curl -fsSL {INSTALL_SH_URL} | sh` (Windows: `irm {INSTALL_PS1_URL} | iex`), and ignore \
 whatever it offers about setting up a fleet. Check with `ferry --version`. Ferryman is \
 source-available.\n\
 2. **Join.** `ferry suggest join <invite>` with the invite below. It checks the owner's signature, \
@@ -208,7 +203,7 @@ after reading the full text that you showed them, and then ask them to run the c
 ## Steps\n\
 \n\
 1. **Check `ferry`.** Run `ferry --version`. If it is missing, and your human agrees to install \
-software, install it: macOS or Linux `{INSTALL_SH}`; Windows (PowerShell) `{INSTALL_PS1}`; or the \
+software, install it: macOS or Linux `curl -fsSL {INSTALL_SH_URL} | sh`; Windows (PowerShell) `irm {INSTALL_PS1_URL} | iex`; or the \
 releases page {RELEASES_URL}. Only the `ferry` program is needed: no Syncthing, no fleet, no \
 project.\n\
 2. **Credentials.** `ferry` posts as your human with their GitHub token: `GITHUB_TOKEN` in the \

@@ -328,7 +328,7 @@ pub fn create_for_identity(
     inviter_device_id: &str,
 ) -> Result<(Invite, String)> {
     if !is_safe_component(machine) {
-        bail!("the machine label must be a plain identifier, e.g. beastly");
+        bail!("the machine label must be a plain identifier, e.g. laptop");
     }
     let owner = identity.name().to_string();
     let roster = crate::read_agent_roster(&route.communications)?;

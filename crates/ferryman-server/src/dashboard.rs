@@ -2023,8 +2023,8 @@ async fn invite_teammate(
         "code": code,
         "expires_at": invite.expires_at.to_rfc3339(),
         "access_days": invite.access_days,
-        "windows": format!("irm https://raw.githubusercontent.com/estejosh/ferryman/main/scripts/join.ps1 | iex; ferry-join {code}"),
-        "unix": format!("curl -fsSL https://raw.githubusercontent.com/estejosh/ferryman/main/scripts/join.sh | sh -s -- {code}"),
+        "windows": format!("irm {} | iex; ferry-join {code}", ferryman_channel::product::JOIN_PS1_URL),
+        "unix": format!("curl -fsSL {} | sh -s -- {code}", ferryman_channel::product::JOIN_SH_URL),
         "grants_required": grants_flipped || route.requires_grants(),
     })))
 }

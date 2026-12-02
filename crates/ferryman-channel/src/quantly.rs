@@ -13,8 +13,9 @@ use crate::{AgentRoute, Message};
 
 /// Stable identity used by the Quantly Rust services on a Ferryman channel.
 pub const QUANTLY_AGENT: &str = "quantly";
-/// Stable identity of the Grouchly machine-side peer.
-pub const GROUCHLY_AGENT: &str = "grouchly";
+fn default_peer_agent() -> String {
+    "grouchly".to_owned()
+}
 /// The only protocol version accepted by this adapter.
 pub const QUANTLY_MESSAGE_FORMAT: &str = "quantly.ferryman/v1";
 
@@ -46,6 +47,7 @@ pub fn quantly_service() -> AgentRoute {
 /// A minimal, explicit configuration for the machine that runs Grouchly.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct GrouchlyPeerConfig {
+    #[serde(default = "default_peer_agent")]
     pub agent: String,
     pub role: String,
     pub capabilities: Vec<String>,
@@ -54,7 +56,7 @@ pub struct GrouchlyPeerConfig {
 impl Default for GrouchlyPeerConfig {
     fn default() -> Self {
         Self {
-            agent: GROUCHLY_AGENT.to_owned(),
+            agent: default_peer_agent(),
             role: "research-peer".to_owned(),
             capabilities: vec![
                 "quantly.research.receive".to_owned(),
@@ -185,6 +187,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn peer_agent_can_be_configured_or_defaulted() {
+        let default = GrouchlyPeerConfig::default();
+        let mut config = serde_json::to_value(&default).unwrap();
+        config.as_object_mut().unwrap().remove("agent");
+        assert_eq!(
+            serde_json::from_value::<GrouchlyPeerConfig>(config.clone())
+                .unwrap()
+                .agent,
+            "grouchly"
+        );
+        config["agent"] = json!("research-peer");
+        assert_eq!(
+            serde_json::from_value::<GrouchlyPeerConfig>(config)
+                .unwrap()
+                .agent_route()
+                .name,
+            "research-peer"
+        );
+    }
+
+    #[test]
     fn service_capabilities_are_paper_research_only() {
         let service = quantly_service();
         assert_eq!(service.name, QUANTLY_AGENT);
@@ -205,7 +228,13 @@ mod tests {
             json!({"symbol": "SPY", "side": "buy", "quantity": 1}),
         );
         let message = envelope
-            .into_message("quantly", QUANTLY_AGENT, GROUCHLY_AGENT, true, None)
+            .into_message(
+                "quantly",
+                QUANTLY_AGENT,
+                GrouchlyPeerConfig::default().agent,
+                true,
+                None,
+            )
             .expect("valid paper envelope");
         assert_eq!(
             message.payload_reference,
@@ -243,7 +272,13 @@ mod tests {
         );
         assert!(
             envelope
-                .into_message("quantly", QUANTLY_AGENT, GROUCHLY_AGENT, false, None)
+                .into_message(
+                    "quantly",
+                    QUANTLY_AGENT,
+                    GrouchlyPeerConfig::default().agent,
+                    false,
+                    None
+                )
                 .is_err()
         );
     }

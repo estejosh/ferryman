@@ -3001,8 +3001,9 @@ impl Agent {
             "ferry update".to_string()
         } else {
             format!(
-                "download ferry-{} from github.com/estejosh/ferryman/releases/latest",
-                crate::update::target_triple().unwrap_or("<your platform>")
+                "download ferry-{} from {}",
+                crate::update::target_triple().unwrap_or("<your platform>"),
+                ferryman_channel::product::RELEASES_URL.trim_start_matches("https://")
             )
         };
         Some(json!({

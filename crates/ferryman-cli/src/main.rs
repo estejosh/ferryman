@@ -2410,7 +2410,7 @@ enum InviteAction {
         /// --machine. Cannot be combined with --name, --agent or --roles.
         #[arg(long = "as-identity", value_parser = agent_name)]
         as_identity: Option<String>,
-        /// What to call the machine joining under --as-identity, e.g. beastly. The
+        /// What to call the machine joining under --as-identity, e.g. laptop. The
         /// name on the project becomes <identity>-<machine>.
         #[arg(long)]
         machine: Option<String>,
@@ -5220,12 +5220,13 @@ async fn run(cli: Cli) -> Result<()> {
             } else if !json {
                 println!(
                     "Nothing was sent. To help with soak testing, open an issue at\n  \
-                     https://github.com/estejosh/ferryman/issues/new/choose\n\
+                     {}\n\
                      and paste the report above, or email it to lafamiliahale@gmail.com.\n\
                      \n\
                      If you would rather it went straight to the maintainers, set\n  \
                      FERRYMAN_SOAK_URL=<url>\n\
-                     and run 'ferry soak --send'. There is no setting that sends on its own."
+                     and run 'ferry soak --send'. There is no setting that sends on its own.",
+                    ferryman_channel::product::ISSUES_URL
                 );
             }
         }
@@ -7600,8 +7601,8 @@ async fn team_command(command: TeamCommand) -> Result<()> {
                 }
                 let Some(machine) = machine else {
                     bail!(
-                        "say which machine this is for: --machine beastly (it joins as {})",
-                        invite::machine_name(&owner, "beastly")
+                        "say which machine this is for: --machine laptop (it joins as {})",
+                        invite::machine_name(&owner, "laptop")
                     );
                 };
                 let (invite, code) = invite::create_for_identity(
@@ -7682,11 +7683,13 @@ async fn team_command(command: TeamCommand) -> Result<()> {
             println!();
             println!("  Windows (PowerShell):");
             println!(
-                "    irm https://raw.githubusercontent.com/estejosh/ferryman/main/scripts/join.ps1 | iex; ferry-join {code}"
+                "    irm {} | iex; ferry-join {code}",
+                ferryman_channel::product::JOIN_PS1_URL
             );
             println!("  macOS / Linux:");
             println!(
-                "    curl -fsSL https://raw.githubusercontent.com/estejosh/ferryman/main/scripts/join.sh | sh -s -- {code}"
+                "    curl -fsSL {} | sh -s -- {code}",
+                ferryman_channel::product::JOIN_SH_URL
             );
             println!();
             println!("  Or, with ferry already installed:  ferry team invite accept {code}");

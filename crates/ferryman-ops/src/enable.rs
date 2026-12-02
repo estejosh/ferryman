@@ -183,16 +183,20 @@ fn ensure_attribution_file(workspace: &Path) -> Result<Option<PathBuf>> {
     }
     fs::write(
         &path,
-        "This project uses Ferryman (https://github.com/estejosh/ferryman),\n\
+        format!(
+            "This project uses Ferryman ({}),\n\
          licensed under the Ferryman Source-Available License.\n\
          \n\
          Ferryman coordinates the AI agents that work on this project. It is not part\n\
          of what this project ships, and it reads nothing here that you do not point it\n\
          at. This file is here because the licence asks any project using Ferryman to\n\
          say so - see section 6 of\n\
-         https://github.com/estejosh/ferryman/blob/main/LICENSE\n\
+         {}\n\
          \n\
          You may edit this file freely. Ferryman writes it once and never rewrites it.\n",
+            ferryman_channel::product::INSTALL_URL,
+            ferryman_channel::product::LICENSE_URL
+        ),
     )
     .with_context(|| format!("write {}", path.display()))?;
     Ok(Some(path))

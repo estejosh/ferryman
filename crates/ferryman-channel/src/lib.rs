@@ -67,6 +67,7 @@ pub mod owner;
 pub mod policy;
 pub mod portable_auth;
 pub mod proc;
+pub mod product;
 pub mod project_path;
 pub mod quantly;
 pub mod questions;
