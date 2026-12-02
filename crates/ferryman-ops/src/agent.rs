@@ -4000,7 +4000,7 @@ fn note_outage(config: &AgentConfig, held: &[String], report: &dyn Progress) {
                 lines.join("; ")
             ));
             let text = format!(
-                "No engine on {machine} can work, since {}: {}. Work held: {}. Top up the                  engine's credit or add another engine to this agent's agent.toml.",
+                "No engine on {machine} can work, since {}: {}. Work held: {}. Top up the engine's credit or add another engine to this agent's agent.toml.",
                 since.format("%a %H:%M UTC"),
                 lines.join("; "),
                 if held.is_empty() {
