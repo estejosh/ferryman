@@ -1166,34 +1166,80 @@ function agentAccess(a, team) {
   return `<span class="badge warn">waiting for the master</span>`;
 }
 
+/* Agents, for a person rather than an agent: one plain sentence first, then each AI
+   engine on its own line with what it is doing, then the people and agents that took part
+   lately. Old, test and demo names, and the technical columns, are folded away. */
+const ENGINE_NAMES = {
+  "claude-sonnet": "Claude Sonnet", "claude-haiku": "Claude Haiku", "codex": "Codex",
+  "deepseek-flash": "DeepSeek Flash", "deepseek-pro": "DeepSeek Pro",
+  "hone": "Hone (omniroute and NVIDIA)", "local": "Local model (qwen)", "hermes": "Hermes",
+};
+const OLD_NAMES = /^(throwaway|test|t\d|tester|oxe2e|p0demo|dashboard-preview|zz-|alice$|op$|scratchop$|owner$|operator$|orchestrator$|programmer$|opencoder$|openrouter)/;
+function localTime(iso) {
+  const d = new Date(iso);
+  return isNaN(d) ? "" : d.toLocaleString([], { weekday: "short", hour: "numeric", minute: "2-digit" });
+}
+function engineStatus(e, busy) {
+  if (e.trust && e.trust.demoted) return { tone: "bad", text: "Not allowed to write code: its work failed checks" };
+  if (e.state === "exhausted") return { tone: "bad", text: e.until ? `Out of credits until ${localTime(e.until)}` : "Out of credits" };
+  if (e.state === "down") return { tone: "bad", text: `Not answering${e.reason ? ": " + e.reason.split("\n")[0].slice(0, 80) : ""}` };
+  if (e.billing && e.billing.capped && e.billing.weekly_requests && e.billing.requests >= e.billing.weekly_requests)
+    return { tone: "bad", text: "Weekly limit used up" };
+  if (busy) return { tone: "warn", text: "Working" };
+  if (e.state === "up") return { tone: "good", text: "Ready, idle" };
+  return { tone: "", text: "Ready, not checked yet" };
+}
 pages.agents = async () => {
   let team = state.team;
   if (!team) { try { team = state.team = await api("/api/team"); } catch (_) { team = null; } }
-  const rows = state.roster.filter((a) => matches(`${a.name} ${a.role} ${a.engine}`));
+  let improve = null;
+  try { improve = await api("/api/improve" + (state.project ? `?project=${encodeURIComponent(state.project)}` : "")); } catch (_) { improve = null; }
+  // Newest inventory per machine: sync conflicts can leave older copies beside it.
+  const byMachine = {};
+  for (const w of (improve && improve.engines) || []) {
+    const m = w.machine || w.agent;
+    if (!byMachine[m] || String(w.updated_at) > String(byMachine[m].updated_at)) byMachine[m] = w;
+  }
+  const running = state.tasks.filter((t) => ["Claimed", "Stale"].includes(stateOf(t).word));
+  const holder = (t) => (stateOf(t).raw.match(/by: "?([\w.-]+)/) || [])[1] || "";
+  const engineRows = [];
+  for (const w of Object.values(byMachine)) {
+    const jobs = running.filter((t) => holder(t) === w.agent);
+    for (const e of (w.engines || [])) {
+      const st = engineStatus(e, false);
+      engineRows.push({ name: ENGINE_NAMES[e.name] || e.name, machine: w.machine, st, e });
+    }
+    if (jobs.length) engineRows.push({ name: `${w.machine}: ${jobs.length} job${jobs.length === 1 ? "" : "s"} running`, machine: w.machine,
+      st: { tone: "warn", text: jobs.map((t) => t.title || t.id).slice(0, 3).join("; ") }, e: null });
+  }
+  const blocked = engineRows.filter((r) => r.e && r.st.tone === "bad").length;
+  const ready = engineRows.filter((r) => r.e && r.st.tone === "good").length;
+  const summary = `${running.length} job${running.length === 1 ? "" : "s"} running, ${ready} engine${ready === 1 ? "" : "s"} ready` +
+    (blocked ? `, <b>${blocked} need${blocked === 1 ? "s" : ""} attention</b>` : "") + ".";
+  const recent = (a) => a.last_active && (Date.now() - new Date(a.last_active)) < 14 * 86400e3;
+  const people = state.roster.filter((a) => matches(`${a.name} ${a.role} ${a.engine}`));
+  const active = people.filter((a) => recent(a) && !OLD_NAMES.test(a.name));
+  const quiet = people.filter((a) => !recent(a) && !OLD_NAMES.test(a.name));
+  const old = people.filter((a) => OLD_NAMES.test(a.name));
+  const who = (a) => `
+    <details class="row" style="display:block;padding:10px 16px">
+      <summary style="cursor:pointer"><b>${esc(a.name)}</b> <span class="s" style="color:var(--dim)">${esc(a.role || "")}${a.last_active ? ", last seen " + esc(ago(a.last_active)) : ", never seen working"}</span></summary>
+      <div class="s" style="color:var(--dim);margin-top:6px">Level: ${esc(a.level || "member")}. Access: ${agentAccess(a, team)}. Runs: ${esc(a.runs ?? 0)}, accepted: ${esc(a.accepted ?? 0)}. ${a.key ? "Has a key." : "No key yet."}${a.engine ? " Runs " + esc(a.engine) + "." : ""}${a.not_served ? " " + esc(a.not_served) + "." : ""}</div>
+    </details>`;
   return `
     <div class="head">
-      <div><h1>Agents</h1><p>Who is taking part in this channel. A name is pinned to a key the first time the roster sees it.</p></div>
+      <div><h1>Agents</h1><p>${summary}</p></div>
     </div>
-    ${state.roster.some((a) => a.not_served) ? `<div class="panel"><h2>Not served</h2><p>Joined, but nothing is working this project for them.</p><ul>${
-      state.roster.filter((a) => a.not_served).map((a) => `<li><b>${esc(a.name)}</b>: ${esc(a.not_served)}</li>`).join("")}</ul></div>` : ""}
-    <div class="panel scroll">
-      <table class="grid">
-        <thead><tr><th>Agent</th><th>Role</th><th title="Signed by the project master: worker, member or orchestrator (ferry access set)">Level</th><th>Access</th><th>Engine</th><th>Runs</th><th>Accepted</th><th>Key</th><th>Last active</th></tr></thead>
-        <tbody>${rows.length ? rows.map((a) => `
-          <tr>
-            <td class="lead">${esc(a.name)}</td>
-            <td>${esc(a.role || "—")}</td>
-            <td><span class="badge ${a.level === "worker" ? "warn" : "good"}" title="${a.level_enforced ? "enforced" : "recorded only: this project's hand-ins sit inside its channel"}">${esc(a.level || "member")}</span></td>
-            <td>${agentAccess(a, team)}</td>
-            <td>${esc(a.engine || "—")}</td>
-            <td class="num">${esc(a.runs ?? 0)}</td>
-            <td class="num">${esc(a.accepted ?? 0)}</td>
-            <td>${a.key ? `<span class="badge good">keyed</span>` : `<span class="badge warn">no key yet</span>`}</td>
-            <td>${esc(a.last_active || "—")}</td>
-          </tr>`).join("") : `<tr><td colspan="9"><div class="empty">Nobody has joined yet.</div></td></tr>`}
-        </tbody>
-      </table>
-    </div>`;
+    <div class="tabs"><button aria-selected="true">AI engines</button></div>
+    <div class="panel" style="margin-bottom:22px">${engineRows.length ? engineRows.map((r) => `
+      <div class="row" style="display:flex;gap:12px;align-items:center;padding:10px 16px">
+        <div style="flex:1"><b>${esc(r.name)}</b>${r.e ? ` <span class="s" style="color:var(--dim)">on ${esc(r.machine)}</span>` : ""}</div>
+        <span class="badge ${r.st.tone}">${esc(r.st.text)}</span>
+      </div>`).join("") : `<div class="empty">No machine has said which AI engines it can run yet.</div>`}</div>
+    <div class="tabs"><button aria-selected="true">Active in the last two weeks (${active.length})</button></div>
+    <div class="panel" style="margin-bottom:22px">${active.length ? active.map(who).join("") : `<div class="empty">Nobody has worked here in the last two weeks.</div>`}</div>
+    ${quiet.length ? `<details class="panel" style="margin-bottom:12px;padding:10px 16px"><summary style="cursor:pointer">Quiet for more than two weeks (${quiet.length})</summary>${quiet.map(who).join("")}</details>` : ""}
+    ${old.length ? `<details class="panel" style="padding:10px 16px"><summary style="cursor:pointer">Old, test and demo names (${old.length})</summary>${old.map(who).join("")}</details>` : ""}`;
 };
 
 /* The access levels, in the order a person thinks about them rather than
