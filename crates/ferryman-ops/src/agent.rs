@@ -10445,9 +10445,18 @@ engine.coder.model = "big-coder"
         let pending = ferryman_channel::questions::pending(&route);
         let count = |prefix: &str| pending.iter().filter(|q| q.id.starts_with(prefix)).count();
         assert_eq!(count("order-stuck-"), 1);
-        // Every engine is cooling off, so the owner is also told once that none can work.
-        assert_eq!(count("engines-out-wisp-"), 1, "{pending:?}");
-        assert_eq!(pending.len(), 2);
+        // Every engine is cooling off, so the owner is also told once that none can work,
+        // by a notice in ferry notify's inbox rather than a question.
+        assert_eq!(pending.len(), 1, "{pending:?}");
+        let told =
+            ferryman_channel::notices::take_inbox(&ferryman_channel::notices::dir().unwrap()).0;
+        assert_eq!(
+            told.iter()
+                .filter(|n| n.text.starts_with("No engine"))
+                .count(),
+            1,
+            "{told:?}"
+        );
     }
 
     #[tokio::test]

@@ -3848,45 +3848,6 @@ pub fn no_engine_prefix(agent: &str) -> String {
     format!("engines-out-{}-", crate::canonical_agent_name(agent))
 }
 
-/// Tell the master no engine on this machine can take work: which engines and why, since
-/// when, what is held, and the fixes. `id` carries the time it is sent, so a notice that
-/// lasts is re-sent under a new id. Returns whether it was asked now.
-pub fn ask_no_engine(
-    route: &ProjectRoute,
-    identity: &AgentIdentity,
-    id: &str,
-    machine: &str,
-    engines: &[String],
-    since: DateTime<Utc>,
-    held: &[String],
-) -> Result<bool> {
-    crate::questions::ask(
-        route,
-        identity,
-        id,
-        crate::questions::POLICY,
-        &format!(
-            "No engine on {machine} can work, since {}.\n{}\n\nWork held: {}.\n\nFix it by \
-             topping up the engine's credit, adding another engine to this agent's \
-             agent.toml, or re-routing the work to another machine. \"{RETRY_NOW}\" lifts \
-             any cool-off and probes again; this is repeated daily while it lasts.",
-            since.format("%a %Y-%m-%d %H:%M UTC"),
-            engines
-                .iter()
-                .map(|line| format!("- {line}"))
-                .collect::<Vec<_>>()
-                .join("\n"),
-            if held.is_empty() {
-                "none right now".to_string()
-            } else {
-                held.join(", ")
-            },
-        ),
-        &[RETRY_NOW.to_string(), KEEP_WAITING.to_string()],
-        None,
-    )
-}
-
 /// Tell the master an engine is working again on a machine they were told had none.
 /// Returns whether it was asked now.
 pub fn ask_engines_back(
