@@ -485,10 +485,16 @@ function stateOf(task) {
 
 // A signature is the one thing on this page that must never be softened: a
 // result that does not verify is reported as such, not quietly styled as fine.
+// The server spells a check two ways: `sig()` sends "valid"/"unsigned", a few
+// endpoints send the Rust name ("Valid", "KeyChanged { .. }"). Compare without case,
+// or every valid record reads as unverified.
+const sigIs = (sig, word) => String(sig).toLowerCase() === word;
+const sigBad = (sig) => !!sig && !sigIs(sig, "valid");
+
 function sigBadge(sig) {
   if (!sig) return "";
-  const ok = sig === "Valid";
-  const tone = ok ? "good" : (sig === "Unsigned" ? "warn" : "bad");
+  const ok = sigIs(sig, "valid");
+  const tone = ok ? "good" : (sigIs(sig, "unsigned") ? "warn" : "bad");
   return `<span class="badge ${tone}">${esc(sig)}</span>`;
 }
 
@@ -998,7 +1004,7 @@ pages.home = async () => {
   const counts = tasks.reduce((acc, t) => {
     acc[stateOf(t).word] = (acc[stateOf(t).word] || 0) + 1; return acc;
   }, {});
-  const unverified = tasks.filter((t) => t.sig && t.sig !== "Valid").length;
+  const unverified = tasks.filter((t) => sigBad(t.sig)).length;
   const working = (counts.Claimed || 0);
   const waiting = (counts.AwaitingReview || 0) + (counts.ChangesRequested || 0);
   const open = (counts.Open || 0) + (counts.Offered || 0);
@@ -3229,7 +3235,7 @@ pages.chat = async () => {
         <div class="chat-list-scroll">
           ${list.length ? list.map((c) => `
             <button class="chat-pick${c.topic === chatTopic ? " on" : ""}" data-topic="${esc(c.topic)}">
-              <div class="n">${esc(c.topic)}${c.signature && c.signature !== "Valid" ? ` ${sigBadge(c.signature)}` : ""}</div>
+              <div class="n">${esc(c.topic)}${sigBad(c.signature) ? ` ${sigBadge(c.signature)}` : ""}</div>
               <div class="s">${esc((c.last && c.last.who) || "—")}: ${esc(gistOf((c.last && c.last.said) || ""))}</div>
             </button>`).join("")
             : `<div class="empty">No conversations yet.<br>Name one above.</div>`}
@@ -3242,7 +3248,7 @@ pages.chat = async () => {
             <div class="t">${esc(chatTopic)}</div>
             <div class="spacer" style="flex:1"></div>
             <span class="badge">${esc(String(thread.turns.length))} turn${thread.turns.length === 1 ? "" : "s"}</span>
-            ${thread.signature && thread.signature !== "Valid" ? sigBadge(thread.signature) : ""}
+            ${sigBad(thread.signature) ? sigBadge(thread.signature) : ""}
           </div>
           <div class="turns" id="turns">
             ${thread.turns.length
