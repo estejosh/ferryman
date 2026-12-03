@@ -40,7 +40,10 @@ fn load_projects() -> Vec<Project> {
         .filter_map(|entry| {
             let repo = entry.repo?;
             let route = ferryman_channel::route_for(&repo).ok()?;
-            Some(Project { id: entry.project_id, route })
+            Some(Project {
+                id: entry.project_id,
+                route,
+            })
         })
         .collect();
     out.sort_by(|a, b| a.id.cmp(&b.id));
@@ -50,14 +53,19 @@ fn load_projects() -> Vec<Project> {
 fn name_ok(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 64
-        && name.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+        && name
+            .chars()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
         && name.chars().next().is_some_and(|c| c.is_ascii_uppercase())
 }
 
 impl App {
     fn new() -> Self {
         let projects = load_projects();
-        let selected = projects.iter().position(|p| p.id == "ferryman").unwrap_or(0);
+        let selected = projects
+            .iter()
+            .position(|p| p.id == "ferryman")
+            .unwrap_or(0);
         let mut app = Self {
             projects,
             selected,
@@ -78,7 +86,9 @@ impl App {
         self.recipients.clear();
         self.saved.clear();
         self.saved_names.clear();
-        let Some(project) = self.projects.get(self.selected) else { return };
+        let Some(project) = self.projects.get(self.selected) else {
+            return;
+        };
         if let Ok(roster) = ferryman_channel::read_agent_roster(&project.route.communications) {
             for agent in roster.iter().filter(|a| a.encryption_key.is_some()) {
                 // The machines' own workers by default: they are what uses a key.
@@ -89,7 +99,12 @@ impl App {
         if let Ok(list) = ferryman_channel::secrets::list_secrets(&project.route) {
             for s in list {
                 self.saved_names.push(s.name.clone());
-                self.saved.push(format!("{}   (for {})   {}", s.name, s.recipients.join(", "), s.created_at));
+                self.saved.push(format!(
+                    "{}   (for {})   {}",
+                    s.name,
+                    s.recipients.join(", "),
+                    s.created_at
+                ));
             }
         }
     }
@@ -100,7 +115,13 @@ impl App {
             return;
         };
         // Forgiving: any case, spaces or dashes become the stored form (DEEPSEEK_API_KEY).
-        let name: String = self.name.trim().to_uppercase().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
+        let name: String = self
+            .name
+            .trim()
+            .to_uppercase()
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+            .collect();
         self.name = name.clone();
         if !name_ok(&name) {
             self.message = Some((false, "The name must be a label like DEEPSEEK_API_KEY (capitals, digits, _). Put the key itself in the box below, not here.".into()));
@@ -111,18 +132,31 @@ impl App {
             self.message = Some((false, "Paste the key in the Key box first.".into()));
             return;
         }
-        let to: Vec<String> = self.recipients.iter().filter(|(_, on)| *on).map(|(n, _)| n.clone()).collect();
+        let to: Vec<String> = self
+            .recipients
+            .iter()
+            .filter(|(_, on)| *on)
+            .map(|(n, _)| n.clone())
+            .collect();
         if to.is_empty() {
-            self.message = Some((false, "Tick at least one machine that may use this key.".into()));
+            self.message = Some((
+                false,
+                "Tick at least one machine that may use this key.".into(),
+            ));
             return;
         }
         // Never replace a key without saying so: a name that already exists is only replaced on a second Save.
-        if self.saved_names.iter().any(|n| n == &name) && self.confirm_replace.as_deref() != Some(name.as_str()) {
+        if self.saved_names.iter().any(|n| n == &name)
+            && self.confirm_replace.as_deref() != Some(name.as_str())
+        {
             self.confirm_replace = Some(name.clone());
-            self.message = Some((false, format!(
-                "{name} already exists in {}. Saving replaces it, and whatever uses it gets the new key. Click Save again to replace it, or change the name.",
-                project.id
-            )));
+            self.message = Some((
+                false,
+                format!(
+                    "{name} already exists in {}. Saving replaces it, and whatever uses it gets the new key. Click Save again to replace it, or change the name.",
+                    project.id
+                ),
+            ));
             return;
         }
         self.confirm_replace = None;
@@ -132,14 +166,20 @@ impl App {
                 ferryman_channel::AgentIdentity::load_existing(&me, &route.attachment)?
                     .ok_or_else(|| anyhow::anyhow!("this machine has no signing key for {me}"))
             })
-            .and_then(|signer| ferryman_channel::secrets::set_secret(route, &signer, &name, &value, &to));
+            .and_then(|signer| {
+                ferryman_channel::secrets::set_secret(route, &signer, &name, &value, &to)
+            });
         self.value.clear();
         match result {
             Ok(_) => {
-                self.message = Some((true, format!(
-                    "Saved. {name} is sealed for {} in {}. It reaches the other machines on its own.",
-                    to.join(", "), project.id
-                )));
+                self.message = Some((
+                    true,
+                    format!(
+                        "Saved. {name} is sealed for {} in {}. It reaches the other machines on its own.",
+                        to.join(", "),
+                        project.id
+                    ),
+                ));
                 self.reload();
             }
             Err(e) => {
@@ -223,5 +263,9 @@ fn main() -> eframe::Result<()> {
             .with_inner_size([560.0, 600.0]),
         ..Default::default()
     };
-    eframe::run_native("Ferryman Keys", options, Box::new(|_cc| Ok(Box::new(App::new()))))
+    eframe::run_native(
+        "Ferryman Keys",
+        options,
+        Box::new(|_cc| Ok(Box::new(App::new()))),
+    )
 }
