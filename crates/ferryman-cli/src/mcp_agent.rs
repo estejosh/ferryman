@@ -1184,6 +1184,18 @@ impl Agent {
         if !self.level().writes_channel() || self.paused(route).is_some() {
             return;
         }
+        // A live worker already put it to the master with a replacement named: one ask.
+        if ferryman_channel::questions::read(
+            route,
+            &format!(
+                "ask-new-lead-{}",
+                ferryman_channel::canonical_agent_name(name)
+            ),
+        )
+        .is_some()
+        {
+            return;
+        }
         let Ok(identity) = self.identity() else {
             return;
         };

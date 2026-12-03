@@ -1401,6 +1401,19 @@ async fn team(
             })
         })
         .collect();
+    // A lead that went silent, with the replacement named on the button.
+    let pending_lead: Vec<Value> = ferryman_channel::questions::pending(&live)
+        .into_iter()
+        .filter(|question| ferryman_channel::lead::is_lead_question(&question.id))
+        .map(|question| {
+            json!({
+                "id": question.id,
+                "text": question.text,
+                "options": question.options,
+                "asked_at": question.asked_at.to_rfc3339(),
+            })
+        })
+        .collect();
     Ok(Json(json!({
         "current": current.name(),
         "invites": invites,
@@ -1423,6 +1436,7 @@ async fn team(
         "agents": agents,
         "grants": grants,
         "pending_access": pending_access,
+        "pending_lead": pending_lead,
         // The projects a grant can name, so the page offers what exists rather than
         // asking a person to type an id correctly from memory.
         "projects": ferryman_channel::known::known()
@@ -1772,10 +1786,12 @@ async fn answer_question(
     let Some(question) = ferryman_channel::questions::read(&route, &id) else {
         return Err((StatusCode::NOT_FOUND, format!("there is no question {id}")));
     };
-    if question.kind != ferryman_channel::questions::ACCESS {
+    if question.kind != ferryman_channel::questions::ACCESS
+        && !ferryman_channel::lead::is_lead_question(&question.id)
+    {
         return Err((
             StatusCode::BAD_REQUEST,
-            "only questions about access are answered here".to_string(),
+            "only questions about access or the lead are answered here".to_string(),
         ));
     }
     let answer = body.answer.trim();
