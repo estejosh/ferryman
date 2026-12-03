@@ -396,6 +396,7 @@ pub fn router(state: DashboardState) -> Router {
         .route("/api/stats", get(stats))
         .route("/api/ledger", get(ledger))
         .route("/api/learnings", get(learnings))
+        .route("/api/roadmaps", get(roadmaps))
         .route("/api/roster", get(roster))
         .route("/api/fleet", get(fleet))
         .route("/api/release", get(release))
@@ -4525,6 +4526,24 @@ async fn learnings(
     Ok(Json(items))
 }
 
+/// GET /api/roadmaps — every project's roadmap and its score (none, compliant,
+/// flagship), as the nightly roadmap check wrote it to `<ferry root>/logs/roadmaps.json`
+/// (`X:\ferry\tools\roadmap\score.py`, directives Version 24). Read only: a roadmap is
+/// changed in its project's own `_project\ROADMAP.md`. Walled (law) projects arrive with
+/// their score and dates only, never their milestones.
+async fn roadmaps() -> Result<Json<Value>, DashboardError> {
+    let Some(root) = ferryman_channel::ferry::find_root() else {
+        return Ok(Json(json!({ "projects": [], "missing": "No ferry folder on this machine." })));
+    };
+    let path = root.path.join("logs").join("roadmaps.json");
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return Ok(Json(json!({ "projects": [], "missing": "The roadmap check has not run yet." })));
+    };
+    serde_json::from_str::<Value>(&text)
+        .map(Json)
+        .map_err(|error| internal(error.into()))
+}
+
 /// GET /api/roster — the machines in this project's roster, and the engine each
 /// most recently ran. Keeping "which machine" and "which model" as separate
 /// columns is the point: a machine runs an engine, they are not the same thing.
@@ -6120,6 +6139,7 @@ mod tests {
             "/api/stats",
             "/api/ledger",
             "/api/learnings",
+            "/api/roadmaps",
             "/api/roster",
             "/api/fleet",
             "/api/memory",

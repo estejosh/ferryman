@@ -401,6 +401,7 @@ textarea.notes:focus{border-color:var(--accent-dim)}
       <button data-page="contracts">Contracts</button>
       <button data-page="review">Needs review <span class="pill num" id="count-review">0</span></button>
       <button data-page="agents">Agents <span class="pill num" id="count-agents">0</span></button>
+      <button data-page="roadmaps">Roadmaps</button>
       <button data-page="release">Release</button>
       <button data-page="chat">Conversation</button>
       <button data-page="teammates">Teammates</button>
@@ -2385,6 +2386,42 @@ pages.learnings = async () => {
         <div class="r">${l.source ? `<span class="badge">${esc(l.source)}</span>` : ""}</div>
       </div>`).join("") : `<div class="empty">Nothing learned yet.</div>`}
     </div>`;
+};
+
+pages.roadmaps = async () => {
+  const d = await api("/api/roadmaps");
+  const items = d.projects || [];
+  if (!items.length) {
+    return `<div class="head"><div><h1>Roadmaps</h1><p>Every project's plan in one place.</p></div></div>
+      <div class="panel"><div class="empty">${esc(d.missing || "No roadmaps yet.")}</div></div>`;
+  }
+  const pol = d.policy || {};
+  const c = pol.compliant || {}, f = pol.flagship || {};
+  const s = d.summary || {};
+  const tone = { flagship: "accent", compliant: "good", none: "bad", archived: "" };
+  const word = { flagship: "Flagship", compliant: "Compliant", none: "Not compliant", archived: "Archived" };
+  const topics = [...new Set(items.map((x) => x.topic))];
+  const card = (x) => `
+      <div class="row">
+        <div>
+          <div class="t">${esc(x.project)}
+            <span class="badge ${tone[x.score] || ""}">${esc(word[x.score] || x.score)}</span>
+            ${x.draft ? `<span class="badge warn" title="Written by Ash from the project's records. Correct what is wrong, then remove the Status: draft line.">draft</span>` : ""}
+          </div>
+          ${x.walled ? `<div class="m">Walled client project: its milestones stay in its own folder.</div>` : `
+          ${x.goal ? `<div class="m">${esc(x.goal)}</div>` : ""}
+          ${(x.now || []).length ? `<div class="m"><b>Now:</b> ${esc(x.now.join("; "))}</div>` : ""}
+          ${(x.next || []).length ? `<details><summary class="m">Next ${x.next.length} milestones</summary><ol>${x.next.map((n) => `<li>${esc(n)}</li>`).join("")}</ol></details>` : ""}`}
+          ${(x.missing || []).length ? `<div class="m">${x.score === "none" ? "Missing" : "Short of the next level"}: ${esc(x.missing.join("; "))}</div>` : ""}
+        </div>
+        <div class="r">${x.updated ? `<span title="${esc(x.path || "")}">updated ${esc(x.updated)}</span>` : `<span class="badge bad">no roadmap</span>`}</div>
+      </div>`;
+  return `
+    <div class="head">
+      <div><h1>Roadmaps</h1><p>Every project's plan in one place. A project is <b>compliant</b> with ${esc(c.milestones_ahead)} or more milestones ahead, one in progress, and an update in the last ${esc(c.max_age_days)} days. A <b>flagship</b> has ${esc(f.milestones_ahead)} or more ahead, dates on the next ${esc(f.dated_ahead)}, a one-line vision and a weekly update, and gets first pick of agents and GPU time.</p>
+      <p>${esc(s.flagship || 0)} flagship, ${esc(s.compliant || 0)} compliant, ${esc(s.none || 0)} not compliant${s.archived ? `, ${esc(s.archived)} archived` : ""}. Checked ${esc(ago(d.generated))}. Projects whose roadmap is missing or older than ${esc((pol.refresh || {}).order_after_days)} days get a refresh order automatically.</p></div>
+    </div>
+    ${topics.map((t) => `<h2>${esc(t)}</h2><div class="panel">${items.filter((x) => x.topic === t).map(card).join("")}</div>`).join("")}`;
 };
 
 pages.engines = async () => {
