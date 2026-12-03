@@ -1787,6 +1787,23 @@ pages.teammates = async () => {
       <div><h1>Teammates</h1><p>People with an identity in this project. The master is whoever the channel says it is.</p></div>
     </div>
 
+    ${(d.pending_lead || []).length ? `
+    <div class="notice" style="margin-bottom:18px">
+      <div>
+        <b>A lead went silent.</b> Nobody plans or reviews this project's work until someone leads. The button makes the named agent the lead.
+        ${(d.pending_lead || []).map((q) => `
+        <div class="row" style="margin-top:10px;align-items:center;gap:12px;flex-wrap:wrap">
+          <div style="flex:1;min-width:240px;white-space:pre-line">${esc(q.text)}</div>
+          <div style="display:flex;gap:8px;align-items:center">
+            ${d.may_grant
+              ? (q.options || []).map((o, i) => `<button class="btn${i === 0 ? " primary" : ""}" data-access-answer="${esc(q.id)}" data-answer="${esc(o)}">${esc(o)}</button>`).join("")
+              : `<span class="s" style="color:var(--dim)">waiting for ${esc(d.master || "the master")}</span>`}
+            <span class="s" style="color:var(--dim)" data-access-msg="${esc(q.id)}"></span>
+          </div>
+        </div>`).join("")}
+      </div>
+    </div>` : ""}
+
     ${(d.pending_access || []).length ? `
     <div class="notice" style="margin-bottom:18px">
       <div>

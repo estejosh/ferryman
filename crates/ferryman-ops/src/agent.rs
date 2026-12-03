@@ -3616,6 +3616,15 @@ fn note_presence(
             "could not write this worker's presence: {error:#}"
         ));
     }
+    // A live worker keeps its own lead fresh, asks the master once when the lead has gone
+    // silent, and takes over when the master's answer names it.
+    if crate::governor::paused().is_none() {
+        match ferryman_channel::lead::tend(route, identity, chrono::Utc::now()) {
+            Ok(Some(did)) => report.info(&format!("lead: {did}")),
+            Ok(None) => {}
+            Err(error) => report.warn(&format!("lead: {error:#}")),
+        }
+    }
 }
 
 /// Probe the engines that are due, and publish what this worker can run. Nothing is
