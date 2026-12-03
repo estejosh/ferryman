@@ -15827,14 +15827,25 @@ mod tests {
         assert!(no_push);
 
         let hand_in = super::Cli::try_parse_from([
-            "ferry", "work", "hand-in", "--order", "t-api", "--base", "abc123",
-            "--agent", "ichabod-beastly-swarm",
+            "ferry",
+            "work",
+            "hand-in",
+            "--order",
+            "t-api",
+            "--base",
+            "abc123",
+            "--agent",
+            "ichabod-beastly-swarm",
         ])
         .unwrap();
         assert!(matches!(
             hand_in.command,
             super::Command::Work {
-                command: super::WorkCommand::HandIn { base: Some(_), agent: Some(_), .. }
+                command: super::WorkCommand::HandIn {
+                    base: Some(_),
+                    agent: Some(_),
+                    ..
+                }
             }
         ));
         assert!(

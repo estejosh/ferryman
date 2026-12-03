@@ -2621,14 +2621,10 @@ impl Agent {
 
     fn find(&self, args: &Value) -> Result<Reply> {
         let text = need(args, "text", "ferry_find")?;
-        let root = ferryman_channel::ferry::find_root()
-            .ok_or_else(|| anyhow!("no ferry root found"))?;
-        let out = ferryman_ops::find::search(
-            &root.path,
-            text,
-            8,
-            ferryman_ops::find::DEFAULT_BUDGET,
-        );
+        let root =
+            ferryman_channel::ferry::find_root().ok_or_else(|| anyhow!("no ferry root found"))?;
+        let out =
+            ferryman_ops::find::search(&root.path, text, 8, ferryman_ops::find::DEFAULT_BUDGET);
         let hits: Vec<Value> = out
             .hits
             .iter()

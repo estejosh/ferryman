@@ -5982,13 +5982,25 @@ mod tests {
     #[test]
     fn the_engine_policy_panel_lives_open_on_engines_and_teammates_only_links_to_it() {
         let engines = script_between("pages.engines = async", "pages.focus = async");
-        assert!(engines.contains("policyPanel(ep)"), "Engines lost the panel");
+        assert!(
+            engines.contains("policyPanel(ep)"),
+            "Engines lost the panel"
+        );
         let teammates = script_between("pages.teammates = async", "function wireTeammates");
-        assert!(!teammates.contains("policyPanel("), "Teammates still draws the panel");
-        assert!(teammates.contains("tm-to-engines"), "Teammates lost its link");
+        assert!(
+            !teammates.contains("policyPanel("),
+            "Teammates still draws the panel"
+        );
+        assert!(
+            teammates.contains("tm-to-engines"),
+            "Teammates lost its link"
+        );
         // The sign buttons are wired on every render, so the Engines page's copy works too.
         let render = script_between("async function render()", "$$(\"#nav-main");
-        assert!(render.contains("wirePolicy()"), "Engines' policy buttons are never wired");
+        assert!(
+            render.contains("wirePolicy()"),
+            "Engines' policy buttons are never wired"
+        );
         // The sign buttons sit after the closed Advanced fold, so they are never hidden.
         let panel = script_between("function policyPanel(ep)", "/* Two keys before");
         // Between the Advanced summary and the sign buttons there must be two closes: the
@@ -5996,16 +6008,24 @@ mod tests {
         let adv = panel.find("<summary>Advanced").expect("Advanced fold");
         for id in ["id=\"ep-save\"", "id=\"ep-accept\""] {
             let at = panel.find(id).unwrap_or_else(|| panic!("no {id}"));
-            assert!(at > adv && panel[adv..at].matches("</details>").count() == 2, "{id} sits inside the Advanced fold");
+            assert!(
+                at > adv && panel[adv..at].matches("</details>").count() == 2,
+                "{id} sits inside the Advanced fold"
+            );
         }
         // The one line in force comes before any detail.
-        assert!(panel.find("policyInForce(ep)").unwrap() < panel.find("<summary>Advanced").unwrap());
+        assert!(
+            panel.find("policyInForce(ep)").unwrap() < panel.find("<summary>Advanced").unwrap()
+        );
     }
 
     #[test]
     fn a_redraw_waits_while_a_press_on_the_page_is_under_way() {
         let busy = script_between("function pageIsBusy()", "async function boot");
-        assert!(busy.contains("pointerHeld"), "pageIsBusy ignores a press in progress");
+        assert!(
+            busy.contains("pointerHeld"),
+            "pageIsBusy ignores a press in progress"
+        );
         let main = script_between("let pointerHeld", "function pageIsBusy()");
         assert!(main.contains("\"pointerdown\"") && main.contains("\"pointerup\""));
     }
@@ -6056,24 +6076,38 @@ communications = \"{}\"
             project_id: "alpha".into(),
             workspace: ferry.join("repos").join("alpha"),
             attachment: ferry.join("repos").join("alpha").join(".ferryman"),
-            communications: ferry.join("repos").join("alpha").join(".ferryman").join("ferryman"),
+            communications: ferry
+                .join("repos")
+                .join("alpha")
+                .join(".ferryman")
+                .join("ferryman"),
             shared_remote: String::new(),
             git_remote: String::new(),
             git_visibility: String::new(),
             agents: Vec::new(),
         };
         let root = ferryman_channel::ferry::find_root_from(&comms);
-        assert!(root.is_some(), "the comms folder must lead back to the root");
+        assert!(
+            root.is_some(),
+            "the comms folder must lead back to the root"
+        );
         let listed = super::discover_projects_from(&route, Some(&comms), root).unwrap();
         let ids: Vec<&str> = listed
             .iter()
             .filter_map(|p| p["project_id"].as_str())
             .collect();
-        assert!(ids.contains(&"alpha") && ids.contains(&"beta"), "listed: {ids:?}");
+        assert!(
+            ids.contains(&"alpha") && ids.contains(&"beta"),
+            "listed: {ids:?}"
+        );
         // Picking beta must resolve to beta's own channel, not fall back to alpha: that is
         // what every page's `?project=` read goes through.
-        let picked = super::find_project_route_in(&route, "beta", ferryman_channel::ferry::find_root_from(&comms))
-            .expect("a listed project must resolve");
+        let picked = super::find_project_route_in(
+            &route,
+            "beta",
+            ferryman_channel::ferry::find_root_from(&comms),
+        )
+        .expect("a listed project must resolve");
         assert_eq!(picked.project_id, "beta");
         assert_eq!(picked.workspace, ferry.join("repos").join("beta"));
     }

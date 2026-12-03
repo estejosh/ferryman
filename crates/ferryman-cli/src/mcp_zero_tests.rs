@@ -219,7 +219,10 @@ fn a_trimmed_list_reply_says_how_many_it_left_out() {
     let reply = mcp_agent::Reply::new("many".to_string(), json!({ "orders": items }));
     let out = mcp_agent::finish(reply, "ferry_orders");
     let data = &out["structuredContent"];
-    assert_eq!(data["orders"].as_array().unwrap().len(), mcp_agent::MAX_ITEMS);
+    assert_eq!(
+        data["orders"].as_array().unwrap().len(),
+        mcp_agent::MAX_ITEMS
+    );
     assert_eq!(data["truncated"], true);
     assert_eq!(data["left_out"], 25 - mcp_agent::MAX_ITEMS);
 }

@@ -182,7 +182,9 @@ async fn a_project_another_machine_made_is_served_by_the_running_worker_on_the_n
         .collect();
     assert_eq!(served, vec!["snifrig"], "said: {:?}", said.0.borrow());
     assert_eq!(locks.len(), 1);
-    assert!(said.has(&format!("snifrig arrived from {FAR_MACHINE}: filed, cloning")));
+    assert!(said.has(&format!(
+        "snifrig arrived from {FAR_MACHINE}: filed, cloning"
+    )));
     assert!(said.has("now serving snifrig"));
     let entry = g.read().projects.into_iter().next().unwrap();
     assert_eq!(entry.repo, Some(g.managed_clone_of("snifrig")));

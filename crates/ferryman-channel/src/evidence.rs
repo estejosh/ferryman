@@ -925,8 +925,13 @@ pub fn claimed_hashes(answer: &str) -> Vec<String> {
             i.and_then(|i| bytes.get(i)).is_some_and(|b| match b {
                 b'-' | b'_' | b'/' | b'\\' => true,
                 b'.' => {
-                    let n = if dir < 0 { start.checked_sub(2) } else { Some(end + 1) };
-                    n.and_then(|n| bytes.get(n)).is_some_and(u8::is_ascii_alphanumeric)
+                    let n = if dir < 0 {
+                        start.checked_sub(2)
+                    } else {
+                        Some(end + 1)
+                    };
+                    n.and_then(|n| bytes.get(n))
+                        .is_some_and(u8::is_ascii_alphanumeric)
                 }
                 _ => false,
             })
@@ -1653,7 +1658,10 @@ mod tests {
             "names, versions and paths are not hashes"
         );
         assert_eq!(claimed_hashes("Fixed in commit 4f2a9c1e."), ["4f2a9c1e"]);
-        assert_eq!(claimed_hashes("commit (4f2a9c1e), then `0deadbee7`"), ["4f2a9c1e", "0deadbee7"]);
+        assert_eq!(
+            claimed_hashes("commit (4f2a9c1e), then `0deadbee7`"),
+            ["4f2a9c1e", "0deadbee7"]
+        );
     }
 
     /// The real result that started this: ichabod on grouchly, 12 seconds after the
