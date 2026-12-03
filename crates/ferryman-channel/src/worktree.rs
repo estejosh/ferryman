@@ -622,6 +622,36 @@ pub fn push_branch(repo: &Path, remote: &str, branch: &str) -> Result<()> {
     Ok(())
 }
 
+fn registered_worktree(repo: &Path, branch: &str) -> Result<Option<PathBuf>> {
+    plain_argument(branch, "the branch")?;
+    let output = crate::proc::command("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["worktree", "list", "--porcelain", "-z"])
+        .output()
+        .context("git worktree list")?;
+    if !output.status.success() {
+        bail!("git worktree list failed");
+    }
+    let listing = std::str::from_utf8(&output.stdout).context("non-UTF-8 worktree listing")?;
+    let wanted = format!("branch refs/heads/{branch}");
+    for record in listing.split("\0\0") {
+        let mut fields = record.split('\0');
+        let Some(path) = fields.next().and_then(|s| s.strip_prefix("worktree ")) else {
+            continue;
+        };
+        if fields.any(|field| field == wanted) {
+            let path = PathBuf::from(path);
+            // A registered checkout whose folder is already gone cannot be the repo itself.
+            if path.canonicalize().ok() == Some(repo.canonicalize()?) {
+                bail!("refusing to remove the repository's own checkout");
+            }
+            return Ok(Some(path));
+        }
+    }
+    Ok(None)
+}
+
 /// Tear a worktree down: remove the checkout and delete the branch. Idempotent
 /// - tearing down a worktree that is already gone is not an error.
 ///
@@ -629,9 +659,7 @@ pub fn push_branch(repo: &Path, remote: &str, branch: &str) -> Result<()> {
 /// and wrong as an automatic step after a task; see [`retire_worktree`].
 pub fn remove_worktree(repo: &Path, branch: &str) -> Result<()> {
     let repo_dir = repo.to_str().context("repo path is not valid UTF-8")?;
-    let parent = repo.parent().context("repo has no parent")?;
-    let dir = parent.join(branch);
-    if dir.exists() {
+    if let Some(dir) = registered_worktree(repo, branch)? {
         let status = crate::proc::command("git")
             .args([
                 "-C",
@@ -671,9 +699,7 @@ pub fn remove_worktree(repo: &Path, branch: &str) -> Result<()> {
 /// goes only when it holds nothing that was not already reachable from `base`.
 pub fn retire_worktree(repo: &Path, branch: &str, base: &str) -> Result<bool> {
     let repo_dir = repo.to_str().context("repo path is not valid UTF-8")?;
-    let parent = repo.parent().context("repo has no parent")?;
-    let dir = parent.join(branch);
-    if dir.exists() {
+    if let Some(dir) = registered_worktree(repo, branch)? {
         let status = crate::proc::command("git")
             .args([
                 "-C",
@@ -785,6 +811,14 @@ mod tests {
         full.extend_from_slice(args);
         let status = crate::proc::command("git").args(&full).status().unwrap();
         assert!(status.success(), "git {args:?} failed");
+    }
+
+    #[test]
+    fn cleanup_refuses_the_repositories_own_checkout() {
+        let repo = temp_repo();
+        run_git(&repo, &["branch", "-M", "main"]);
+        assert!(remove_worktree(&repo, "main").is_err());
+        assert!(repo.join("f.txt").exists());
     }
 
     /// The bug in the flesh. A checkout parked on some other branch used to hand
