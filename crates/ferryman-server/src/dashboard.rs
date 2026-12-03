@@ -5868,6 +5868,16 @@ fn state_value(state: &TaskState) -> Value {
 
 #[cfg(test)]
 mod tests {
+    /// `sig()` sends lowercase; the page once compared with "Valid" and flagged every
+    /// valid record (353 of them) as unverified. The page must compare through `sigIs`.
+    #[test]
+    fn the_page_never_compares_a_signature_with_case() {
+        assert_eq!(super::sig(&super::SignatureCheck::Valid), "valid");
+        for bad in ["=== \"Valid\"", "!== \"Valid\"", "=== \"Unsigned\""] {
+            assert!(!super::DASHBOARD_HTML.contains(bad), "page compares {bad}");
+        }
+    }
+
     #[test]
     fn the_status_json_carries_the_lanes_alerts_and_is_empty_without_any() {
         let none = super::lane_alerts_value(None);
