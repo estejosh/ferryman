@@ -3617,13 +3617,12 @@ fn note_presence(
         ));
     }
     // A live worker keeps its own lead fresh, asks the master once when the lead has gone
-    // silent, and takes over when the master's answer names it.
-    if crate::governor::paused().is_none() {
-        match ferryman_channel::lead::tend(route, identity, chrono::Utc::now()) {
-            Ok(Some(did)) => report.info(&format!("lead: {did}")),
-            Ok(None) => {}
-            Err(error) => report.warn(&format!("lead: {error:#}")),
-        }
+    // silent, and takes over when the master's answer names it. Paused or not: a pause
+    // stops new claims, never the lead. No model is involved, so no engine is needed.
+    match ferryman_channel::lead::tend(route, identity, chrono::Utc::now()) {
+        Ok(Some(did)) => report.info(&format!("lead: {did}")),
+        Ok(None) => {}
+        Err(error) => report.warn(&format!("lead: {error:#}")),
     }
 }
 

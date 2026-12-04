@@ -15379,10 +15379,8 @@ fn keep_leads_while_busy(routes: Vec<(ferryman_channel::ProjectRoute, String)>) 
     LEAD_KEEPER.call_once(|| {
         std::thread::spawn(|| {
             loop {
+                // Paused or not: a pause stops new claims, never the lead.
                 std::thread::sleep(std::time::Duration::from_secs(120));
-                if ferryman_ops::governor::paused().is_some() {
-                    continue;
-                }
                 let routes = LEAD_ROUTES
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
