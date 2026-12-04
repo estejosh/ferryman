@@ -2008,6 +2008,24 @@ thread_local! {
     static ROOT_SEARCH_ISOLATED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+thread_local! {
+    /// A root this thread has named outright, ahead of everything else.
+    static ROOT_FOR_THIS_THREAD: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Say that this thread's ferry root is `root`, whatever the environment, the working
+/// directory or the machine's pointer say.
+///
+/// For tests. The working directory is the whole process's, so a test that moves into a
+/// root to have it found interrupts every test running beside it. Naming the root here is
+/// per-thread, cannot leak into a neighbour, and lets a test drive the shape a worker runs
+/// in: seated in one project, building another that lives outside the root.
+#[cfg(test)]
+pub(crate) fn use_root_for_this_thread(root: Option<PathBuf>) {
+    ROOT_FOR_THIS_THREAD.with(|named| *named.borrow_mut() = root);
+}
+
 /// Make [`find_root`] on this thread ignore `FERRYMAN_ROOT` and the working directory, and
 /// follow only the machine's pointer - which a test keeps in its own state directory.
 ///
@@ -2031,6 +2049,9 @@ pub fn find_root() -> Option<Root> {
     // `isolate_root_search_for_this_thread` themselves, as they do for the machine state.
     #[cfg(test)]
     isolate_root_search_for_this_thread();
+    if let Some(named) = ROOT_FOR_THIS_THREAD.with(|named| named.borrow().clone()) {
+        return looks_like_root(&named).then_some(Root { path: named });
+    }
     let isolated = ROOT_SEARCH_ISOLATED.with(std::cell::Cell::get);
     if !isolated
         && let Ok(explicit) = std::env::var("FERRYMAN_ROOT")
@@ -2792,6 +2813,31 @@ mod tests {
 
         // And outside one, nothing is invented.
         assert!(find_root_from(dir.path()).is_none());
+    }
+
+    /// A root named for the thread wins over the pointer, and is read only when it still is
+    /// one. It says nothing about the surrounding machine, whose own root may well enclose
+    /// the temp folder a test lives in - hence no assertion about finding nothing.
+    #[test]
+    fn a_root_named_for_this_thread_is_the_one_find_root_answers() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::licensing::use_machine_state_dir_per_thread(dir.path().join("state"));
+
+        let named = root(dir.path());
+        use_root_for_this_thread(Some(named.path.clone()));
+        assert_eq!(
+            find_root().map(|found| found.path),
+            Some(named.path.clone())
+        );
+
+        // A name that is not a root at all is not handed back; nothing is invented.
+        use_root_for_this_thread(Some(dir.path().join("nowhere")));
+        assert!(
+            find_root().is_none_or(|found| found.path != dir.path().join("nowhere")),
+            "a path that is not a root is not answered as one"
+        );
+
+        use_root_for_this_thread(None);
     }
 
     /// Off until the master says on; the master's word travels with the channel; nobody

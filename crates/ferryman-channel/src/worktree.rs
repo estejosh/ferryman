@@ -963,6 +963,111 @@ mod tests {
         let _ = fs::remove_dir_all(&repo);
     }
 
+    /// Build output belongs to the checkout it was built in, and goes when the checkout
+    /// goes. `git worktree remove --force` left it behind, so thirteen finished worktrees
+    /// under `~/ferry/work` were still holding 13GB of `target/` - and every sweep that
+    /// found it had to decide, again, whether it was somebody's work.
+    ///
+    /// The other half is the leak that made it 13GB of them: a worktree made under the ferry
+    /// root's `work/` while teardown looked beside the repo, so it never found the checkout
+    /// at all. This test drives exactly that shape - repo nested one level deeper, teardown
+    /// called with the repo's own path - so a teardown that stops looking in `work/` fails.
+    #[test]
+    fn retiring_a_worktree_takes_its_build_output_with_it() {
+        // Somewhere no root encloses. `TMPDIR` cannot be assumed: under `ferry work` it is
+        // `<root>/tmp/runtime`, inside the very root this test is stepping around, and
+        // `find_root_from` would walk up into the developer's real root and use its `work/`.
+        let outside_any_root = std::env::temp_dir()
+            .ancestors()
+            .find(|dir| crate::ferry::find_root_from(dir).is_none())
+            .map(std::path::Path::to_path_buf);
+        let base = outside_any_root
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .unwrap_or_else(std::env::temp_dir)
+            .join(format!(
+                "ferryman-worktree-far-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+        // A root the repo does not sit inside, which `worktree_dir` discovers the same way
+        // teardown does - the shape a worker runs in: seated in one project, building another.
+        let root = crate::ferry::Root::create_with_layout(&base.join("ferry"), 1).unwrap();
+        crate::ferry::use_root_for_this_thread(Some(root.path.clone()));
+        let repo = base.join("nested").join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let git = |args: &[&str]| {
+            assert!(
+                crate::proc::command("git")
+                    .args(args)
+                    .status()
+                    .unwrap()
+                    .success(),
+                "git {args:?}"
+            );
+        };
+        git(&["-C", repo.to_str().unwrap(), "init", "-q", "--template="]);
+        git(&[
+            "-C",
+            repo.to_str().unwrap(),
+            "config",
+            "user.email",
+            "t@example.com",
+        ]);
+        git(&["-C", repo.to_str().unwrap(), "config", "user.name", "t"]);
+        fs::write(repo.join("f.txt"), "kept").unwrap();
+        git(&["-C", repo.to_str().unwrap(), "add", "-A"]);
+        git(&["-C", repo.to_str().unwrap(), "commit", "-q", "-m", "init"]);
+
+        // The repo is not inside the root, so its worktree can only come from the root, which
+        // is the shape a worker runs in: seated in one project, building another.
+        let (dir, branch) = create_worktree(&repo, "ENG-3", "nebra").unwrap();
+        assert!(
+            dir.starts_with(&root.path) && !dir.starts_with(repo.parent().unwrap()),
+            "the worktree is Ferryman's scratch, not a sibling of the user's repo: {}",
+            dir.display()
+        );
+
+        let base_commit = worktree_head(&repo, &branch).unwrap();
+        fs::write(dir.join(".gitignore"), "target/\nnode_modules/\n").unwrap();
+        // Ignored build output, exactly as a real order leaves it: untracked and hidden from
+        // git by `.gitignore`, so it is nobody's review and nobody's work.
+        for build in BUILD_OUTPUT {
+            let nested = dir.join(build).join("debug").join("deps");
+            fs::create_dir_all(&nested).unwrap();
+            fs::write(nested.join("artifact.o"), vec![0u8; 4096]).unwrap();
+        }
+        let tip = commit_all(&dir, "nebra", "ENG-3: ignore build output").unwrap();
+        let tip = tip.expect("the ignore file is new work");
+
+        assert!(
+            retire_worktree(&repo, &branch, &base_commit).unwrap(),
+            "a branch with commits on it is kept"
+        );
+
+        assert!(
+            !dir.exists(),
+            "teardown found the checkout it created and removed it: {}",
+            dir.display()
+        );
+        for build in BUILD_OUTPUT {
+            assert!(
+                !dir.join(build).exists(),
+                "{build}/ must not outlive the checkout"
+            );
+        }
+        assert_eq!(
+            worktree_head(&repo, &branch).unwrap(),
+            tip,
+            "the commit is still there; only the scratch is gone"
+        );
+        // A test thread is reused, so the named root must not outlive the test that named it.
+        crate::ferry::use_root_for_this_thread(None);
+        let _ = fs::remove_dir_all(&base);
+    }
+
     #[test]
     fn a_task_that_changed_nothing_leaves_no_branch_behind() {
         // The other half: an agent asked a question and wrote no files should not
