@@ -63,7 +63,8 @@ RUNNING = threading.Event()
 # Cerberus (steward.ferryvps) has no queue: it acts on a steward request Josh taps, so it is never a
 # routing target; ferryvps file deploys go to Ichabod, because beastly is the machine with SSH there.
 ROUTABLE = {"Crane": "ichabod-grouchly-swarm", "Ichabod": "ichabod-beastly-swarm"}
-DEADLINE_MIN = 15                              # each escalation step, in minutes
+DEADLINE_MIN = 15
+GROUCHLY_WORDS = ("grouchly", "n8n", "heltec", "flash", "usb", "radio", "mesh", "sensecap")                              # each escalation step, in minutes
 REQUESTS = ("ask", "route")
 
 # The projects Charon leads: its heartbeat is taken in each, so ferry_primary shows it alive there.
@@ -571,7 +572,7 @@ def ended(ch, tid):
 def deadlines():
     """The watchdog (n8n, every 5 minutes; does not need the service up). A request open
     DEADLINE_MIN minutes goes to the lead (a forced pass now), twice that to the general (a stronger
-    model that may not leave it), three times that to a model-free end: routed to Crane."""
+    model that may not leave it), three times that to a model-free end: routed to Crane (grouchly work) or Ichabod."""
     if (HOME / "stop").exists():
         return {"ran": False, "why": "stopped"}
     with exclusive():
@@ -597,9 +598,12 @@ def deadlines():
                 steps[key] = step
         steps_path.write_text(json.dumps(steps))
         for kind, ch, tid, title, last in due[3]:
-            lines.append(route(ch, tid, "Crane", order_text(ch, tid) or title,
-                               f"no decision within {3 * DEADLINE_MIN} minutes, so it goes to the generalist worker; "
-                               "Crane does it or refuses it with the reason. If it is tier 2 or 3 (hardware, root on devices, "
+            text = order_text(ch, tid) or title
+            # ponytail: keyword split; grouchly's own hardware and services go to Crane, the rest is head work.
+            to = "Crane" if any(w in text.lower() for w in GROUCHLY_WORDS) else "Ichabod"
+            lines.append(route(ch, tid, to, text,
+                               f"no decision within {3 * DEADLINE_MIN} minutes, so it goes to {to} without a model; "
+                               f"{to} does it or refuses it with the reason. If it is tier 2 or 3 (hardware, root on devices, "
                                "spend, outside messages, data with no backup, lockout risk), refuse it saying so: "
                                "Charon then puts it to Josh as one tap"))
         rows, lim = ledger(), limits()
