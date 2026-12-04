@@ -61,6 +61,26 @@ pub fn silent_holder(route: &ProjectRoute, now: DateTime<Utc>) -> Option<marvin:
     (holder.has_gone_quiet(now) && !live(route, &holder.agent, now)).then_some(holder)
 }
 
+/// Refresh our own holding when it is due, and nothing else: no question, no takeover.
+/// Safe to call from a timer while the pass is busy running orders, which is when a lead
+/// used to go silent (a pass that runs three orders for an hour never reached `tend`).
+pub fn keep_own(
+    route: &ProjectRoute,
+    identity: &AgentIdentity,
+    now: DateTime<Utc>,
+) -> Result<bool> {
+    let Some(holder) = marvin::current_holder(route)? else {
+        return Ok(false);
+    };
+    if canonical_agent_name(&holder.agent) != canonical_agent_name(identity.name())
+        || now.signed_duration_since(holder.touched_at) < Duration::minutes(TOUCH_EVERY_MINUTES)
+    {
+        return Ok(false);
+    }
+    marvin::take(route, identity, &holder.note, false)?;
+    Ok(true)
+}
+
 /// Called on every pass by a live agent. Does at most one of: refresh our own holding,
 /// take over because the master chose us, or ask the master to choose. Returns what it
 /// did, for the log; errors are left to the caller to treat as best effort.
@@ -74,9 +94,7 @@ pub fn tend(
         return Ok(None);
     };
     if canonical_agent_name(&holder.agent) == me {
-        if now.signed_duration_since(holder.touched_at) >= Duration::minutes(TOUCH_EVERY_MINUTES) {
-            marvin::take(route, identity, &holder.note, false)?;
-        }
+        keep_own(route, identity, now)?;
         return Ok(None);
     }
     let Some(silent) = silent_holder(route, now) else {
@@ -208,6 +226,20 @@ mod tests {
             marvin::current_holder(&route).unwrap().unwrap().agent,
             "crane"
         );
+    }
+
+    /// The keeper refreshes only its own holding, and only once it is due.
+    #[test]
+    fn keep_own_refreshes_only_its_own_due_holding() {
+        let dir = tempfile::tempdir().unwrap();
+        let lead = person("lead", 1);
+        let other = person("other", 2);
+        let route = route(dir.path(), &[&lead, &other]);
+        marvin::take(&route, &lead, "", false).unwrap();
+        assert!(!keep_own(&route, &lead, Utc::now()).unwrap(), "fresh: not due");
+        let later = Utc::now() + Duration::minutes(TOUCH_EVERY_MINUTES + 1);
+        assert!(!keep_own(&route, &other, later).unwrap(), "not other's to touch");
+        assert!(keep_own(&route, &lead, later).unwrap(), "due: refreshed");
     }
 
     #[test]
