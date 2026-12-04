@@ -251,6 +251,8 @@ def waiting():
                 o = json.loads((tp / "order.json").read_text(encoding="utf-8-sig"))
             except Exception:
                 continue
+            if o.get("assigned_to") and not handed_in:
+                continue                        # a direct order sits in its agent's line; not a request
             title = ((o.get("payload") or {}).get("task") or "").strip().splitlines()
             title = title[0].lstrip("# ").strip() if title else tid
             low = title.lower()

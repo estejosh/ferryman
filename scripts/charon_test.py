@@ -29,7 +29,7 @@ def fake_ferry(*args, ch=None):
         to = args[args.index("--to") + 1]
         (TASKS / new).mkdir(parents=True, exist_ok=True)
         (TASKS / new / "order.json").write_text(json.dumps(
-            {"id": new, "assigned_to": to, "created_at": "2026-12-04T16:00:00.123456789Z", "payload": {"task": "x"}}))
+            {"id": new, "assigned_to": to, "created_at": "2026-12-04T16:00:00.123456789Z", "payload": {"task": "ask: routed copy"}}))
     if args[:2] == ("channel", "submit"):
         (TASKS / args[2] / "result.charon.001.json").write_text("{}")
     return True, "ok"
@@ -61,6 +61,7 @@ assert "routed to Crane (r1-r, #1)" in out, out
 result = next(c for c in calls if c[:2] == ("channel", "submit"))
 assert "number 1 in its line" in result[result.index("--result") + 1]
 assert charon.ended(CH, "r1") and not any(i[2] == "r1" for i in charon.waiting())
+assert not any(i[2] == "r1-r" for i in charon.waiting()), "a routed order is not a request again"
 
 # A route to an agent with no queue is refused and left for the deadline, never "left" quietly.
 request("r2", "ask: [hone] deploy via Cerberus")
