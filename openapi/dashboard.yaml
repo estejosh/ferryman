@@ -1073,3 +1073,8 @@ paths:
       summary: Most recent learning records, newest first
       responses:
         '200': {description: learning records}
+  /api/roadmaps:
+    get:
+      summary: Every project's roadmap and its score (none, compliant, flagship), from the nightly roadmap check; walled projects carry score and dates only
+      responses:
+        '200': {description: roadmap scores}

@@ -401,6 +401,7 @@ textarea.notes:focus{border-color:var(--accent-dim)}
       <button data-page="contracts">Contracts</button>
       <button data-page="review">Needs review <span class="pill num" id="count-review">0</span></button>
       <button data-page="agents">Agents <span class="pill num" id="count-agents">0</span></button>
+      <button data-page="roadmaps">Roadmaps</button>
       <button data-page="release">Release</button>
       <button data-page="chat">Conversation</button>
       <button data-page="teammates">Teammates</button>
@@ -1014,6 +1015,7 @@ pages.home = async () => {
     <div class="head">
       <div><h1>Home</h1><p>What the fleet is doing right now, read from the channel.</p></div>
     </div>
+    ${await approvalsPanel()}
     ${unverified ? `<div class="notice"><b>Attention</b><div>${unverified}
       ${unverified === 1 ? "record does" : "records do"} not carry a valid signature.
       Anything unverifiable is shown as it is, never treated as fine.</div></div>` : ""}
@@ -1133,12 +1135,35 @@ pages.review = async () => {
   const rows = state.tasks.filter((t) => ["AwaitingReview", "ChangesRequested"].includes(stateOf(t).word));
   return `
     <div class="head">
-      <div><h1>Needs review</h1><p>Results waiting on a verdict. Accepting lands the work; sending it back returns it to the same holder with your notes.</p></div>
+      <div><h1>Needs review</h1><p>Everything waiting on you, in every project: requests to approve, then finished work to check.</p></div>
     </div>
+    ${await approvalsPanel()}
+    <div class="tabs"><button aria-selected="true">Finished work to check${rows.length ? ` (${rows.length})` : ""}</button></div>
+    <div class="s" style="color:var(--dim);margin:0 0 8px">Accepting lands the work; sending it back returns it to the same agent with your notes.</div>
     <div class="panel">${
       rows.length ? rows.map(taskRow).join("")
-      : `<div class="empty">Nothing is waiting on you.</div>`}</div>`;
+      : `<div class="empty">No finished work is waiting to be checked in this project.</div>`}</div>`;
 };
+
+// Requests waiting on the master's Approve or Decline, across every project, each saying
+// in plain words what it does and why. Shared by Home and Needs review.
+async function approvalsPanel() {
+  let approvals = state.approvals || [];
+  try { approvals = state.approvals = (await api("/api/approvals")).items || []; } catch (_) { /* signed out */ }
+  const row = (a) => `
+    <div class="row" style="display:flex;gap:12px;align-items:center;padding:14px 16px">
+      <div style="flex:1"><b>${esc(a.title)}</b>
+        ${a.why ? `<div style="margin-top:4px">${esc(a.why)}</div>` : ""}
+        <div class="s" style="color:var(--dim);margin-top:4px">Project: ${esc(a.project)}. Asked by ${esc(a.asked_by)}, ${esc(new Date(a.asked_at).toLocaleString())}.</div></div>
+      ${(a.options || []).map((o) => `<button class="btn${o === "Approve" ? " primary" : ""}" data-approve-project="${esc(a.project)}" data-approve-id="${esc(a.id)}" data-approve-answer="${esc(o)}">${esc(o)}</button>`).join("")}
+    </div>`;
+  return `
+    <div class="tabs"><button aria-selected="true">Requests for your approval${approvals.length ? ` (${approvals.length})` : ""}</button></div>
+    <div class="panel" style="margin-bottom:22px">${
+      approvals.length ? approvals.map(row).join("")
+      : `<div class="empty">No requests are waiting for your approval.</div>`
+    }<div class="s" id="approve-msg" style="padding:0 16px 10px;color:var(--dim)"></div></div>`;
+}
 
 /* What an agent may do here, and - for the master - the one click that allows it. A
    worker needs no approval; any other role needs the master's signed grant, which the
@@ -1157,34 +1182,80 @@ function agentAccess(a, team) {
   return `<span class="badge warn">waiting for the master</span>`;
 }
 
+/* Agents, for a person rather than an agent: one plain sentence first, then each AI
+   engine on its own line with what it is doing, then the people and agents that took part
+   lately. Old, test and demo names, and the technical columns, are folded away. */
+const ENGINE_NAMES = {
+  "claude-sonnet": "Claude Sonnet", "claude-haiku": "Claude Haiku", "codex": "Codex",
+  "deepseek-flash": "DeepSeek Flash", "deepseek-pro": "DeepSeek Pro",
+  "hone": "Hone (omniroute and NVIDIA)", "local": "Local model (qwen)", "hermes": "Hermes",
+};
+const OLD_NAMES = /^(throwaway|test|t\d|tester|oxe2e|p0demo|dashboard-preview|zz-|alice$|op$|scratchop$|owner$|operator$|orchestrator$|programmer$|opencoder$|openrouter)/;
+function localTime(iso) {
+  const d = new Date(iso);
+  return isNaN(d) ? "" : d.toLocaleString([], { weekday: "short", hour: "numeric", minute: "2-digit" });
+}
+function engineStatus(e, busy) {
+  if (e.trust && e.trust.demoted) return { tone: "bad", text: "Not allowed to write code: its work failed checks" };
+  if (e.state === "exhausted") return { tone: "bad", text: e.until ? `Out of credits until ${localTime(e.until)}` : "Out of credits" };
+  if (e.state === "down") return { tone: "bad", text: `Not answering${e.reason ? ": " + e.reason.split("\n")[0].slice(0, 80) : ""}` };
+  if (e.billing && e.billing.capped && e.billing.weekly_requests && e.billing.requests >= e.billing.weekly_requests)
+    return { tone: "bad", text: "Weekly limit used up" };
+  if (busy) return { tone: "warn", text: "Working" };
+  if (e.state === "up") return { tone: "good", text: "Ready, idle" };
+  return { tone: "", text: "Ready, not checked yet" };
+}
 pages.agents = async () => {
   let team = state.team;
   if (!team) { try { team = state.team = await api("/api/team"); } catch (_) { team = null; } }
-  const rows = state.roster.filter((a) => matches(`${a.name} ${a.role} ${a.engine}`));
+  let improve = null;
+  try { improve = await api("/api/improve" + (state.project ? `?project=${encodeURIComponent(state.project)}` : "")); } catch (_) { improve = null; }
+  // Newest inventory per machine: sync conflicts can leave older copies beside it.
+  const byMachine = {};
+  for (const w of (improve && improve.engines) || []) {
+    const m = w.machine || w.agent;
+    if (!byMachine[m] || String(w.updated_at) > String(byMachine[m].updated_at)) byMachine[m] = w;
+  }
+  const running = state.tasks.filter((t) => ["Claimed", "Stale"].includes(stateOf(t).word));
+  const holder = (t) => (stateOf(t).raw.match(/by: "?([\w.-]+)/) || [])[1] || "";
+  const engineRows = [];
+  for (const w of Object.values(byMachine)) {
+    const jobs = running.filter((t) => holder(t) === w.agent);
+    for (const e of (w.engines || [])) {
+      const st = engineStatus(e, false);
+      engineRows.push({ name: ENGINE_NAMES[e.name] || e.name, machine: w.machine, st, e });
+    }
+    if (jobs.length) engineRows.push({ name: `${w.machine}: ${jobs.length} job${jobs.length === 1 ? "" : "s"} running`, machine: w.machine,
+      st: { tone: "warn", text: jobs.map((t) => t.title || t.id).slice(0, 3).join("; ") }, e: null });
+  }
+  const blocked = engineRows.filter((r) => r.e && r.st.tone === "bad").length;
+  const ready = engineRows.filter((r) => r.e && r.st.tone === "good").length;
+  const summary = `${running.length} job${running.length === 1 ? "" : "s"} running, ${ready} engine${ready === 1 ? "" : "s"} ready` +
+    (blocked ? `, <b>${blocked} need${blocked === 1 ? "s" : ""} attention</b>` : "") + ".";
+  const recent = (a) => a.last_active && (Date.now() - new Date(a.last_active)) < 14 * 86400e3;
+  const people = state.roster.filter((a) => matches(`${a.name} ${a.role} ${a.engine}`));
+  const active = people.filter((a) => recent(a) && !OLD_NAMES.test(a.name));
+  const quiet = people.filter((a) => !recent(a) && !OLD_NAMES.test(a.name));
+  const old = people.filter((a) => OLD_NAMES.test(a.name));
+  const who = (a) => `
+    <details class="row" style="display:block;padding:10px 16px">
+      <summary style="cursor:pointer"><b>${esc(a.name)}</b> <span class="s" style="color:var(--dim)">${esc(a.role || "")}${a.last_active ? ", last seen " + esc(ago(a.last_active)) : ", never seen working"}</span></summary>
+      <div class="s" style="color:var(--dim);margin-top:6px">Level: ${esc(a.level || "member")}. Access: ${agentAccess(a, team)}. Runs: ${esc(a.runs ?? 0)}, accepted: ${esc(a.accepted ?? 0)}. ${a.key ? "Has a key." : "No key yet."}${a.engine ? " Runs " + esc(a.engine) + "." : ""}${a.not_served ? " " + esc(a.not_served) + "." : ""}</div>
+    </details>`;
   return `
     <div class="head">
-      <div><h1>Agents</h1><p>Who is taking part in this channel. A name is pinned to a key the first time the roster sees it.</p></div>
+      <div><h1>Agents</h1><p>${summary}</p></div>
     </div>
-    ${state.roster.some((a) => a.not_served) ? `<div class="panel"><h2>Not served</h2><p>Joined, but nothing is working this project for them.</p><ul>${
-      state.roster.filter((a) => a.not_served).map((a) => `<li><b>${esc(a.name)}</b>: ${esc(a.not_served)}</li>`).join("")}</ul></div>` : ""}
-    <div class="panel scroll">
-      <table class="grid">
-        <thead><tr><th>Agent</th><th>Role</th><th title="Signed by the project master: worker, member or orchestrator (ferry access set)">Level</th><th>Access</th><th>Engine</th><th>Runs</th><th>Accepted</th><th>Key</th><th>Last active</th></tr></thead>
-        <tbody>${rows.length ? rows.map((a) => `
-          <tr>
-            <td class="lead">${esc(a.name)}</td>
-            <td>${esc(a.role || "—")}</td>
-            <td><span class="badge ${a.level === "worker" ? "warn" : "good"}" title="${a.level_enforced ? "enforced" : "recorded only: this project's hand-ins sit inside its channel"}">${esc(a.level || "member")}</span></td>
-            <td>${agentAccess(a, team)}</td>
-            <td>${esc(a.engine || "—")}</td>
-            <td class="num">${esc(a.runs ?? 0)}</td>
-            <td class="num">${esc(a.accepted ?? 0)}</td>
-            <td>${a.key ? `<span class="badge good">keyed</span>` : `<span class="badge warn">no key yet</span>`}</td>
-            <td>${esc(a.last_active || "—")}</td>
-          </tr>`).join("") : `<tr><td colspan="9"><div class="empty">Nobody has joined yet.</div></td></tr>`}
-        </tbody>
-      </table>
-    </div>`;
+    <div class="tabs"><button aria-selected="true">AI engines</button></div>
+    <div class="panel" style="margin-bottom:22px">${engineRows.length ? engineRows.map((r) => `
+      <div class="row" style="display:flex;gap:12px;align-items:center;padding:10px 16px">
+        <div style="flex:1"><b>${esc(r.name)}</b>${r.e ? ` <span class="s" style="color:var(--dim)">on ${esc(r.machine)}</span>` : ""}</div>
+        <span class="badge ${r.st.tone}">${esc(r.st.text)}</span>
+      </div>`).join("") : `<div class="empty">No machine has said which AI engines it can run yet.</div>`}</div>
+    <div class="tabs"><button aria-selected="true">Active in the last two weeks (${active.length})</button></div>
+    <div class="panel" style="margin-bottom:22px">${active.length ? active.map(who).join("") : `<div class="empty">Nobody has worked here in the last two weeks.</div>`}</div>
+    ${quiet.length ? `<details class="panel" style="margin-bottom:12px;padding:10px 16px"><summary style="cursor:pointer">Quiet for more than two weeks (${quiet.length})</summary>${quiet.map(who).join("")}</details>` : ""}
+    ${old.length ? `<details class="panel" style="padding:10px 16px"><summary style="cursor:pointer">Old, test and demo names (${old.length})</summary>${old.map(who).join("")}</details>` : ""}`;
 };
 
 /* The access levels, in the order a person thinks about them rather than
@@ -2340,6 +2411,42 @@ pages.learnings = async () => {
     </div>`;
 };
 
+pages.roadmaps = async () => {
+  const d = await api("/api/roadmaps");
+  const items = d.projects || [];
+  if (!items.length) {
+    return `<div class="head"><div><h1>Roadmaps</h1><p>Every project's plan in one place.</p></div></div>
+      <div class="panel"><div class="empty">${esc(d.missing || "No roadmaps yet.")}</div></div>`;
+  }
+  const pol = d.policy || {};
+  const c = pol.compliant || {}, f = pol.flagship || {};
+  const s = d.summary || {};
+  const tone = { flagship: "accent", compliant: "good", none: "bad", archived: "" };
+  const word = { flagship: "Flagship", compliant: "Compliant", none: "Not compliant", archived: "Archived" };
+  const topics = [...new Set(items.map((x) => x.topic))];
+  const card = (x) => `
+      <div class="row">
+        <div>
+          <div class="t">${esc(x.project)}
+            <span class="badge ${tone[x.score] || ""}">${esc(word[x.score] || x.score)}</span>
+            ${x.draft ? `<span class="badge warn" title="Written by Ash from the project's records. Correct what is wrong, then remove the Status: draft line.">draft</span>` : ""}
+          </div>
+          ${x.walled ? `<div class="m">Walled client project: its milestones stay in its own folder.</div>` : `
+          ${x.goal ? `<div class="m">${esc(x.goal)}</div>` : ""}
+          ${(x.now || []).length ? `<div class="m"><b>Now:</b> ${esc(x.now.join("; "))}</div>` : ""}
+          ${(x.next || []).length ? `<details><summary class="m">Next ${x.next.length} milestones</summary><ol>${x.next.map((n) => `<li>${esc(n)}</li>`).join("")}</ol></details>` : ""}`}
+          ${(x.missing || []).length ? `<div class="m">${x.score === "none" ? "Missing" : "Short of the next level"}: ${esc(x.missing.join("; "))}</div>` : ""}
+        </div>
+        <div class="r">${x.updated ? `<span title="${esc(x.path || "")}">updated ${esc(x.updated)}</span>` : `<span class="badge bad">no roadmap</span>`}</div>
+      </div>`;
+  return `
+    <div class="head">
+      <div><h1>Roadmaps</h1><p>Every project's plan in one place. A project is <b>compliant</b> with ${esc(c.milestones_ahead)} or more milestones ahead, one in progress, and an update in the last ${esc(c.max_age_days)} days. A <b>flagship</b> has ${esc(f.milestones_ahead)} or more ahead, dates on the next ${esc(f.dated_ahead)}, a one-line vision and a weekly update, and gets first pick of agents and GPU time.</p>
+      <p>${esc(s.flagship || 0)} flagship, ${esc(s.compliant || 0)} compliant, ${esc(s.none || 0)} not compliant${s.archived ? `, ${esc(s.archived)} archived` : ""}. Checked ${esc(ago(d.generated))}. Projects whose roadmap is missing or older than ${esc((pol.refresh || {}).order_after_days)} days get a refresh order automatically.</p></div>
+    </div>
+    ${topics.map((t) => `<h2>${esc(t)}</h2><div class="panel">${items.filter((x) => x.topic === t).map(card).join("")}</div>`).join("")}`;
+};
+
 pages.engines = async () => {
   const d = await api("/api/stats");
   const rows = d.engines || d.rows || (Array.isArray(d) ? d : []);
@@ -3402,6 +3509,24 @@ async function render() {
   wireVault();
   wireConnect();
   wireNewOrder();
+  wireApprovals();
+}
+
+// Approve or Decline on the home page: answers the question as the signed-in master.
+function wireApprovals() {
+  $$("[data-approve-id]").forEach((b) => b.addEventListener("click", async () => {
+    const msg = $("#approve-msg");
+    $$("[data-approve-id]").forEach((o) => { o.disabled = true; });
+    try {
+      await api(`/api/questions/${encodeURIComponent(b.dataset.approveId)}/answer?project=${encodeURIComponent(b.dataset.approveProject)}`, {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ answer: b.dataset.approveAnswer }) });
+      await render();
+    } catch (err) {
+      if (msg) msg.textContent = `Could not do that: ${err.message}`;
+      $$("[data-approve-id]").forEach((o) => { o.disabled = false; });
+    }
+  }));
 }
 
 $$("#nav-main button, #nav-system button").forEach((b) => {
@@ -3493,10 +3618,18 @@ async function refresh() {
     state.roster = Array.isArray(d) ? d : (d.agents || d.roster || []);
   }
 
-  $("#count-tasks").textContent = state.tasks.length;
-  $("#count-review").textContent = state.tasks.filter(
-    (t) => stateOf(t).word === "AwaitingReview").length;
-  $("#count-agents").textContent = state.roster.length;
+  try { state.approvals = (await api("/api/approvals")).items || []; } catch (_) { /* signed out */ }
+  // Plain counts: tasks not finished yet, everything waiting on you, agents seen lately.
+  const unfinished = state.tasks.filter((t) => !["Accepted", "Done"].includes(stateOf(t).word)).length;
+  $("#count-tasks").textContent = unfinished;
+  $("#count-tasks").title = `${unfinished} not finished, of ${state.tasks.length} in this project`;
+  const toCheck = state.tasks.filter((t) => stateOf(t).word === "AwaitingReview").length;
+  const asks = (state.approvals || []).length;
+  $("#count-review").textContent = toCheck + asks;
+  $("#count-review").title = `${asks} request${asks === 1 ? "" : "s"} to approve, ${toCheck} finished task${toCheck === 1 ? "" : "s"} to check`;
+  const lately = state.roster.filter((a) => a.last_active && (Date.now() - new Date(a.last_active)) < 14 * 86400e3).length;
+  $("#count-agents").textContent = lately;
+  $("#count-agents").title = `${lately} active in the last two weeks, of ${state.roster.length} names`;
   // Suggestions waiting for the master: zero for a project that never opened an inbox.
   $("#count-suggestions").textContent =
     suggestions.status === "fulfilled" && suggestions.value && suggestions.value.available

@@ -28,7 +28,11 @@
 //! Confirmed the only way worth trusting: stop the process and watch the notification
 //! area reflow from fourteen icons to thirteen.
 
+// No console window: the tray starts at logon and must never show or take focus.
+#![cfg_attr(windows, windows_subsystem = "windows")]
 #![forbid(unsafe_code)]
+
+mod dashboard;
 
 use std::time::{Duration, Instant};
 
@@ -47,11 +51,15 @@ use winit::event_loop::{ControlFlow, EventLoop};
 /// reading, not a process spawn.
 const REFRESH: Duration = Duration::from_secs(2);
 
+/// How often the count of things waiting on the master is re-read.
+const WAITING_EVERY: Duration = Duration::from_secs(60);
+
 fn main() -> Result<()> {
     // GTK must be initialised before a tray icon exists on Linux, and only there.
     #[cfg(target_os = "linux")]
     gtk::init().ok();
 
+    dashboard::keep_alive();
     let event_loop = EventLoop::new().context("start the event loop")?;
     event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now() + REFRESH));
     let mut app = Tray::new()?;
@@ -62,7 +70,10 @@ fn main() -> Result<()> {
 struct Tray {
     icon: Option<TrayIcon>,
     status: MenuItem,
+    waiting: MenuItem,
     pause: MenuItem,
+    /// When the waiting count was last read: it walks every project, so not every 2s.
+    counted: Option<Instant>,
     /// Rebuilt only when the text changes: replacing menu text every two seconds makes
     /// an open menu flicker and, on Windows, can close it under the cursor.
     shown: String,
@@ -74,6 +85,8 @@ impl Tray {
         Ok(Self {
             icon: None,
             status: MenuItem::new("checking…", false, None),
+            waiting: MenuItem::with_id("open", "Open dashboard", true, None),
+            counted: None,
             pause: MenuItem::new("Pause", true, None),
             shown: String::new(),
             paused: false,
@@ -87,6 +100,7 @@ impl Tray {
     fn build(&mut self) -> Result<()> {
         let menu = Menu::new();
         menu.append(&self.status)?;
+        menu.append(&self.waiting)?;
         menu.append(&PredefinedMenuItem::separator())?;
         menu.append(&self.pause)?;
         menu.append(&PredefinedMenuItem::separator())?;
@@ -124,6 +138,19 @@ impl Tray {
                 },
             },
         };
+        if self.counted.is_none_or(|at| at.elapsed() >= WAITING_EVERY) {
+            self.counted = Some(Instant::now());
+            let label = match dashboard::waiting() {
+                0 => "Open dashboard".to_string(),
+                1 => "1 thing waits for you - open dashboard".to_string(),
+                n => format!("{n} things wait for you - open dashboard"),
+            };
+            self.waiting.set_text(&label);
+            if let Some(icon) = &self.icon {
+                let tip = label.replace(" - open dashboard", "");
+                let _ = icon.set_tooltip(Some(format!("Ferryman: {tip}")));
+            }
+        }
         if text != self.shown {
             self.status.set_text(&text);
             self.shown = text;
@@ -190,6 +217,9 @@ impl ApplicationHandler for Tray {
             if event.id.0 == "quit" {
                 loop_.exit();
                 return;
+            }
+            if event.id.0 == "open" {
+                dashboard::open();
             }
             if event.id == self.pause.id().clone() {
                 self.toggle_pause();

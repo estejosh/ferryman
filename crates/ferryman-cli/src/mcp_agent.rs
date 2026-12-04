@@ -455,8 +455,8 @@ pub fn core_tools() -> Vec<Value> {
         ),
         tool(
             "ferry_primary",
-            "Who leads this project and whether it is alive. status or standby look; takeover (orchestrator, only when the primary is silent) leads; release gives the lead up.",
-            &json!({"type":"object","properties":{"action":{"enum":["status","standby","takeover","release"]}},"required":["action"]}),
+            "Who leads and is it alive: status/standby look; takeover (orchestrator, primary silent); release; claim_head takes a head role the master approved.",
+            &json!({"type":"object","properties":{"action":{"enum":["status","standby","takeover","release","claim_head"]}},"required":["action"]}),
             &["primary", "age_s", "state", "rule", "stale", "fix"],
         ),
         tool(
@@ -1326,6 +1326,22 @@ impl Agent {
                 data["you_are_primary"] = json!(true);
                 data["next"] = json!("ferry_catchup");
                 Ok(Reply::new("you are primary".to_string(), data))
+            }
+            "claim_head" => {
+                // The master's signed words are the authority, checked by `head::claim`;
+                // this only lets an agent whose key lives here record that it heard them.
+                self.require_write("claim_head")?;
+                let identity = self.identity()?;
+                let head = ferryman_channel::head::claim(
+                    &route.communications,
+                    &route.project_id,
+                    &identity,
+                    None,
+                )?;
+                Ok(Reply::new(
+                    format!("{} is head agent of {}", head.agent, route.project_id),
+                    json!({ "head": head.agent, "words": head.order.words() }),
+                ))
             }
             "release" => {
                 self.require_write("release")?;
