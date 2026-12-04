@@ -26,6 +26,8 @@ use tokio::net::TcpListener;
 
 use crate::operators::OperatorStore;
 
+mod apps;
+
 const DASHBOARD_HTML: &str = include_str!("dashboard.html");
 
 /// Everything the dashboard handlers need. In read-only mode no operator can
@@ -397,6 +399,9 @@ pub fn router(state: DashboardState) -> Router {
         .route("/api/ledger", get(ledger))
         .route("/api/learnings", get(learnings))
         .route("/api/roadmaps", get(roadmaps))
+        .route("/api/apps", get(apps::apps_get))
+        .route("/api/apps/add", post(apps::apps_add))
+        .route("/api/apps/remove", post(apps::apps_remove))
         .route("/api/roster", get(roster))
         .route("/api/fleet", get(fleet))
         .route("/api/release", get(release))

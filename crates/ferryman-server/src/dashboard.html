@@ -397,6 +397,7 @@ textarea.notes:focus{border-color:var(--accent-dim)}
   <nav class="side">
     <div class="nav" id="nav-main">
       <button data-page="home" aria-current="page">Home</button>
+      <button data-page="apps">Apps</button>
       <button data-page="tasks">Tasks <span class="pill num" id="count-tasks">0</span></button>
       <button data-page="contracts">Contracts</button>
       <button data-page="review">Needs review <span class="pill num" id="count-review">0</span></button>
@@ -2447,6 +2448,81 @@ pages.roadmaps = async () => {
     ${topics.map((t) => `<h2>${esc(t)}</h2><div class="panel">${items.filter((x) => x.topic === t).map(card).join("")}</div>`).join("")}`;
 };
 
+// Apps: every project's web pages in one place (docs/APP_PROTOCOL.md). A project adds
+// ferryman-app.json; found ones get an Add button, any address can be added by hand.
+pages.apps = async () => {
+  const d = await api("/api/apps");
+  const tone = { ok: "good", warn: "warn", down: "bad" };
+  const word = { ok: "running", warn: "needs a look", down: "not answering" };
+  const added = (d.added || []).map(({ app, live }) => `
+      <div class="row">
+        <div>
+          <div class="t">${esc(app.name)}
+            <span class="badge ${tone[live.state] || ""}">${esc(word[live.state] || live.state)}</span>
+            ${live.needs_you ? `<span class="pill num" title="Waiting on you in this app">${esc(live.needs_you)}</span>` : ""}
+            ${app.project ? `<span class="badge">${esc(app.project)}</span>` : ""}
+          </div>
+          ${app.description ? `<div class="m">${esc(app.description)}</div>` : ""}
+          ${live.summary ? `<div class="m">${esc(live.summary)}</div>` : ""}
+          <div id="frame-${esc(app.id)}" hidden></div>
+        </div>
+        <div class="r">
+          ${app.walled ? "" : `<a class="btn primary" href="${esc(app.url)}" target="_blank" rel="noopener noreferrer">Open</a>`}
+          ${app.embed && !app.walled ? `<button class="btn" data-app-show="${esc(app.id)}" data-app-url="${esc(app.url)}">Show here</button>` : ""}
+          <button class="btn" data-app-remove="${esc(app.id)}">Remove</button>
+        </div>
+      </div>`).join("");
+  const found = (d.found || []).map((app) => `
+      <div class="row">
+        <div>
+          <div class="t">${esc(app.name)} ${app.project ? `<span class="badge">${esc(app.project)}</span>` : ""}</div>
+          ${app.description ? `<div class="m">${esc(app.description)}</div>` : ""}
+          <div class="m mono">${esc(app.url)}</div>
+        </div>
+        <div class="r"><button class="btn primary" data-app-add="${esc(app.id)}">Add</button></div>
+      </div>`).join("");
+  return `
+    <div class="head"><div><h1>Apps</h1>
+      <p>Every project's pages in one place. Click Open to go to an app; it asks for its own sign-in as usual.
+      A project shows up under <b>Found in your projects</b> once it has a <span class="mono">ferryman-app.json</span> file (see the Ferryman app protocol).</p></div></div>
+    <div class="panel">${added || `<div class="empty">No apps added yet. Add one from the list below, or paste an address.</div>`}</div>
+    ${found ? `<h2>Found in your projects</h2><div class="panel">${found}</div>` : ""}
+    <h2>Add an app</h2>
+    <div class="panel"><div class="row"><div style="flex:1">
+      <input id="app-address" placeholder="Address, for example http://grouchly:3000" style="width:100%">
+      <input id="app-name" placeholder="Name (only needed if the app has no Ferryman app file)" style="width:100%;margin-top:6px">
+      <div class="m" id="app-msg"></div>
+    </div><div class="r"><button class="btn primary" id="app-add-address">Add</button></div></div></div>`;
+};
+
+function wireApps() {
+  const say = (text) => { const m = $("#app-msg"); if (m) m.textContent = text; };
+  const post = async (path, body) => {
+    try {
+      await api(path, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+      await render();
+    } catch (err) {
+      say(`Could not do that: ${err.message}`);
+    }
+  };
+  $$("[data-app-add]").forEach((b) => b.addEventListener("click", () => { b.disabled = true; post("/api/apps/add", { id: b.dataset.appAdd }); }));
+  $$("[data-app-remove]").forEach((b) => b.addEventListener("click", () => { b.disabled = true; post("/api/apps/remove", { id: b.dataset.appRemove }); }));
+  const add = $("#app-add-address");
+  if (add) add.addEventListener("click", async () => {
+    add.disabled = true;
+    say("Looking for its Ferryman app file...");
+    await post("/api/apps/add", { address: $("#app-address").value.trim(), name: $("#app-name").value.trim() || null });
+    add.disabled = false;
+  });
+  $$("[data-app-show]").forEach((b) => b.addEventListener("click", () => {
+    const box = $(`#frame-${CSS.escape(b.dataset.appShow)}`);
+    if (!box) return;
+    box.hidden = !box.hidden;
+    box.innerHTML = box.hidden ? "" : `<iframe src="${esc(b.dataset.appUrl)}" sandbox="allow-scripts allow-same-origin allow-forms allow-popups" style="width:100%;height:70vh;border:1px solid #8884;border-radius:6px;margin-top:8px"></iframe>`;
+    b.textContent = box.hidden ? "Show here" : "Hide";
+  }));
+}
+
 pages.engines = async () => {
   const d = await api("/api/stats");
   const rows = d.engines || d.rows || (Array.isArray(d) ? d : []);
@@ -3510,6 +3586,7 @@ async function render() {
   wireConnect();
   wireNewOrder();
   wireApprovals();
+  wireApps();
 }
 
 // Approve or Decline on the home page: answers the question as the signed-in master.

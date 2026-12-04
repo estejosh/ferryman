@@ -1087,3 +1087,18 @@ paths:
       summary: Every project's roadmap and its score (none, compliant, flagship), from the nightly roadmap check; walled projects carry score and dates only
       responses:
         '200': {description: roadmap scores}
+  /api/apps:
+    get:
+      summary: The apps this person added to the Apps page, each with its live status line, and the apps found in project repos (ferryman-app.json, docs/APP_PROTOCOL.md) that are not added yet
+      responses:
+        '200': {description: added and found apps}
+  /api/apps/add:
+    post:
+      summary: Add one app, by the id of a found app or by an address (its /.well-known/ferryman-app.json is read; without one, a name makes it a plain link)
+      responses:
+        '200': {description: the apps added}
+  /api/apps/remove:
+    post:
+      summary: Take an app off the Apps page by id; its project is untouched
+      responses:
+        '200': {description: the id removed}
