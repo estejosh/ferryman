@@ -9047,6 +9047,13 @@ async fn run_fleet(
         if expiry_pass {
             last_expiry_pass = Some(std::time::Instant::now());
         }
+        keep_leads_while_busy(
+            fleet
+                .served
+                .iter()
+                .map(|(route, config)| (route.clone(), config.agent.clone()))
+                .collect(),
+        );
         for (route, config) in &mut fleet.served {
             let closed = if serving_everywhere {
                 ferryman_ops::fleet::no_longer_served(route, config)
@@ -15354,6 +15361,43 @@ fn marvin_command(command: MarvinCommand) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// The projects this worker serves, for the lead keeper below.
+static LEAD_ROUTES: std::sync::Mutex<Vec<(ferryman_channel::ProjectRoute, String)>> =
+    std::sync::Mutex::new(Vec::new());
+static LEAD_KEEPER: std::sync::Once = std::sync::Once::new();
+
+/// Keep this worker's leads fresh while a pass is busy. The pass serves projects one after
+/// another and can spend an hour running one project's orders; the lead of every project
+/// it holds would read as silent all that time and be handed over. A thread refreshes the
+/// holdings that are due every two minutes; asking and taking over stay in the pass.
+fn keep_leads_while_busy(routes: Vec<(ferryman_channel::ProjectRoute, String)>) {
+    *LEAD_ROUTES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = routes;
+    LEAD_KEEPER.call_once(|| {
+        std::thread::spawn(|| {
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(120));
+                if ferryman_ops::governor::paused().is_some() {
+                    continue;
+                }
+                let routes = LEAD_ROUTES
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
+                for (route, agent) in routes {
+                    if let Ok(Some(identity)) =
+                        ferryman_channel::AgentIdentity::load_existing(&agent, &route.attachment)
+                    {
+                        let _ =
+                            ferryman_channel::lead::keep_own(&route, &identity, chrono::Utc::now());
+                    }
+                }
+            }
+        });
+    });
 }
 
 #[cfg(test)]

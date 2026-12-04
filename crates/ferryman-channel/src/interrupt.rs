@@ -604,6 +604,16 @@ mod tests {
         );
     }
 
+    /// A finished order is never run again: a killed order refuses a new claim.
+    #[test]
+    fn a_killed_order_refuses_a_new_claim() {
+        let dir = tempfile::tempdir().unwrap();
+        let (route, identity) = route_with_order(dir.path(), "t-dead");
+        kill(&route, &identity, "t-dead");
+        let err = crate::claim_order(&route, "t-dead", "claw").unwrap_err();
+        assert!(err.to_string().contains("finished"), "{err}");
+    }
+
     /// The one machine still holding a killed order is offered it once, so that it can
     /// let go. Nobody else sees it, and it sees nothing after the claim is gone.
     #[test]
