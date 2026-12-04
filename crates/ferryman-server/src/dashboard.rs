@@ -1839,6 +1839,13 @@ async fn answer_question(
         )
         .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, format!("{error:#}")))?;
     }
+    // Approving a seat is the master's Member grant, signed here so no terminal is needed.
+    if recorded.answer == "Approve"
+        && let Some(alias) = ferryman_channel::questions::seat_candidate(&question)
+    {
+        ferryman_channel::seat::approve(&route, &current, alias)
+            .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, format!("{error:#}")))?;
+    }
     let _ = ferryman_channel::ledger::append_ledger_entry(
         &route,
         &current,
@@ -1861,9 +1868,10 @@ async fn answer_question(
 /// The question kinds the dashboard's Approve and Decline buttons answer. `ask` is an
 /// agent's `ferry_ask_human`: a request that needs the master's tap (tier 2 or 3) waits
 /// here as one item with its recommendation, never as a line someone has to type.
-const ANSWERED_HERE: [&str; 3] = [
+const ANSWERED_HERE: [&str; 4] = [
     ferryman_channel::questions::ACCESS,
     ferryman_channel::questions::HEAD,
+    ferryman_channel::questions::SEAT,
     "ask",
 ];
 
@@ -9418,6 +9426,40 @@ mod tests {
         assert!(said.contains("kit, you're head agent for"), "{said}");
         let view = get_json(&team.app, "/api/approvals", Some(&team.token)).await;
         assert!(!view.to_string().contains("head-kit"), "{view}");
+    }
+
+    #[tokio::test]
+    async fn the_master_approves_a_chat_seat_with_one_tap() {
+        let dir = tempfile::tempdir().unwrap();
+        let team = team_with_master(dir.path()).await;
+        let live = route_with_live_roster(&team.route);
+        ferryman_channel::seat::create(&live, "hone-chat", "", false).unwrap();
+        let live = route_with_live_roster(&live);
+        ferryman_channel::questions::ask(
+            &live,
+            &team.alice,
+            "seat-hone-chat",
+            ferryman_channel::questions::SEAT,
+            "Let the chat seat hone-chat file requests",
+            &["Approve".to_string(), "Decline".to_string()],
+            None,
+        )
+        .unwrap();
+        let view = get_json(&team.app, "/api/approvals", Some(&team.token)).await;
+        assert!(view.to_string().contains("seat-hone-chat"), "{view}");
+        let done = post(
+            &team.app,
+            "/api/questions/seat-hone-chat/answer",
+            r#"{"answer":"Approve"}"#,
+            Some(&team.token),
+        )
+        .await;
+        assert_eq!(done.status(), StatusCode::OK);
+        let live = route_with_live_roster(&live);
+        assert_eq!(
+            ferryman_channel::access::level_of(&live.communications, &live.project_id, "hone-chat"),
+            ferryman_channel::access::Level::Member
+        );
     }
 
     #[tokio::test]

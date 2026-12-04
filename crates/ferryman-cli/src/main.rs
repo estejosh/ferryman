@@ -7216,6 +7216,17 @@ enum SeatCommand {
         #[arg(long)]
         project: String,
     },
+    /// Put the approval on the master's dashboard as one Approve button, signed by this
+    /// machine's agent, for a master who does not use a terminal.
+    Request {
+        #[arg(value_parser = agent_name)]
+        alias: String,
+        #[arg(long)]
+        project: String,
+        /// Who asks. Defaults to this machine's agent.
+        #[arg(long)]
+        agent: Option<String>,
+    },
 }
 
 fn seat_command(command: SeatCommand) -> Result<()> {
@@ -7246,6 +7257,37 @@ fn seat_command(command: SeatCommand) -> Result<()> {
             let identity = signing_identity(&route, &master)?;
             ferryman_channel::seat::approve(&route, &identity, &alias)?;
             println!("seat {alias} is now a Member of {project} (signed by {master})");
+        }
+        SeatCommand::Request {
+            alias,
+            project,
+            agent,
+        } => {
+            let route = access_route(&project)?;
+            if !ferryman_channel::seat::is_seat(&route, &alias) {
+                bail!("'{alias}' is not a seat on {project}");
+            }
+            let agent = ferryman_ops::identity::resolve(agent, &route.attachment)?;
+            let identity = signing_identity(&route, &agent)?;
+            let id = format!("seat-{}", ferryman_channel::canonical_agent_name(&alias));
+            let charter = ferryman_channel::seat::charter(&route, &alias)
+                .map(|c| c.text)
+                .unwrap_or_default();
+            let asked = ferryman_channel::questions::ask(
+                &route,
+                &identity,
+                &id,
+                ferryman_channel::questions::SEAT,
+                &format!(
+                    "Let the chat seat {alias} file requests on {project} as a Member. {charter}"
+                ),
+                &["Approve".to_string(), "Decline".to_string()],
+                None,
+            )?;
+            println!(
+                "{} {id} in {project}",
+                if asked { "asked" } else { "already asked" }
+            );
         }
     }
     Ok(())

@@ -47,6 +47,19 @@ pub const DIGEST: &str = "digest";
 /// `head-<agent>`. Approving makes the master's dashboard sign the words that name the agent,
 /// which the agent then claims; see [`crate::head`].
 pub const HEAD: &str = "head";
+/// A chat seat waiting to become a Member: Approve or Decline. The question id is
+/// `seat-<alias>`. Approving makes the master's dashboard sign the seat's Member grant, so
+/// the master taps once and never needs a terminal; see [`crate::seat::approve`].
+pub const SEAT: &str = "seat";
+
+/// The seat a [`SEAT`] question asks to approve, read from its id.
+#[must_use]
+pub fn seat_candidate(question: &Question) -> Option<&str> {
+    (question.kind == SEAT)
+        .then(|| question.id.strip_prefix("seat-"))
+        .flatten()
+        .filter(|alias| !alias.is_empty())
+}
 
 /// The agent a [`HEAD`] question proposes, read from its id.
 #[must_use]
