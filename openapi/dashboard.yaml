@@ -861,6 +861,15 @@ paths:
         '403': {description: only the channel master may grant}
         '404': {description: not in this channel}
         '409': {description: invited but not yet online so there is no key to grant to, or their timed access has already ended}
+  /api/approvals:
+    get:
+      summary: Everything across the fleet waiting for the master's Approve or Decline
+      description: >
+        In plain words, oldest first: access and head-agent questions, each saying what it
+        does and why.
+      responses:
+        '200': {description: the waiting approvals}
+        '401': {description: no active session}
   /api/release:
     get:
       summary: The release waiting for a person, with the gate's own verdict
@@ -1073,3 +1082,8 @@ paths:
       summary: Most recent learning records, newest first
       responses:
         '200': {description: learning records}
+  /api/roadmaps:
+    get:
+      summary: Every project's roadmap and its score (none, compliant, flagship), from the nightly roadmap check; walled projects carry score and dates only
+      responses:
+        '200': {description: roadmap scores}

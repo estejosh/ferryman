@@ -2700,6 +2700,12 @@ enum HeadAction {
     },
     /// Give the role up.
     StepDown,
+    /// Ask the master to make an agent head of this project. It shows on the dashboard's
+    /// home page under "Needs your approval", with Approve and Decline.
+    Ask {
+        /// The agent to propose. Defaults to this machine's agent.
+        candidate: Option<String>,
+    },
 }
 
 /// The part of `ferry channel status` that answers "did my orders get there?".
@@ -13499,6 +13505,32 @@ fn channel(command: Channel) -> Result<()> {
                         head.order.words()
                     );
                     println!("  Every machine syncing the channel sees it.");
+                }
+                Some(HeadAction::Ask { candidate }) => {
+                    let agent = ferryman_ops::identity::resolve(agent, &route.attachment)?;
+                    let identity = signing_identity(&route, &agent)?;
+                    let candidate = candidate.unwrap_or_else(|| agent.clone());
+                    let id = format!(
+                        "head-{}",
+                        ferryman_channel::canonical_agent_name(&candidate)
+                    );
+                    let asked = ferryman_channel::questions::ask(
+                        &route,
+                        &identity,
+                        &id,
+                        ferryman_channel::questions::HEAD,
+                        &format!("Make {candidate} head agent of {}", route.project_id),
+                        &["Approve".to_string(), "Decline".to_string()],
+                        None,
+                    )?;
+                    if asked {
+                        println!(
+                            "asked the master to make {candidate} head agent of {}",
+                            route.project_id
+                        );
+                    } else {
+                        println!("already asked: {id} in {}", route.project_id);
+                    }
                 }
                 Some(HeadAction::StepDown) => {
                     let agent = ferryman_ops::identity::resolve(agent, &route.attachment)?;
