@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+## v0.6.5 - 2026-12-04
+
+Leads stay alive on their own. A worker refreshed its lead (the Marvin holding) only between passes, so a pass running orders for up to an hour left every lead it held reading as silent and open to takeover. A thread now refreshes every due holding every two minutes (`lead::keep_own`), and a paused worker still tends its leads: a pause stops new claims, never the lead. Lead tending is plain file work and needs no model, so it keeps running when every engine is out of credit.
+
+A finished order is never run again: `claim_order` refuses a new claim on an accepted, done or killed order. A holder that already claimed keeps its claim, so it can still see a kill and let go.
+
+Dashboard: "Needs your approval" on the home page with Approve and Decline (access, head-agent and lead questions), the Agents page in plain words, and a Roadmaps page with every project's roadmap score. `/api/approvals` is in the OpenAPI spec.
+
+
 Every chat session gets its own seat. `ferry seat create <alias> --project <p>` makes an identity, key and charter for one chat session; `ferry seat approve` is the master's one tap (Worker until then, Member after). The MCP connector signs as the seat (`ferry mcp serve --as`), and `ferry channel order|claim|submit` take `--as`. An order addressed to a seat, or filed by a seat with no address, is offered to that seat alone and never to a worker; `ferry_join` returns the seat's charter (docs/SEATS.md). A seat hands an order to another name only when its charter says `--may-assign`; the check runs when the order is filed. `ferry work hand-in` refuses the shared main checkout and finds the channel from a linked worktree.
 A head identity can sit next to the worker on one machine (docs/HEAD_IDENTITY.md). `--as <identity>` (or `FERRYMAN_AS`) picks the identity for any command that took `--agent`, ahead of the shared `agent.toml`. An order addressed to an exact roster name is for that identity alone, a `head` is not reached by a machine address, and `claim_order` ignores an agent the order is not addressed to. `ferry channel secret reseal` seals a secret to a new identity.
 `ferry channel order --to <machine>` and MCP `ferry_orders` create resolve a machine name to the agent whose worker serves the project there (signed presence records), and print or return that agent. With no serving worker, the order is refused before anything is written, and the refusal names what is missing: no worker running (stale report), a retired identity, or nothing reported from that machine (repository not attached or channel not carried). An unknown name is refused too; before, `--to` accepted any name and an order could go to nobody (docs/AGENT_QUICKSTART.md, "Handing out work").
