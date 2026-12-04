@@ -195,11 +195,18 @@ pub fn sweep(dir: &Path, now: DateTime<Utc>) -> Vec<Request> {
 
 /// Tell the head: an order in the `ferryman` project. The id is fixed per request and
 /// escalation, so two machines sweeping the same request file one order, not two.
+///
+/// Only with a key: an order with no signature shows on the dashboard as a record that
+/// does not verify (4 Dec: `ferry intake list` on a machine with no agent key there filed
+/// one in the requester's name). A machine without a key leaves it to one that has one.
 pub fn notify_head(
     route: &ProjectRoute,
     signer: Option<&AgentIdentity>,
     request: &Request,
 ) -> Result<String> {
+    let Some(signer) = signer else {
+        bail!("no agent key here to sign the order to the head; a machine that has one will send it");
+    };
     let project = &request.project;
     let (id, title) = match request.escalations {
         0 => (
@@ -228,7 +235,7 @@ pub fn notify_head(
     let mut order = ferryman_channel::Order {
         id: id.clone(),
         project_id: route.project_id.clone(),
-        issued_by: signer.map_or_else(|| request.by.clone(), |s| s.name().to_string()),
+        issued_by: signer.name().to_string(),
         assigned_to: None,
         created_at: Utc::now(),
         payload: json!({ "task": task }),
@@ -244,9 +251,7 @@ pub fn notify_head(
         allow_overlap: false,
         priority: None,
     };
-    if let Some(signer) = signer {
-        signer.sign_order(&mut order);
-    }
+    signer.sign_order(&mut order);
     ferryman_channel::issue_order(route, &order)?;
     Ok(id)
 }
@@ -259,6 +264,11 @@ pub fn sweep_and_notify(
     signer: Option<&AgentIdentity>,
 ) -> Vec<String> {
     let mut problems = Vec::new();
+    // Escalating moves the deadline on; without a key to tell the head, that would push a
+    // request on unheard. Leave it for the worker that holds a key.
+    if signer.is_none() {
+        return problems;
+    }
     for request in sweep(dir, Utc::now()) {
         if let Err(e) = notify_head(head, signer, &request)
             && !format!("{e:#}").contains("already exists")
@@ -405,6 +415,26 @@ mod tests {
 
     fn at(hours: i64) -> DateTime<Utc> {
         DateTime::<Utc>::from_timestamp(1_800_000_000, 0).unwrap() + Duration::hours(hours)
+    }
+
+    #[test]
+    fn without_a_key_nothing_is_escalated_and_no_unsigned_order_is_filed() {
+        let dir = tempfile::tempdir().unwrap();
+        file(dir.path(), "late", "app", Some("a shop"), at(-100)).unwrap();
+        let head = ProjectRoute {
+            project_id: "ferryman".into(),
+            workspace: dir.path().join("ferryman"),
+            attachment: dir.path().join("ferryman"),
+            communications: dir.path().join("comms"),
+            shared_remote: String::new(),
+            git_remote: String::new(),
+            git_visibility: String::new(),
+            agents: Vec::new(),
+        };
+        assert!(sweep_and_notify(dir.path(), &head, None).is_empty());
+        let request = read(dir.path(), "late").unwrap().unwrap();
+        assert_eq!(request.escalations, 0, "a sweep with no key must not move the deadline on");
+        assert!(notify_head(&head, None, &request).is_err());
     }
 
     #[test]
