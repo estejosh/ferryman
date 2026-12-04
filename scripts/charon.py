@@ -64,7 +64,7 @@ RUNNING = threading.Event()
 # routing target; ferryvps file deploys go to Ichabod, because beastly is the machine with SSH there.
 ROUTABLE = {"Crane": "ichabod-grouchly-swarm", "Ichabod": "ichabod-beastly-swarm"}
 DEADLINE_MIN = 15
-GROUCHLY_WORDS = ("grouchly", "n8n", "heltec", "flash", "usb", "radio", "mesh", "sensecap")                              # each escalation step, in minutes
+GROUCHLY_WORDS = ("grouchly", "n8n", "heltec", "flash", "usb", "sensecap")                              # each escalation step, in minutes
 REQUESTS = ("ask", "route")
 
 # The projects Charon leads: its heartbeat is taken in each, so ferry_primary shows it alive there.
@@ -600,7 +600,7 @@ def deadlines():
         for kind, ch, tid, title, last in due[3]:
             text = order_text(ch, tid) or title
             # ponytail: keyword split; grouchly's own hardware and services go to Crane, the rest is head work.
-            to = "Crane" if any(w in text.lower() for w in GROUCHLY_WORDS) else "Ichabod"
+            to = "Crane" if any(w in title.lower() for w in GROUCHLY_WORDS) else "Ichabod"
             lines.append(route(ch, tid, to, text,
                                f"no decision within {3 * DEADLINE_MIN} minutes, so it goes to {to} without a model; "
                                f"{to} does it or refuses it with the reason. If it is tier 2 or 3 (hardware, root on devices, "
