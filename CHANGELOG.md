@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+Every request a project files ends promptly in one state, and nobody carries it by hand. A pause stops this machine taking on new work (`claim`) and nothing else: over the MCP connector a request, a message, a progress note, a review or a question filed while paused goes into the channel and waits there (before, a paused grouchly refused every connector write, so a project's request had to be relayed by a person once the pause lifted). `ferry channel head tap --id <id> --text-file <f>` puts one action to the master as a single tap; agents' `ferry_ask_human` questions (kind `ask`) now show on the dashboard's Needs your approval with approve, reject and send back, and `ferry channel head tap --id <id>` prints the verified answer. Charon (`scripts/charon.py`, now in this repo) ends every `ask:` and `refused:` request as answered, routed to an agent with a queue (with its place in that line), rejected with the reason and the fix, or one tap for tier 2 and 3; `charon.py deadlines` (n8n, every 5 minutes) escalates a request still open after 15 minutes to the lead, after 30 to the general, and after 45 ends it without a model.
+
 ## v0.6.5 - 2026-12-04
 
 Leads stay alive on their own. A worker refreshed its lead (the Marvin holding) only between passes, so a pass running orders for up to an hour left every lead it held reading as silent and open to takeover. A thread now refreshes every due holding every two minutes (`lead::keep_own`), and a paused worker still tends its leads: a pause stops new claims, never the lead. Lead tending is plain file work and needs no model, so it keeps running when every engine is out of credit.

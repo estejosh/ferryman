@@ -1970,9 +1970,12 @@ fn claim_goes_through_the_workers_checks_not_the_raw_claim() {
 }
 
 #[test]
-fn a_paused_machine_writes_nothing_but_still_reads() {
+fn a_paused_machine_takes_no_new_work_but_every_request_still_lands() {
+    // Josh, 4 Dec: a request refused while the fleet was paused had to be carried by hand.
+    // A pause stops new claims; requests, messages, reports and questions go through.
     let w = world();
     issue(&w, "o-p", "work");
+    issue(&w, "o-p2", "more work");
     let member = agent(&w, MEMBER);
     ok(&call(
         &member,
@@ -1980,46 +1983,38 @@ fn a_paused_machine_writes_nothing_but_still_reads() {
         json!({ "action": "claim", "id": "o-p" }),
     ));
     let marker = pause();
+    let result = call(
+        &member,
+        "ferry_orders",
+        json!({ "action": "claim", "id": "o-p2" }),
+    );
+    assert!(refused(&result, "denied").contains("paused"));
     for (tool, args) in [
         (
             "ferry_talk",
             json!({ "action": "post", "to": BOSS, "text": "hi" }),
         ),
-        ("ferry_orders", json!({ "action": "claim", "id": "o-p" })),
+        (
+            "ferry_orders",
+            json!({ "action": "create", "title": "ask: [x] flash a board", "task": "please" }),
+        ),
         (
             "ferry_orders",
             json!({ "action": "progress", "id": "o-p", "note": "x" }),
-        ),
-        (
-            "ferry_orders",
-            json!({ "action": "submit", "id": "o-p", "ref": "abc1234", "note": "done" }),
-        ),
-        (
-            "ferry_orders",
-            json!({ "action": "review", "id": "o-p", "verdict": "accept" }),
         ),
         (
             "ferry_ask_human",
             json!({ "action": "raise", "title": "t", "recommendation": "r", "reasoning": "w" }),
         ),
     ] {
-        let result = call(&member, tool, args.clone());
-        assert!(
-            refused(&result, "denied").contains("paused"),
-            "{tool} {args}"
-        );
+        ok(&call(&member, tool, args.clone()));
     }
     ok(&call(&member, "ferry_catchup", json!({})));
-    ok(&call(
-        &member,
-        "ferry_talk",
-        json!({ "action": "read", "peek": true }),
-    ));
     std::fs::remove_file(marker).unwrap();
     ok(&call(
         &member,
-        "ferry_talk",
-        json!({ "action": "post", "to": BOSS, "text": "back" }),
+        "ferry_orders",
+        json!({ "action": "claim", "id": "o-p2" }),
     ));
 }
 

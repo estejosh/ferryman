@@ -1155,7 +1155,7 @@ async function approvalsPanel() {
       <div style="flex:1"><b>${esc(a.title)}</b>
         ${a.why ? `<div style="margin-top:4px">${esc(a.why)}</div>` : ""}
         <div class="s" style="color:var(--dim);margin-top:4px">Project: ${esc(a.project)}. Asked by ${esc(a.asked_by)}, ${esc(new Date(a.asked_at).toLocaleString())}.</div></div>
-      ${(a.options || []).map((o) => `<button class="btn${o === "Approve" ? " primary" : ""}" data-approve-project="${esc(a.project)}" data-approve-id="${esc(a.id)}" data-approve-answer="${esc(o)}">${esc(o)}</button>`).join("")}
+      ${(a.options || []).map((o) => `<button class="btn${/^approve$/i.test(o) ? " primary" : ""}" data-approve-project="${esc(a.project)}" data-approve-id="${esc(a.id)}" data-approve-answer="${esc(o)}">${esc(o)}</button>`).join("")}
     </div>`;
   return `
     <div class="tabs"><button aria-selected="true">Requests for your approval${approvals.length ? ` (${approvals.length})` : ""}</button></div>
