@@ -16,7 +16,9 @@ Reply with JSON only, no prose: a list of objects, one per item, in any order:
  "fix": "<reject only: what the requester can change to have it accepted>",
  "recommendation": "<tap only: what you recommend Josh taps>"}
 
-Requests (kind ask or route: an `ask:` from a project, or a `refused:` order). Josh's rule: every
+Requests (kind ask or route: an `ask:` or `vps:` from a project, or a `refused:` order). A `vps:`
+request is ferryvps work: deploys, restarts and files inside a project's own folders are routine and
+route to Ichabod; a root change that could lock the fleet out is a tap. Josh's rule: every
 request ends now in exactly one state. Pick one; leave is not allowed for a request.
 - answer: a question whose answer is in the knowledge given. Quote the sentence you answered from in
   the note.
