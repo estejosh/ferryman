@@ -52,7 +52,10 @@ LEDGER = STATE / "ledger.jsonl"
 NOTES = STATE / "notes.json"                   # which one-time notices went out
 PORT = int(os.environ.get("CHARON_PORT", "9471"))
 BIN = Path.home() / ".local" / "bin"
-ENV = {**os.environ, "PATH": f"{BIN}:{os.environ.get('PATH', '')}", "FERRYMAN_AS": "charon"}
+# ponytail: a private ferry beside this file bridges the gap until the auto-deploy installs a ferry
+# with `channel head tap`; bridge() removes it once the installed one has it.
+OWN_BIN = Path(__file__).with_name("bin")
+ENV = {**os.environ, "PATH": f"{OWN_BIN}:{BIN}:{os.environ.get('PATH', '')}", "FERRYMAN_AS": "charon"}
 LOCK = threading.Lock()
 RUNNING = threading.Event()
 
@@ -164,6 +167,14 @@ def lead_signature(proj):
     words = order.get("said") if order.get("kind") == "said" else (order.get("payload") or {}).get("text")
     words = " ".join(str(words or "").split())
     return f"held by {head.get('agent')}, named by josh: {words[:180]}" if words else f"held by {head.get('agent')}"
+
+
+def bridge():
+    own = OWN_BIN / "ferry"
+    if own.exists() and subprocess.run([str(BIN / "ferry"), "channel", "head", "tap", "--help"],
+                                       capture_output=True, timeout=30).returncode == 0:
+        own.unlink()
+        log("installed ferry has head tap: private bridge binary removed")
 
 
 def heartbeat():
@@ -614,6 +625,7 @@ def wake(reason="n8n"):
     # still a wake, so the fleet hears from it. Previously an idle or throttled wake
     # returned here without touching Marvin, and Charon went "silent" in ferry_primary
     # (and the dashboard) within 30 minutes while it was running perfectly.
+    bridge()
     heartbeat()
     if rows:
         last = dt.datetime.fromisoformat(rows[-1]["ts"])
