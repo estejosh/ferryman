@@ -13,7 +13,7 @@ run only and never logged after use.
 Every wake runs the heartbeat first, before the throttle and the budget checks: a wake it has to skip
 is still a wake, so the fleet still hears from it. The model only runs when work waits.
 
-Requests (Josh, 30 Nov and 4 Dec): every `ask:` and `refused:` order a project files ends promptly in
+Requests (Josh, 30 Nov and 4 Dec): every `ask:`, `vps:` and `refused:` order a project files ends promptly in
 exactly one state, and the requester reads it as the order's result:
 - answered (a fact from KNOWLEDGE.md),
 - accepted and queued: re-issued as an order to an agent that takes orders, with its place in that
@@ -258,8 +258,8 @@ def waiting():
             if handed_in:
                 if t.timestamp() - last > 1800:
                     items.append(("review", ch, tid, title, last))
-            elif low.startswith(("ask:", "refused:")) or "for charon" in low:
-                items.append(("ask" if low.startswith("ask:") else "route", ch, tid, title, last))
+            elif low.startswith(("ask:", "vps:", "refused:")) or "for charon" in low:
+                items.append(("ask" if low.startswith(("ask:", "vps:")) else "route", ch, tid, title, last))
     return items
 
 
