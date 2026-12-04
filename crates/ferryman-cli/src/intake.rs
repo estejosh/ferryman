@@ -205,7 +205,9 @@ pub fn notify_head(
     request: &Request,
 ) -> Result<String> {
     let Some(signer) = signer else {
-        bail!("no agent key here to sign the order to the head; a machine that has one will send it");
+        bail!(
+            "no agent key here to sign the order to the head; a machine that has one will send it"
+        );
     };
     let project = &request.project;
     let (id, title) = match request.escalations {
@@ -433,7 +435,10 @@ mod tests {
         };
         assert!(sweep_and_notify(dir.path(), &head, None).is_empty());
         let request = read(dir.path(), "late").unwrap().unwrap();
-        assert_eq!(request.escalations, 0, "a sweep with no key must not move the deadline on");
+        assert_eq!(
+            request.escalations, 0,
+            "a sweep with no key must not move the deadline on"
+        );
         assert!(notify_head(&head, None, &request).is_err());
     }
 
