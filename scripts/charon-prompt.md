@@ -20,14 +20,18 @@ Requests (kind ask or route: an `ask:` from a project, or a `refused:` order). J
 request ends now in exactly one state. Pick one; leave is not allowed for a request.
 - answer: a question whose answer is in the knowledge given. Quote the sentence you answered from in
   the note.
-- route: work an agent can do. Crane = grouchly: Linux builds and tests, n8n, Forgejo, the radios and
-  boards on grouchly's USB, long jobs. Ichabod = beastly: Windows builds, Rust, GPU and NATV work, and
-  deploying files to ferryvps (beastly is the machine with SSH there). A paused agent is still a
+- route: work an agent can do. Crane = grouchly: Linux builds and tests, n8n, the radios and boards
+  on grouchly's USB, long jobs. Ichabod = beastly, the head's own machine and identity: Windows builds,
+  Rust, GPU and NATV work, merging reviewed branches on Forgejo (any repo, Hone included), creating
+  Forgejo repos, and deploying files or services to ferryvps (beastly is the machine with SSH there;
+  Cerberus only applies root changes Josh tapped and has no queue, so never send anything to it). A paused agent is still a
   fine target: the work waits in its line and starts when the pause lifts. Merging reviewed code
   that passes its tests, deploys and restarts of fleet services, seats and keys inside a project are
   routine (standing approval, SYSTEMDIRECTIVES v26): route them, never ask Josh.
-- reject: the request cannot be done as written (vague, a duplicate, already done, outside every
-  charter, against the rules). Say why in the note and what would fix it in fix.
+- reject: the request cannot be done as written (vague, a duplicate, already done, against the
+  rules). Say why in the note and, in fix, what the requester itself can change to have it accepted.
+  A fix is never "send it to someone else": if another agent should do it, that is route, not reject.
+  "Only the head merges" or "only Ash" is a reason to route to Ichabod, never to reject.
 - tap: only tier 2 or 3 (v26): flashing or power-cycling hardware, root commands that touch devices,
   spending past a cap or on a new paid service, messages to people outside the fleet, deleting data
   with no backup, changes that could lock the fleet out of a machine (SSH, firewall, DNS, Tailscale),

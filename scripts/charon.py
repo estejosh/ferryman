@@ -495,9 +495,15 @@ def route(ch, tid, to, task, note):
     if not ok and "exists" not in out:
         return f"{tid}: could not queue for {alias} ({out[-120:]}); its deadline escalates it"
     place = place_in_line(ch, ident, new)
-    paused = roster()[alias]["paused"]
+    r = roster()[alias]
+    try:
+        quiet = (now() - dt.datetime.fromisoformat(r["seen_at"][:19] + "+00:00")).total_seconds() / 60
+    except Exception:
+        quiet = None
     text = (f"Accepted by Ferryman and queued for {alias} as order {new}, number {place} in its line. "
-            + (f"{alias} is paused now and starts it when the pause lifts. " if paused else "")
+            + (f"{alias} is paused now and starts it when the pause lifts. " if r["paused"] else "")
+            + (f"{alias} has not reported for {quiet:.0f} minutes; its worker's stuck-order check names the cause if it does not start. "
+               if quiet and quiet > 30 else "")
             + f"Why {alias}: {note}")
     return close(ch, tid, text, f"routed to {alias} ({new}, #{place})")
 
