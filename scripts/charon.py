@@ -312,6 +312,8 @@ def ferry(*args, ch=None):
     if ch:
         proj = ch[:-9] if ch.endswith("-ferryman") else ch
         ws = ["--workspace", str(ROOT / "repos" / proj)] if (ROOT / "repos" / proj).is_dir() else []
+    if args[:2] == ("channel", "head"):        # `head` takes --workspace before its subcommand
+        args, ws = (*args[:2], *ws, *args[2:]), []
     p = subprocess.run(["ferry", *args, *ws], cwd=REPO, env=ENV, capture_output=True, text=True, timeout=120)
     return p.returncode == 0, (p.stdout + p.stderr).strip()[-300:]
 
