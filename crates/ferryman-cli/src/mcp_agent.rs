@@ -1032,14 +1032,24 @@ impl Agent {
 
     /// What every level may do: claim, report progress, submit, message. A worker's files
     /// land in its own hand-ins folder, which the readers honour (ADR 0024).
-    fn require_work(&self, what: &str) -> Result<Level> {
+    ///
+    /// A pause is not checked here. It stops this machine taking on new work (`claim`), and
+    /// nothing else: a request, a message, a review or a question filed while paused goes
+    /// into the channel and waits there for whoever works it, so it is never refused and
+    /// never has to be carried by hand once the pause lifts.
+    fn require_work(&self, _what: &str) -> Result<Level> {
+        Ok(self.level())
+    }
+
+    /// A paused machine takes on no new work.
+    fn require_unpaused(&self, what: &str) -> Result<()> {
         if let Some(note) = self.paused(&self.route()) {
             return Err(denied(format!(
                 "cannot {what} while paused ({}). Tell the human",
                 short(&note, 120)
             )));
         }
-        Ok(self.level())
+        Ok(())
     }
 
     /// What a member and up may do: review, create orders, ask the human.
@@ -1879,6 +1889,7 @@ impl Agent {
             "create" => self.orders_create(&route, args),
             "show" => self.orders_show(&route, need(args, "id", "show")?),
             "claim" => {
+                self.require_unpaused("claim orders")?;
                 self.require_work("claim orders")?;
                 let id = need(args, "id", "claim")?;
                 safe_id(id)?;

@@ -1793,7 +1793,7 @@ async fn answer_question(
     {
         return Err((
             StatusCode::BAD_REQUEST,
-            "only questions about access, head agents or the lead are answered here".to_string(),
+            "only questions about access, head agents, the lead or an agent's ask are answered here".to_string(),
         ));
     }
     let answer = body.answer.trim();
@@ -1853,10 +1853,13 @@ async fn answer_question(
     })))
 }
 
-/// The question kinds the dashboard's Approve and Decline buttons answer.
-const ANSWERED_HERE: [&str; 2] = [
+/// The question kinds the dashboard's Approve and Decline buttons answer. `ask` is an
+/// agent's `ferry_ask_human`: a request that needs the master's tap (tier 2 or 3) waits
+/// here as one item with its recommendation, never as a line someone has to type.
+const ANSWERED_HERE: [&str; 3] = [
     ferryman_channel::questions::ACCESS,
     ferryman_channel::questions::HEAD,
+    "ask",
 ];
 
 /// GET /api/approvals - everything across the fleet waiting for the master's Approve or

@@ -2700,6 +2700,22 @@ enum HeadAction {
     },
     /// Give the role up.
     StepDown,
+    /// Put one action to the master as a single tap (approve, reject, send back), shown
+    /// on the dashboard's "Needs your approval". With `--text-file` it asks (once per id);
+    /// with only `--id` it prints `pending` or the master's verified answer, so a head can
+    /// carry the request on when the tap comes.
+    Tap {
+        /// The question id, e.g. `tap-<order id>`.
+        #[arg(long)]
+        id: String,
+        /// What to approve: the first line is the title, the rest says why and what
+        /// the agent recommends.
+        #[arg(long)]
+        text_file: Option<PathBuf>,
+        /// The order this tap is about, when there is one.
+        #[arg(long)]
+        order: Option<String>,
+    },
     /// Ask the master to make an agent head of this project. It shows on the dashboard's
     /// home page under "Needs your approval", with Approve and Decline.
     Ask {
@@ -13532,6 +13548,41 @@ fn channel(command: Channel) -> Result<()> {
                         println!("already asked: {id} in {}", route.project_id);
                     }
                 }
+                Some(HeadAction::Tap {
+                    id,
+                    text_file,
+                    order,
+                }) => match text_file {
+                    Some(path) => {
+                        let agent = ferryman_ops::identity::resolve(agent, &route.attachment)?;
+                        let identity = signing_identity(&route, &agent)?;
+                        let text = std::fs::read_to_string(&path)
+                            .with_context(|| format!("read {}", path.display()))?;
+                        let asked = ferryman_channel::questions::ask(
+                            &route,
+                            &identity,
+                            &id,
+                            "ask",
+                            text.trim(),
+                            &[
+                                "approve".to_string(),
+                                "reject".to_string(),
+                                "send back".to_string(),
+                            ],
+                            order.as_deref(),
+                        )?;
+                        println!("{}", if asked { "asked" } else { "already asked" });
+                    }
+                    None => {
+                        let answer = ferryman_channel::questions::read(&route, &id)
+                            .map(|q| ferryman_channel::questions::answer_to(&route, &q));
+                        match answer {
+                            None => println!("unknown"),
+                            Some(None) => println!("pending"),
+                            Some(Some(answer)) => println!("{}", answer.answer),
+                        }
+                    }
+                },
                 Some(HeadAction::StepDown) => {
                     let agent = ferryman_ops::identity::resolve(agent, &route.attachment)?;
                     if ferryman_channel::head::step_down(&route.communications, &agent)? {

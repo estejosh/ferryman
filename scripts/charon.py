@@ -1,0 +1,845 @@
+#!/usr/bin/env python3
+"""Charon (head.grouchly): the always-on head, metered.
+
+A small local service. n8n POSTs /wake every 10 minutes. Charon looks for waiting work with plain file
+reads (no model). Only when something waits, and only inside its limits, it runs one Claude Code headless
+decision call (no tools) with a per-wake budget, records the real cost in its ledger, and tells Josh through ferry notify.
+
+Limits come from fleet/names.toml (Charon.limits), overridden by fleet/charon/limits.json (the file the
+dashboard and Iris write when Josh raises them). A stop flag (fleet/charon/stop) halts every wake.
+If the ledger can't be read or written, Charon does not run. The token is read from the vault for the
+run only and never logged after use.
+
+Every wake runs the heartbeat first, before the throttle and the budget checks: a wake it has to skip
+is still a wake, so the fleet still hears from it. The model only runs when work waits.
+
+Requests (Josh, 30 Nov and 4 Dec): every `ask:` and `refused:` order a project files ends promptly in
+exactly one state, and the requester reads it as the order's result:
+- answered (a fact from KNOWLEDGE.md),
+- accepted and queued: re-issued as an order to an agent that takes orders, with its place in that
+  agent's line (a paused agent starts it when the pause lifts),
+- rejected, with the reason and what would fix it,
+- or, only for tier 2 and 3 (SYSTEMDIRECTIVES v26), put to Josh as one tap on the dashboard's Needs
+  your approval; his tap routes or rejects it with no one typing anything.
+Nothing is "left". A request still open after DEADLINE_MIN minutes escalates (`charon.py deadlines`,
+run by n8n every 5 minutes, independent of this service): to the lead (a forced pass now), then
+to the general (a stronger model that may not leave it), then a model-free end: it is routed to
+Crane, who does it or refuses it with a reason, which comes back here as a new request.
+
+Install: this file is the source of truth (scripts/charon.py in the ferryman repo). `charon.service` runs
+the copy at ~/.local/share/charon/charon.py; put this file there and restart the unit.
+"""
+import contextlib
+import datetime as dt
+import fcntl
+import json
+import os
+import re
+import subprocess
+import sys
+import threading
+import tomllib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+ROOT = Path(os.environ.get("FERRY_ROOT", "/mnt/nvme-storage/repos/ferry"))
+REPO = ROOT / "repos" / "ferryman"
+COMMS = ROOT / "comms"
+WORK = ROOT / "work"
+HOME = ROOT / "fleet" / "charon"              # stop flag, limit overrides: visible to the dashboard and Iris
+STATE = Path.home() / ".local" / "state" / "charon"
+LEDGER = STATE / "ledger.jsonl"
+NOTES = STATE / "notes.json"                   # which one-time notices went out
+PORT = int(os.environ.get("CHARON_PORT", "9471"))
+BIN = Path.home() / ".local" / "bin"
+ENV = {**os.environ, "PATH": f"{BIN}:{os.environ.get('PATH', '')}", "FERRYMAN_AS": "charon"}
+LOCK = threading.Lock()
+RUNNING = threading.Event()
+
+# Agents that take orders from a queue, so a request routed to them waits in a line that moves.
+# Cerberus (steward.ferryvps) has no queue: it acts on a steward request Josh taps, so it is never a
+# routing target; ferryvps file deploys go to Ichabod, because beastly is the machine with SSH there.
+ROUTABLE = {"Crane": "ichabod-grouchly-swarm", "Ichabod": "ichabod-beastly-swarm"}
+DEADLINE_MIN = 15                              # each escalation step, in minutes
+REQUESTS = ("ask", "route")
+
+# The projects Charon leads: its heartbeat is taken in each, so ferry_primary shows it alive there.
+LEADS = [p.strip() for p in os.environ.get("CHARON_LEADS", "ferryman,hone").split(",") if p.strip()]
+
+# The charter values. Used only when fleet/names.toml cannot be read, so a broken names file is not a
+# reason to start spending without a ceiling.
+CHARTER = {
+    "per_wake_usd": 0.50,
+    "per_day_usd": 2.00,
+    "per_month_usd": 50.00,
+    "warn_at": 0.80,
+    "min_wake_interval_min": 10,
+    "priced_as": "api",
+}
+
+
+def now():
+    return dt.datetime.now(dt.timezone.utc)
+
+
+def log(msg):
+    print(f"{now():%Y-%m-%dT%H:%M:%SZ} {msg}", flush=True)
+
+
+# ---------------------------------------------------------------- limits and meter
+
+def limits():
+    lim = dict(CHARTER)
+    try:
+        names = tomllib.load(open(ROOT / "fleet" / "names.toml", "rb"))
+        lim.update(next(a for a in names["agent"] if a["alias"] == "Charon")["limits"])
+    except Exception as e:
+        log(f"names.toml unreadable, using the charter limits: {e}")
+    over = HOME / "limits.json"                # raised by Josh from the dashboard or Telegram
+    if over.exists():
+        lim = {**lim, **json.loads(over.read_text())}
+    return lim
+
+
+def ledger():
+    """Every wake so far. Raises if the meter can't be read: then Charon does not run."""
+    STATE.mkdir(parents=True, exist_ok=True)
+    LEDGER.touch()
+    with open(LEDGER, "a"):                     # must be writable too
+        pass
+    return [json.loads(l) for l in LEDGER.read_text().splitlines() if l.strip()]
+
+
+def spent(rows):
+    t = now()
+    day = sum(r["cost_usd"] for r in rows if r["ts"][:10] == t.strftime("%Y-%m-%d"))
+    month = sum(r["cost_usd"] for r in rows if r["ts"][:7] == t.strftime("%Y-%m"))
+    return day, month
+
+
+def notes():
+    try:
+        return json.loads(NOTES.read_text())
+    except Exception:
+        return {}
+
+
+def once(key, **kw):
+    """Send a notice only once per key (a day, a month)."""
+    n = notes()
+    if n.get(key):
+        return
+    notify(**kw)
+    n[key] = now().isoformat()
+    NOTES.write_text(json.dumps(n))
+
+
+def lead_holders():
+    """Where Marvin is held per project and by whom, read from the channel folders on disk.
+    The channel is the truth here: no CLI, no network, no failure mode of its own."""
+    out = {}
+    for proj in LEADS:
+        folder = COMMS / f"{proj}-ferryman" / "marvin"
+        best, who = None, None
+        for f in folder.glob("holding.*.json") if folder.is_dir() else []:
+            try:
+                h = json.loads(f.read_text())
+                touched = dt.datetime.fromisoformat(h["touched_at"])
+            except Exception:
+                continue
+            if best is None or touched > best:
+                best, who = touched, h.get("agent")
+        out[proj] = who
+    return out
+
+
+def lead_signature(proj):
+    """What the master said when it appointed the holder, one short line, for for-ash.md."""
+    who = lead_holders().get(proj)
+    try:
+        head = json.loads((COMMS / f"{proj}-ferryman" / "head" / f"{who}.json").read_text(encoding="utf-8-sig"))
+    except Exception:
+        return "no appointment found"
+    order = head.get("order") or {}
+    words = order.get("said") if order.get("kind") == "said" else (order.get("payload") or {}).get("text")
+    words = " ".join(str(words or "").split())
+    return f"held by {head.get('agent')}, named by josh: {words[:180]}" if words else f"held by {head.get('agent')}"
+
+
+def heartbeat():
+    """Charon's liveness: hold Marvin as 'charon' and touch it every wake, so ferry_primary
+    shows Charon alive for the projects it leads. Best effort: a missed touch is fixed on the
+    next wake. A refusal is logged, never swallowed silently, and written to for-ash.md: being
+    'not head yet' must not look like being alive."""
+    refused = []
+    for proj in LEADS:
+        ws = ROOT / "repos" / proj
+        if not ws.is_dir():
+            refused.append(f"{proj}: no workspace at {ws}")
+            continue
+        try:
+            p = subprocess.run(
+                ["ferry", "marvin", "take", "--agent", "charon",
+                 "--note", "Charon heartbeat (always-on head)",
+                 "--workspace", str(ws)],
+                cwd=ws, env=ENV, capture_output=True, text=True, timeout=60)
+            if p.returncode != 0:
+                refused.append(f"{proj}: {(p.stdout + p.stderr).strip()[-300:]}")
+        except Exception as e:
+            refused.append(f"{proj}: {e}")
+    if refused:
+        log("heartbeat refused: " + " | ".join(refused))
+        try:
+            holders = lead_holders()
+            with open(HOME / "for-ash.md", "a") as f:
+                f.write(f"\n## {now():%Y-%m-%d %H:%M}Z heartbeat refused\n"
+                        + "".join(f"- {r}\n" for r in refused)
+                        + "".join(f"- {proj}: {lead_signature(proj)}\n" for proj in LEADS if holders.get(proj) != "charon"))
+        except Exception as e:
+            log(f"for-ash.md not writable: {e}")
+    return refused
+
+
+def notify(text, level="info", state="done", subject="wake"):
+    try:
+        subprocess.run(["ferry", "notify", "send", "--source", "charon", "--subject", subject,
+                        "--state", state, "--level", level, "--text", text],
+                       cwd=REPO, env=ENV, capture_output=True, timeout=60)
+    except Exception as e:
+        log(f"notify failed: {e}")
+
+
+def held(names):
+    """A claim that its agent has not released. A released claim left behind is not work in hand:
+    reading it as one is how a request Ichabod let go of sat for an hour."""
+    claims = {n[6:-5] for n in names if n.startswith("claim.") and n.endswith(".json")}
+    released = {n[8:-5] for n in names if n.startswith("release.") and n.endswith(".json")}
+    return bool(claims - released)
+
+
+def waiting():
+    items = []
+    t = now()
+    for ch in sorted(os.listdir(COMMS)):
+        td = COMMS / ch / "tasks"
+        if not td.is_dir():
+            continue
+        for tid in os.listdir(td):
+            tp = td / tid
+            if not tp.is_dir():
+                continue
+            names = os.listdir(tp)
+            if any(n.startswith(("review", "kill", "cancel", "retire", "superseded")) for n in names):
+                continue
+            handed_in = any(n.startswith("result") for n in names)
+            if not handed_in and held(names):
+                continue                        # a worker has it
+            if any(n.startswith("interrupt") and "kill" in (tp / n).read_text(errors="ignore") for n in names):
+                continue
+            try:
+                o = json.loads((tp / "order.json").read_text(encoding="utf-8-sig"))
+            except Exception:
+                continue
+            title = ((o.get("payload") or {}).get("task") or "").strip().splitlines()
+            title = title[0].lstrip("# ").strip() if title else tid
+            low = title.lower()
+            last = max((tp / n).stat().st_mtime for n in names)
+            if handed_in:
+                if t.timestamp() - last > 1800:
+                    items.append(("review", ch, tid, title, last))
+            elif low.startswith(("ask:", "refused:")) or "for charon" in low:
+                items.append(("ask" if low.startswith("ask:") else "route", ch, tid, title, last))
+    return items
+
+
+# ---------------------------------------------------------------- one wake
+#
+# Python does everything mechanical: gathers a short dossier per item, sorts code from non-code by the
+# hand-in's file paths (deterministic), and carries out the verdicts through the ferry CLI. The model makes
+# one decision call with no tools and a small system prompt, so a wake costs cents, not dollars.
+
+LIGHT = re.compile(r"(^|/)(docs?/|tests?/|test_|.*_test\.|.*\.md$|.*\.txt$|CHANGELOG|LICENSE|"
+                   r"Cargo\.lock$|package-lock\.json$|pnpm-lock\.yaml$|yarn\.lock$|poetry\.lock$|uv\.lock$|"
+                   r"requirements.*\.txt$)")
+PER_WAKE_ITEMS = 6
+
+SYSTEM = (Path(__file__).with_name("charon-prompt.md").read_text(encoding="utf-8").strip()
+          if Path(__file__).with_name("charon-prompt.md").exists() else "")
+
+
+
+def _read(p, n):
+    try:
+        return Path(p).read_text(encoding="utf-8-sig", errors="ignore")[:n]
+    except Exception:
+        return ""
+
+
+def dossier(kind, ch, tid):
+    tp = COMMS / ch / "tasks" / tid
+    o = json.loads(_read(tp / "order.json", 200000) or "{}")
+    d = {"id": tid, "project": ch, "kind": kind,
+         "order": ((o.get("payload") or {}).get("task") or "")[:900]}
+    results = sorted(tp.glob("result*.json"))
+    if results:
+        r = json.loads(_read(results[-1], 400000) or "{}").get("payload") or {}
+        ev = r.get("evidence") or {}
+        d["engine"] = f"{r.get('engine')}/{r.get('model')}"
+        d["changed_commits"] = ev.get("head_before") != ev.get("head_after") if ev.get("git") else None
+        d["output"] = str(r.get("output") or "")[-900:]
+    proj = ch[:-9] if ch.endswith("-ferryman") else ch
+    files = []
+    for hj in (WORK / proj).glob(f"*{tid}*/handin.patch"):
+        files += re.findall(r"^diff --git a/(\S+)", _read(hj, 2_000_000), re.M)
+    d["files"] = sorted(set(files))[:40]
+    d["code"] = bool(files) and not all(LIGHT.search(f) for f in files)
+    return d
+
+
+def ferry(*args, ch=None):
+    ws = []
+    if ch:
+        proj = ch[:-9] if ch.endswith("-ferryman") else ch
+        ws = ["--workspace", str(ROOT / "repos" / proj)] if (ROOT / "repos" / proj).is_dir() else []
+    p = subprocess.run(["ferry", *args, *ws], cwd=REPO, env=ENV, capture_output=True, text=True, timeout=120)
+    return p.returncode == 0, (p.stdout + p.stderr).strip()[-300:]
+
+
+def roster():
+    """Who a request can be routed to, and whether each is paused, from the ferryman channel."""
+    out = {}
+    for alias, ident in ROUTABLE.items():
+        try:
+            p = json.loads((COMMS / "ferryman-ferryman" / "presence" / f"{ident}.json").read_text(encoding="utf-8-sig"))
+            out[alias] = {"identity": ident, "paused": bool(p.get("paused")), "seen_at": p.get("seen_at")}
+        except Exception:
+            out[alias] = {"identity": ident, "paused": None, "seen_at": None}
+    return out
+
+
+GENERAL = ("\n\nYou are the general for these items: they were not ended in time. leave is not allowed. "
+           "Each request must get answer, route, reject or tap.")
+
+
+def decide(dossiers, budget, model="sonnet", general=False):
+    token = subprocess.run(["ferry", "channel", "secret", "get", "BEASTLY_CHARON"], cwd=REPO, env=ENV,
+                           capture_output=True, text=True, timeout=60).stdout.strip()
+    if not token:
+        raise RuntimeError("no token")
+    env = {k: v for k, v in ENV.items() if k != "ANTHROPIC_API_KEY"}
+    env["CLAUDE_CODE_OAUTH_TOKEN"] = token
+    run_dir = STATE / "run"
+    run_dir.mkdir(parents=True, exist_ok=True)           # empty: no project files load
+    knowledge = _read(ROOT / "KNOWLEDGE.md", 24000) if any(d["kind"] == "ask" for d in dossiers) else ""
+    prompt = ("Knowledge (for ask: items):\n" + knowledge + "\n\n" if knowledge else "") + \
+             "Agents you may route to:\n" + json.dumps(roster(), indent=1) + "\n\n" + \
+             "Items:\n" + json.dumps(dossiers, ensure_ascii=False, indent=1)
+    try:
+        p = subprocess.run(
+            ["claude", "-p", prompt, "--system-prompt", system_prompt() + (GENERAL if general else ""), "--tools", "",
+             "--setting-sources", "", "--no-session-persistence",
+             "--output-format", "json", "--model", model,
+             "--max-turns", "2", "--max-budget-usd", f"{budget:.2f}"],
+            cwd=run_dir, env=env, capture_output=True, text=True, timeout=600, stdin=subprocess.DEVNULL)
+    finally:
+        token = env["CLAUDE_CODE_OAUTH_TOKEN"] = ""
+    out = json.loads(p.stdout or "{}")
+    cost = float(out.get("total_cost_usd") or 0)
+    text = (out.get("result") or "").strip()
+    m = re.search(r"\[.*\]", text, re.S)
+    verdicts = json.loads(m.group(0)) if m else []
+    err = "" if verdicts else (out.get("subtype") or p.stderr[-200:] or "no verdicts").strip()
+    return cost, verdicts, err
+
+
+def act(v, d, josh, ash):
+    """Carry out one verdict. Returns a short line for the report."""
+    tid, ch, verdict, note = v.get("id"), v.get("project"), v.get("verdict"), (v.get("note") or "").strip()
+    if d is None:
+        return f"{tid}: unknown item, ignored"
+    if d.get("code") and verdict == "accept":
+        verdict = "josh"                                  # code never accepted by Charon
+    if verdict == "answer" and d["kind"] == "ask" and v.get("answer"):
+        ok1, o1 = ferry("channel", "claim", tid, ch=ch)
+        ok2, o2 = ferry("channel", "submit", tid, "--result", v["answer"], ch=ch) if ok1 else (False, o1)
+        return f"{tid}: answered" if ok2 else f"{tid}: answer not filed ({o2[-120:]})"
+    if d["kind"] in REQUESTS:
+        if verdict == "route":
+            return route(ch, tid, v.get("to"), v.get("task") or order_text(ch, tid), note)
+        if verdict == "reject":
+            fix = (v.get("fix") or "").strip()
+            return close(ch, tid, f"Rejected by Ferryman: {note}" + (f" To fix: {fix}" if fix else ""), "rejected")
+        if verdict == "tap":
+            return tap(ch, tid, v.get("to"), v.get("task") or order_text(ch, tid), note, v.get("recommendation") or "")
+        return f"{tid}: not ended ({verdict}: {note[:80]}); its deadline escalates it"
+    if verdict == "accept":
+        ok, o = ferry("channel", "review", tid, "--accept", "--notes", f"Charon: {note}", ch=ch)
+        if ok:
+            return f"{tid}: accepted ({note})"
+        ash.append(f"- {ch} {tid}: accept — {note}")
+        return f"{tid}: accept recommended to Ash (not head yet)"
+    if verdict == "send_back":
+        ok, o = ferry("channel", "review", tid, "--notes", f"Charon: {note}", ch=ch)
+        if ok:
+            return f"{tid}: sent back ({note})"
+        ash.append(f"- {ch} {tid}: send back — {note}")
+        return f"{tid}: send-back recommended to Ash (not head yet)"
+    if verdict == "josh":
+        josh.append(f"{tid} ({ch[:-9] if ch.endswith('-ferryman') else ch}): {note[:80]}")
+        return f"{tid}: code change, to Josh"
+    ash.append(f"- {ch} {tid}: left — {note}")
+    return f"{tid}: left ({note})"
+
+
+
+# ---------------------------------------------------------------- how a request ends
+
+def order_json(ch, tid):
+    try:
+        return json.loads((COMMS / ch / "tasks" / tid / "order.json").read_text(encoding="utf-8-sig"))
+    except Exception:
+        return {}
+
+
+def order_created(ch, tid):
+    try:
+        return dt.datetime.fromisoformat(order_json(ch, tid)["created_at"][:19] + "+00:00")
+    except Exception:
+        return now()
+
+
+def order_text(ch, tid):
+    return ((order_json(ch, tid).get("payload") or {}).get("task") or "").strip()
+
+
+@contextlib.contextmanager
+def exclusive():
+    """One actor at a time across processes: the service's wake and the n8n deadline run."""
+    STATE.mkdir(parents=True, exist_ok=True)
+    with open(STATE / "act.lock", "w") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(f, fcntl.LOCK_UN)
+
+
+def place_in_line(ch, ident, tid):
+    """How many open, unclaimed orders addressed to `ident` in this channel came before `tid`."""
+    td = COMMS / ch / "tasks"
+    mine = order_created(ch, tid)
+    n = 0
+    for other in os.listdir(td):
+        tp = td / other
+        if other == tid or not tp.is_dir():
+            continue
+        names = os.listdir(tp)
+        if held(names) or any(x.startswith(("result", "review", "kill", "cancel", "retire", "superseded")) for x in names):
+            continue
+        try:
+            o = json.loads((tp / "order.json").read_text(encoding="utf-8-sig"))
+        except Exception:
+            continue
+        if o.get("assigned_to") == ident and order_created(ch, other) < mine:
+            n += 1
+    return n + 1
+
+
+def close(ch, tid, text, how):
+    """End a request: its result is the answer the requester reads. Charon claims it, files the
+    result and accepts it, so it leaves every queue."""
+    ok1, o1 = ferry("channel", "claim", tid, ch=ch)
+    ok2, o2 = ferry("channel", "submit", tid, "--result", text, ch=ch) if ok1 else (False, o1)
+    if not ok2:
+        return f"{tid}: could not file the {how} result ({o2[-120:]}); its deadline escalates it"
+    ferry("channel", "review", tid, "--accept", "--notes", f"Charon: {how}", ch=ch)
+    return f"{tid}: {how}"
+
+
+def scratch(name, text):
+    d = STATE / "run" / "orders"
+    d.mkdir(parents=True, exist_ok=True)
+    f = d / name
+    f.write_text(text, encoding="utf-8")
+    return f
+
+
+def route(ch, tid, to, task, note):
+    """Accepted and queued: re-issue the request as an order to an agent with a queue, then close
+    the request with the new order's id and its place in that agent's line."""
+    alias = next((a for a in ROUTABLE if a.lower() == str(to or "").lower()
+                  or ROUTABLE[a] == to), None)
+    if not alias:
+        return f"{tid}: route to '{to}' refused (no queue there); its deadline escalates it"
+    ident, new = ROUTABLE[alias], f"{tid}-r"[:120]
+    f = scratch(f"{new}.md", f"{task.strip()}\n\nFrom Ferryman: {note}\nRequest: {tid} in {ch}.\n"
+                             f"If this is outside your charter, refuse it with the reason; it comes back to Charon.\n")
+    try:
+        ok, out = ferry("channel", "order", "--id", new, "--to", ident, "--task-file", str(f),
+                        "--requires-review", "--agent", "charon", ch=ch)
+    finally:
+        f.unlink(missing_ok=True)
+    if not ok and "exists" not in out:
+        return f"{tid}: could not queue for {alias} ({out[-120:]}); its deadline escalates it"
+    place = place_in_line(ch, ident, new)
+    paused = roster()[alias]["paused"]
+    text = (f"Accepted by Ferryman and queued for {alias} as order {new}, number {place} in its line. "
+            + (f"{alias} is paused now and starts it when the pause lifts. " if paused else "")
+            + f"Why {alias}: {note}")
+    return close(ch, tid, text, f"routed to {alias} ({new}, #{place})")
+
+
+def taps():
+    try:
+        return json.loads((STATE / "taps.json").read_text())
+    except Exception:
+        return {}
+
+
+def tap(ch, tid, to, task, note, recommendation):
+    """Tier 2 or 3: one tap for Josh on Needs your approval. Approve routes it, reject closes it."""
+    qid = f"tap-{tid}"[:120]
+    first = " ".join(task.strip().splitlines()[0].lstrip("# ").split())[:110] if task.strip() else tid
+    f = scratch(f"{qid}.md", f"{first}\nRecommendation: {recommendation or 'approve'} (then {to or 'Crane'} does it).\n"
+                             f"Why it needs you: {note}\nRequest {tid} in {ch[:-9] if ch.endswith('-ferryman') else ch}.")
+    try:
+        ok, out = ferry("channel", "head", "tap", "--id", qid, "--text-file", str(f), "--order", tid,
+                        "--agent", "charon", ch=ch)
+    finally:
+        f.unlink(missing_ok=True)
+    if not ok:
+        return f"{tid}: tap not filed ({out[-120:]}); its deadline escalates it"
+    t = taps()
+    t[qid] = {"ch": ch, "tid": tid, "to": to or "Crane", "task": task, "note": note, "at": now().isoformat()}
+    (STATE / "taps.json").write_text(json.dumps(t))
+    notify(f"One tap waiting on Needs your approval: {first}. Ferryman recommends {recommendation or 'approve'}.",
+           level="act", state="waiting", subject="tap")
+    return f"{tid}: put to Josh as one tap ({qid})"
+
+
+def check_taps():
+    """Carry each answered tap on: approve routes the request, reject or send back closes it."""
+    t, lines = taps(), []
+    for qid, r in list(t.items()):
+        ok, out = ferry("channel", "head", "tap", "--id", qid, ch=r["ch"])
+        answer = out.strip().splitlines()[-1].strip() if ok and out.strip() else ""
+        if answer in ("", "pending"):
+            continue
+        if answer == "approve":
+            lines.append(route(r["ch"], r["tid"], r["to"], r["task"], f"Josh approved. {r['note']}"))
+        elif answer == "unknown":
+            lines.append(close(r["ch"], r["tid"], "The approval question for this request was lost; file it again.", "rejected"))
+        else:
+            lines.append(close(r["ch"], r["tid"], f"Josh answered '{answer}' on the tap: not done. File it again with what he asked for.", "rejected by Josh"))
+        del t[qid]
+    (STATE / "taps.json").write_text(json.dumps(t))
+    return lines
+
+
+def ended(ch, tid):
+    """Whether a request reached one of its end states, or waits on Josh's tap."""
+    tp = COMMS / ch / "tasks" / tid
+    try:
+        names = os.listdir(tp)
+    except OSError:
+        return True
+    return (any(n.startswith(("result", "review", "kill", "cancel", "retire", "superseded")) for n in names)
+            or held(names) or f"tap-{tid}"[:120] in taps())
+
+
+def deadlines():
+    """The watchdog (n8n, every 5 minutes; does not need the service up). A request open
+    DEADLINE_MIN minutes goes to the lead (a forced pass now), twice that to the general (a stronger
+    model that may not leave it), three times that to a model-free end: routed to Crane."""
+    if (HOME / "stop").exists():
+        return {"ran": False, "why": "stopped"}
+    with exclusive():
+        lines = check_taps()
+        steps_path = STATE / "deadlines.json"
+        try:
+            steps = json.loads(steps_path.read_text())
+        except Exception:
+            steps = {}
+        # The clock starts when a request was filed, or when the watchdog first ran, whichever is
+        # later: the backlog that predates it goes through the lead and the general too, rather
+        # than all of it landing on Crane at once.
+        start = dt.datetime.fromisoformat(steps.setdefault("_start", now().isoformat()))
+        due = {1: [], 2: [], 3: []}
+        for kind, ch, tid, title, last in waiting():
+            if kind not in REQUESTS or ended(ch, tid):
+                continue
+            age = (now() - max(order_created(ch, tid), start)).total_seconds() / 60
+            step = min(3, int(age // DEADLINE_MIN))
+            key = f"{ch}/{tid}"
+            if step > steps.get(key, 0):
+                due[step].append((kind, ch, tid, title, last))
+                steps[key] = step
+        steps_path.write_text(json.dumps(steps))
+        for kind, ch, tid, title, last in due[3]:
+            lines.append(route(ch, tid, "Crane", order_text(ch, tid) or title,
+                               f"no decision within {3 * DEADLINE_MIN} minutes, so it goes to the generalist worker; "
+                               "Crane does it or refuses it with the reason. If it is tier 2 or 3 (hardware, root on devices, "
+                               "spend, outside messages, data with no backup, lockout risk), refuse it saying so: "
+                               "Charon then puts it to Josh as one tap"))
+        rows, lim = ledger(), limits()
+        day, month = spent(rows)
+        for step, model, reason in ((2, "opus", "deadline:general"), (1, "sonnet", "deadline:lead")):
+            items = due[step][:PER_WAKE_ITEMS]
+            budget = round(min(lim["per_wake_usd"], lim["per_day_usd"] - day, lim["per_month_usd"] - month), 2)
+            if not items:
+                continue
+            if budget < 0.05:
+                lines.append(f"{len(items)} requests past step {step}, no budget left; step 3 ends them")
+                continue
+            out = judge(items, budget, lim, day, month, reason, model=model, general=step == 2)
+            day += out.get("cost_usd", 0)
+            month += out.get("cost_usd", 0)
+            lines += out.get("done", [])
+        if lines:
+            log("deadlines: " + " | ".join(lines))
+        return {"ran": True, "done": lines}
+
+
+def wake(reason="n8n"):
+    if (HOME / "stop").exists():
+        return {"ran": False, "why": "stopped"}
+    try:
+        rows = ledger()
+        lim = limits()
+    except Exception as e:
+        once(f"meter-{now():%Y-%m-%d}", text=f"Charon can't read its meter, so it is not running: {e}",
+             level="urgent", state="failed", subject="meter")
+        return {"ran": False, "why": f"meter unreadable: {e}"}
+    # Liveness first: before the throttle and before the budget. A wake it has to skip is
+    # still a wake, so the fleet hears from it. Previously an idle or throttled wake
+    # returned here without touching Marvin, and Charon went "silent" in ferry_primary
+    # (and the dashboard) within 30 minutes while it was running perfectly.
+    heartbeat()
+    if rows:
+        last = dt.datetime.fromisoformat(rows[-1]["ts"])
+        if (now() - last).total_seconds() < lim["min_wake_interval_min"] * 60:
+            return {"ran": False, "why": "too soon", "heartbeat": True}
+    day, month = spent(rows)
+    seen = {}                                            # items already judged and left: skip a day
+    try:
+        seen = json.loads((STATE / "seen.json").read_text())
+    except Exception:
+        pass
+    today = f"{now():%Y-%m-%d}"
+    items = [i for i in waiting() if seen.get(f"{i[1]}/{i[2]}") not in (today, "josh")
+             and not (i[0] in REQUESTS and ended(i[1], i[2]))]
+    if not items:
+        return {"ran": False, "why": "nothing waiting", "day": day, "month": month, "heartbeat": True}
+    if month >= lim["per_month_usd"]:
+        once(f"month-cap-{now():%Y-%m}", level="urgent", state="waiting", subject="limit",
+             text=f"Charon hit its monthly limit (${month:.2f} of ${lim['per_month_usd']:.0f}) and stopped until next month. {len(items)} items waiting.")
+        return {"ran": False, "why": "month limit", "month": month}
+    if day >= lim["per_day_usd"]:
+        once(f"day-cap-{today}", level="act", state="waiting", subject="limit",
+             text=f"Charon hit today's limit (${day:.2f} of ${lim['per_day_usd']:.2f}) and resumes tomorrow. {len(items)} items waiting.")
+        return {"ran": False, "why": "day limit", "day": day}
+    budget = round(min(lim["per_wake_usd"], lim["per_day_usd"] - day, lim["per_month_usd"] - month), 2)
+    if budget < 0.05:
+        return {"ran": False, "why": "budget too small", "budget": budget}
+
+    for line in check_taps():
+        log(line)
+    # asks first, then routing, then reviews; newest first within each (Josh: clear newest first)
+    items.sort(key=lambda i: ({"ask": 0, "route": 1, "review": 2}[i[0]], -i[4]))
+    return judge(items[:PER_WAKE_ITEMS], budget, lim, day, month, reason)
+
+
+def judge(items, budget, lim, day, month, reason="manual", model="sonnet", general=False):
+    """One wake engine, for items already chosen and a budget already checked: a dossier per
+    item, the one decision call for the non-code ones, the verdicts carried out, the real cost
+    recorded. Shared by the service (`wake`) and `charon.py judge`."""
+    dossiers = [dossier(k, ch, tid) for k, ch, tid, _, _ in items]
+    by_id = {(d["project"], d["id"]): d for d in dossiers}
+    started = now()
+    lines, josh, ash = [], [], []
+    try:
+        cost, verdicts, err = decide([d for d in dossiers if not d["code"]], budget, model, general) \
+            if any(not d["code"] for d in dossiers) else (0.0, [], "")
+    except Exception as e:
+        cost, verdicts, err = 0.0, [], str(e)[:200]
+    for d in dossiers:                                   # code hand-ins go to Josh without a model call
+        if d["code"]:
+            verdicts.append({"id": d["id"], "project": d["project"], "verdict": "josh",
+                             "note": f"{len(d['files'])} files: " + ", ".join(d["files"][:3])})
+    seen = {}                                            # items already judged and left: skip a day
+    try:
+        seen = json.loads((STATE / "seen.json").read_text())
+    except Exception:
+        pass
+    today = f"{now():%Y-%m-%d}"
+    for v in verdicts:
+        lines.append(act(v, by_id.get((v.get("project"), v.get("id"))), josh, ash))
+        seen[f"{v.get('project')}/{v.get('id')}"] = "josh" if v.get("verdict") == "josh" else today
+    (STATE / "seen.json").write_text(json.dumps(seen))
+    if josh:
+        notify("Code changes waiting for you: " + "; ".join(josh), level="act", state="waiting",
+               subject="code-reviews")
+    if ash:
+        with open(HOME / "for-ash.md", "a") as f:
+            f.write(f"\n## {now():%Y-%m-%d %H:%M}Z\n" + "\n".join(ash) + "\n")
+    row = {"ts": started.isoformat(), "secs": int((now() - started).total_seconds()), "cost_usd": round(cost, 4),
+           "budget_usd": budget, "items": [i[2] for i in items], "reason": reason,
+           "done": lines, "error": err}
+    with open(LEDGER, "a") as f:
+        f.write(json.dumps(row) + "\n")
+    day, month = day + cost, month + cost
+    notify(f"Charon: {len(lines)} items ({'; '.join(lines)[:250]}) ${cost:.2f}; today ${day:.2f} of ${lim['per_day_usd']:.2f}",
+           level="act" if err else "info", state="failed" if err else "done")
+    if month >= lim["warn_at"] * lim["per_month_usd"]:
+        once(f"month-warn-{now():%Y-%m}", level="act", state="waiting", subject="limit",
+             text=f"Charon has used ${month:.2f} of its ${lim['per_month_usd']:.0f} this month (80%).")
+    return {"ran": True, **row}
+
+
+def status():
+    rows = ledger()
+    day, month = spent(rows)
+    lim = limits()
+    last = rows[-1] if rows else None
+    # The last time the fleet heard from Charon, which is the holding it touches every wake,
+    # not the last wake that spent money. A quiet Charon that is heartbeating is alive.
+    # The worker checks out a clone under repos/<project>, where the channel lives; both are
+    # tried so the answer does not depend on which layout this machine has.
+    beats = {}
+    for proj in LEADS:
+        for ws in (ROOT / "repos" / proj, COMMS / f"{proj}-ferryman"):
+            try:
+                h = json.loads((ws / "marvin" / "holding.charon.json").read_text())
+                if h.get("signed_by") == "charon":
+                    beats[proj] = h.get("touched_at")
+                    break
+            except Exception:
+                continue
+    beat = max(beats.values(), default=None)
+    return {"stopped": (HOME / "stop").exists(), "running": RUNNING.is_set(), "today_usd": round(day, 2),
+            "month_usd": round(month, 2), "limits": lim,
+            "wakes_today": sum(1 for r in rows if r["ts"][:10] == f"{now():%Y-%m-%d}"),
+            "heartbeat_at": beat, "leads": LEADS, "last": last}
+
+
+# ---------------------------------------------------------------- local HTTP (127.0.0.1 only)
+
+class H(BaseHTTPRequestHandler):
+    def _send(self, code, body):
+        b = json.dumps(body).encode()
+        self.send_response(code)
+        self.send_header("content-type", "application/json")
+        self.send_header("content-length", str(len(b)))
+        self.end_headers()
+        self.wfile.write(b)
+
+    def do_GET(self):
+        if self.path == "/status":
+            return self._send(200, status())
+        self._send(404, {"error": "not found"})
+
+    def do_POST(self):
+        HOME.mkdir(parents=True, exist_ok=True)
+        if self.path == "/wake":
+            if RUNNING.is_set() or not LOCK.acquire(blocking=False):
+                return self._send(200, {"ran": False, "why": "already running"})
+            RUNNING.set()
+
+            def go():
+                try:
+                    with exclusive():
+                        log(json.dumps(wake()))
+                except Exception as e:
+                    log(f"wake failed: {e}")
+                finally:
+                    RUNNING.clear()
+                    LOCK.release()
+            threading.Thread(target=go, daemon=True).start()
+            return self._send(202, {"started": True})
+        if self.path == "/stop":
+            (HOME / "stop").write_text(now().isoformat())
+            notify("Charon stopped. No wakes until it is started again.", level="act", state="stopped", subject="switch")
+            return self._send(200, {"stopped": True})
+        if self.path == "/start":
+            (HOME / "stop").unlink(missing_ok=True)
+            notify("Charon started again.", level="act", state="running", subject="switch")
+            return self._send(200, {"stopped": False})
+        self._send(404, {"error": "not found"})
+
+    def log_message(self, *a):
+        pass
+
+
+# The guide for the model, kept in this module so `charon.py prompt` can print exactly what it reads.
+PROMPT = Path(__file__).with_name("charon-prompt.md")
+
+
+def system_prompt():
+    """The system prompt: charon-prompt.md beside this file when it is there (so the guide can
+    change without touching code), the built-in text otherwise."""
+    try:
+        text = PROMPT.read_text(encoding="utf-8").strip()
+    except Exception:
+        text = ""
+    return text or SYSTEM
+
+
+def judge_command(items, budget=None, reason="manual"):
+    """`charon.py judge [--budget USD] [id ...]`: one wake's decisions, now. Mostly for a head
+    that works by hand: same dossiers, same guide, same limits checked against the same meter."""
+    rows = ledger()
+    lim = limits()
+    day, month = spent(rows)
+    if budget is None:
+        budget = round(min(lim["per_wake_usd"], lim["per_day_usd"] - day, lim["per_month_usd"] - month), 2)
+    if (HOME / "stop").exists():                       # stopped: never look, never wake the model
+        print("stopped: fleet/charon/stop exists, so nothing is judged. Start Charon to judge again")
+        return 1
+    if items:
+        wanted = set(items)
+        chosen = [i for i in waiting() if i[2] in wanted]
+        missing = wanted - {i[2] for i in chosen}
+        for tid in sorted(missing):
+            print(f"{tid}: not waiting (no order, claimed, or already answered)")
+    else:
+        chosen = sorted(waiting(), key=lambda i: ({"ask": 0, "route": 1, "review": 2}[i[0]], -i[4]))
+        chosen = chosen[:PER_WAKE_ITEMS]
+    if not chosen:
+        print("nothing waiting")
+        return 0
+    if budget < 0.05:
+        print(f"budget too small: ${budget:.2f} left on the meter today")
+        return 1
+    with exclusive():
+        out = judge(chosen, budget, lim, day, month, reason)
+    print(json.dumps(out, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    args = sys.argv[1:]
+    if args[:1] == ["status"]:
+        print(json.dumps(status(), indent=2))
+    elif args[:1] == ["waiting"]:
+        for i in waiting():
+            print(*i[:4], sep=" | ")
+    elif args[:1] == ["prompt"]:
+        print(system_prompt())
+    elif args[:1] == ["judge"]:
+        budget, ids, rest = None, [], args[1:]
+        while rest:
+            if rest[0] == "--budget" and len(rest) > 1:
+                budget, rest = float(rest[1]), rest[2:]
+            else:
+                ids.append(rest[0])
+                rest = rest[1:]
+        sys.exit(judge_command(ids, budget))
+    elif args[:1] == ["deadlines"]:
+        print(json.dumps(deadlines(), indent=2))
+    elif args[:1] == ["wake"]:
+        with exclusive():
+            print(json.dumps(wake("manual"), indent=2))
+    else:
+        HOME.mkdir(parents=True, exist_ok=True)
+        log(f"charon listening on 127.0.0.1:{PORT}")
+        ThreadingHTTPServer(("127.0.0.1", PORT), H).serve_forever()
