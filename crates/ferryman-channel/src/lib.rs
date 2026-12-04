@@ -1579,6 +1579,20 @@ pub fn claim_order(route: &ProjectRoute, order_id: &str, agent: &str) -> Result<
     if !is_safe_component(order_id) {
         bail!("order id must be a path-safe identifier")
     }
+    // A finished order is never run again (directives v26): accepted, done or killed
+    // orders refuse every new claim, whatever the caller. A holder that already claimed
+    // it keeps its claim, so it can still see the kill and let go.
+    if !agent_task_dir(route, order_id, agent)
+        .join(format!("claim.{agent}.json"))
+        .exists()
+        && let Ok(task) = read_task(route, order_id)
+        && matches!(
+            task.state(),
+            TaskState::Accepted | TaskState::Done | TaskState::Killed { .. }
+        )
+    {
+        bail!("{order_id} is finished (accepted, done or killed); it is not claimed again")
+    }
     // A seat's own orders are the seat's: no other name claims them, whatever the caller
     // (CLI, MCP, a worker's loop). Gated here, where every claim routes through.
     if let Ok(task) = read_task(route, order_id)

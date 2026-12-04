@@ -1666,10 +1666,10 @@ mod tests {
         assert_eq!(task.claims.len(), 1, "its claim is read from its folder");
         assert_eq!(task.results.len(), 1, "and its signed result");
 
-        // A Member's claim still goes to the channel.
-        crate::claim_order(&f.route, "t-1", "fang").unwrap();
-        assert!(channel.join("tasks/t-1/claim.fang.json").is_file());
-        assert_eq!(crate::read_task(&f.route, "t-1").unwrap().claims.len(), 2);
+        // A Member's claim still goes to the channel (t-1 is done now, so a fresh order).
+        crate::issue_order(&f.route, &order("t-2", &f.master)).unwrap();
+        crate::claim_order(&f.route, "t-2", "fang").unwrap();
+        assert!(channel.join("tasks/t-2/claim.fang.json").is_file());
     }
 
     #[test]
