@@ -94,7 +94,7 @@ steps["_start"] = (start - charon.dt.timedelta(minutes=46)).isoformat()
 (charon.STATE / "deadlines.json").write_text(json.dumps(steps))
 charon.deadlines()
 assert charon.ended(CH, "r2"), "step 3 must end it without a model"
-assert any(c[:2] == ("channel", "order") and "r2-r" in c for c in calls)
+assert any(c[:2] == ("channel", "order") and "r2-r" in c and "ichabod-beastly-swarm" in c for c in calls), "head work to Ichabod"
 
 tmp.cleanup()
 print("charon_test: ok")
