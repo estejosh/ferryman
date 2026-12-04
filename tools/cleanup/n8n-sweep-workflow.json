@@ -1,0 +1,59 @@
+{
+  "id": "sweepScratch",
+  "name": "Ferryman sweep: nightly scratch cleanup (grouchly)",
+  "active": true,
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "hours",
+              "hoursInterval": 24
+            }
+          ]
+        }
+      },
+      "id": "sweepScratch-t",
+      "name": "Every day",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "command": "ssh -i /home/node/.n8n/ssh/selfheal_grouchly -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=/home/node/.n8n/ssh/known_hosts -o ConnectTimeout=15 ubuntclaw@127.0.0.1 sweep"
+      },
+      "id": "sweepScratch-0",
+      "name": "Sweep on grouchly",
+      "type": "n8n-nodes-base.executeCommand",
+      "typeVersion": 1,
+      "position": [
+        260,
+        0
+      ],
+      "continueOnFail": true
+    }
+  ],
+  "connections": {
+    "Every day": {
+      "main": [
+        [
+          {
+            "node": "Sweep on grouchly",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveDataSuccessExecution": "none"
+  },
+  "pinData": {}
+}

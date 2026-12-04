@@ -27,4 +27,5 @@ wait-timeout.workspace = true
 x25519-dalek.workspace = true
 
 [dev-dependencies]
+filetime = "0.2"
 tempfile = "3.20"

@@ -273,8 +273,47 @@ pub fn use_machine_state_dir_per_thread(base: PathBuf) {
     // while they are still writing keys and pause markers there. So the base is not the
     // caller's: it is one directory that lives as long as the process.
     let _ = base;
-    let _ = MACHINE_STATE_DIR
-        .set(std::env::temp_dir().join(format!("ferryman-test-machine-{}", std::process::id())));
+    let tmp = std::env::temp_dir();
+    let mine = format!("ferryman-test-machine-{}", std::process::id());
+    let _ = MACHINE_STATE_DIR.set(tmp.join(&mine));
+    // Nothing used to remove these, so every test run left one behind for good: grouchly
+    // had 957 of them (22 GB) in its TMPDIR. Each is only there for the life of the
+    // process that made it, so any sibling older than a day belongs to a run that is
+    // over. A day's grace keeps us from touching a run that is merely slow.
+    remove_stale_test_machine_dirs(&tmp, &mine, std::time::Duration::from_secs(24 * 60 * 60));
+}
+
+/// Delete `ferryman-test-machine-*` siblings of `keep` under `dir` last modified longer
+/// ago than `older_than`. Best effort: scratch we cannot see or remove is not an error.
+fn remove_stale_test_machine_dirs(
+    dir: &Path,
+    keep: &str,
+    older_than: std::time::Duration,
+) -> usize {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if name == keep || !name.starts_with("ferryman-test-machine-") {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else { continue };
+        if !meta.is_dir() {
+            continue;
+        }
+        let stale = meta
+            .modified()
+            .ok()
+            .and_then(|when| when.elapsed().ok())
+            .is_some_and(|age| age > older_than);
+        if stale && fs::remove_dir_all(entry.path()).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
 }
 
 /// The per-user directory that holds what belongs to this *machine* rather than to any
@@ -772,6 +811,43 @@ mod tests {
             registered_at: Utc::now(),
             ferry_version: None,
         }
+    }
+
+    /// A run that is over must not leave its machine behind for good: the next process
+    /// to start removes stale siblings of its own directory, and nothing else.
+    #[test]
+    fn stale_test_machine_dirs_are_removed_and_live_ones_are_kept() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let stale = tmp.path().join("ferryman-test-machine-1");
+        let fresh = tmp.path().join("ferryman-test-machine-2");
+        let mine = tmp.path().join("ferryman-test-machine-3");
+        let other = tmp.path().join("someone-elses-folder");
+        for dir in [&stale, &fresh, &mine, &other] {
+            fs::create_dir_all(dir.join("nested")).unwrap();
+        }
+        let day = std::time::Duration::from_secs(24 * 60 * 60);
+        // Age the directories themselves without touching anything else. A directory
+        // cannot be opened for writing, so this uses `filetime`, which sets the mtime on
+        // every platform the suite runs on.
+        let age = |path: &Path, secs: u64| {
+            let when = filetime::FileTime::from_system_time(
+                std::time::SystemTime::now() - std::time::Duration::from_secs(secs),
+            );
+            filetime::set_file_mtime(path, when).unwrap();
+        };
+        age(&stale, 2 * 24 * 60 * 60);
+        age(&fresh, 60);
+
+        let removed = remove_stale_test_machine_dirs(tmp.path(), "ferryman-test-machine-3", day);
+
+        assert_eq!(removed, 1);
+        assert!(!stale.exists(), "a sibling from a finished run is removed");
+        assert!(
+            fresh.exists(),
+            "a sibling younger than the grace period stays"
+        );
+        assert!(mine.exists(), "the running process's own directory stays");
+        assert!(other.exists(), "only ferryman-test-machine-* is touched");
     }
 
     #[test]
