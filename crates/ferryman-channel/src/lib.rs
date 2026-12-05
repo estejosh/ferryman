@@ -9749,9 +9749,11 @@ mod serverless_tests {
                 worktree.to_str().unwrap(),
             ],
         );
+        // Compare resolved paths: git reports /private/var on macOS and long names on Windows.
+        let resolve = |p: Option<PathBuf>| p.map(|p| p.canonicalize().unwrap());
         assert_eq!(
-            discover_attachment(&worktree),
-            Some(workspace.join(".ferryman"))
+            resolve(discover_attachment(&worktree)),
+            resolve(Some(workspace.join(".ferryman")))
         );
     }
 
