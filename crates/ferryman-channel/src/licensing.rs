@@ -273,8 +273,13 @@ pub fn use_machine_state_dir_per_thread(base: PathBuf) {
     // while they are still writing keys and pause markers there. So the base is not the
     // caller's: it is one directory that lives as long as the process.
     let _ = base;
-    let _ = MACHINE_STATE_DIR
-        .set(std::env::temp_dir().join(format!("ferryman-test-machine-{}", std::process::id())));
+    MACHINE_STATE_DIR.get_or_init(|| {
+        let dir = std::env::temp_dir().join(format!("ferryman-test-machine-{}", std::process::id()));
+        // A pid is reused across runs. Without this, last run's keys make this run's agents
+        // "already published with a different key".
+        let _ = fs::remove_dir_all(&dir);
+        dir
+    });
 }
 
 /// The per-user directory that holds what belongs to this *machine* rather than to any
