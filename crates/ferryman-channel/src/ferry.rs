@@ -1525,6 +1525,13 @@ impl Root {
             moved: false,
             note: String::new(),
         };
+        // A person placed this channel by hand (`record_custom`); gathering never moves it.
+        // Not `placement_in`: an adopted channel outside the root reads as custom there,
+        // and gathering exists to bring exactly those home.
+        if entry.placement == Placement::Custom {
+            gathered.note = "left in place (custom)".to_string();
+            return Ok(gathered);
+        }
         if from == to {
             gathered.note = "already in the root".to_string();
             return Ok(gathered);
@@ -2570,6 +2577,33 @@ mod tests {
             bridge.contains("grants = \"open\""),
             "the rest is untouched"
         );
+    }
+
+    /// A channel a person placed by hand (here, under `products/<id>/comms`, outside
+    /// `comms/`) is theirs. Gathering must leave it and its bridge where they are.
+    #[test]
+    fn gathering_skips_a_custom_placement() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::licensing::use_machine_state_dir_per_thread(dir.path().join("state"));
+        let root = root(dir.path());
+
+        let channel = root.path.join("products").join("alpha").join("comms");
+        std::fs::create_dir_all(channel.join("tasks")).unwrap();
+        std::fs::write(channel.join("tasks/one.json"), "{}").unwrap();
+        root.record_custom(
+            "alpha",
+            &CustomPlaces {
+                channel: channel.clone(),
+                ..CustomPlaces::default()
+            },
+        )
+        .unwrap();
+
+        let gathered = root.gather("alpha", false).unwrap();
+        assert!(!gathered.moved);
+        assert_eq!(gathered.note, "left in place (custom)");
+        assert!(channel.join("tasks/one.json").is_file());
+        assert_eq!(root.projects()[0].channel, channel);
     }
 
     /// Setup runs more than once and people re-run commands. Gathering something already
