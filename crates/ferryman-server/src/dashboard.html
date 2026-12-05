@@ -1547,7 +1547,7 @@ function policyPanel(ep) {
 /* Two keys before an improvement goes live: the review engine's verdict, then the
    master's. Each waiting improvement with its diff stat, evidence and what the review
    engine said. Approving never merges: it becomes "approved, ready to merge". */
-function approvalsPanel(pd) {
+function improvementApprovalsPanel(pd) {
   const items = pd.waiting || [];
   if (!items.length) return "";
   const rows = items.map((w) => `
@@ -1915,7 +1915,7 @@ pages.teammates = async () => {
       </div>
     </div>
 
-    ${pd ? approvalsPanel(pd) : ""}
+    ${pd ? improvementApprovalsPanel(pd) : ""}
 
     ${imp ? improvePanel(imp) : ""}
 
