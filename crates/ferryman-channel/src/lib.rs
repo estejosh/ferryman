@@ -9749,9 +9749,11 @@ mod serverless_tests {
                 worktree.to_str().unwrap(),
             ],
         );
+        // macOS temp dirs sit behind a /var -> /private/var symlink; compare resolved paths.
+        let canon = |p: PathBuf| p.canonicalize().unwrap();
         assert_eq!(
-            discover_attachment(&worktree),
-            Some(workspace.join(".ferryman"))
+            discover_attachment(&worktree).map(canon),
+            Some(canon(workspace.join(".ferryman")))
         );
     }
 
