@@ -9749,9 +9749,12 @@ mod serverless_tests {
                 worktree.to_str().unwrap(),
             ],
         );
+        // Compare resolved paths: git reports the real path, the temp dir may be a symlink
+        // (macOS /var) or an 8.3 short name (Windows runners).
+        let found = discover_attachment(&worktree).map(|p| p.canonicalize().unwrap());
         assert_eq!(
-            discover_attachment(&worktree),
-            Some(workspace.join(".ferryman"))
+            found,
+            Some(workspace.join(".ferryman").canonicalize().unwrap())
         );
     }
 
