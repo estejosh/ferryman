@@ -164,13 +164,28 @@ pub fn check_filing(route: &ProjectRoute, order: &Order) -> Result<()> {
 /// An order addressed to a seat is the seat's. So is one a seat filed with no address: a
 /// report or an ask the seat will track itself. To get fleet work done a seat addresses a
 /// machine (`--to`).
+///
+/// Except a request (`ask:`, `vps:`, `refused:`): those are for the project's head, which
+/// answers one by claiming it. Held for the seat, no head could end it, and Hone's went
+/// unanswered from the moment its seat was approved (5 Dec).
 #[must_use]
 pub fn held_for_seat(order: &Order, assignee: Option<&str>, seats: &[String]) -> Option<String> {
     let who = match assignee {
         Some(a) => canonical_agent_name(a),
+        None if is_request(order) => return None,
         None => canonical_agent_name(&order.issued_by),
     };
     seats.contains(&who).then_some(who)
+}
+
+/// The prefixes the head's intake ends (Charon: answered, routed, rejected or a tap).
+fn is_request(order: &Order) -> bool {
+    let text = crate::work::task_text(order)
+        .trim_start()
+        .to_ascii_lowercase();
+    ["ask:", "vps:", "refused:"]
+        .iter()
+        .any(|p| text.starts_with(p))
 }
 
 #[cfg(test)]
@@ -316,6 +331,24 @@ mod tests {
             allow_overlap: false,
             priority: None,
         }
+    }
+
+    #[test]
+    fn a_seats_request_is_for_the_head_and_its_report_stays_its_own() {
+        let seats = vec!["hone-chat".to_string()];
+        let mut ask = order("o-ask", "hone-chat", None);
+        ask.payload = serde_json::json!({ "task": "ask: [hone] upgrade the nodes" });
+        assert_eq!(held_for_seat(&ask, None, &seats), None);
+        let report = order("o-report", "hone-chat", None);
+        assert_eq!(
+            held_for_seat(&report, None, &seats),
+            Some("hone-chat".into())
+        );
+        // Addressed to the seat, it is the seat's whatever it says.
+        assert_eq!(
+            held_for_seat(&ask, Some("hone-chat"), &seats),
+            Some("hone-chat".into())
+        );
     }
 
     /// What went wrong: a seat's charter was written but never checked. A seat may file its
