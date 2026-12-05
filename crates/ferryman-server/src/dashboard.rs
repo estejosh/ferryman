@@ -1855,7 +1855,10 @@ async fn approvals(State(state): State<DashboardState>) -> Json<Value> {
                 .collect()
         })
         .unwrap_or_default();
-    if !routes.iter().any(|route| route.project_id == state.route.project_id) {
+    if !routes
+        .iter()
+        .any(|route| route.project_id == state.route.project_id)
+    {
         routes.push((*state.route).clone());
     }
     for route in routes {
@@ -1877,7 +1880,10 @@ async fn approvals(State(state): State<DashboardState>) -> Json<Value> {
                 None => {
                     let mut lines = question.text.lines();
                     let title = lines.next().unwrap_or_default().to_string();
-                    (title, lines.collect::<Vec<_>>().join(" ").trim().to_string())
+                    (
+                        title,
+                        lines.collect::<Vec<_>>().join(" ").trim().to_string(),
+                    )
                 }
             };
             items.push((
@@ -4533,11 +4539,15 @@ async fn learnings(
 /// their score and dates only, never their milestones.
 async fn roadmaps() -> Result<Json<Value>, DashboardError> {
     let Some(root) = ferryman_channel::ferry::find_root() else {
-        return Ok(Json(json!({ "projects": [], "missing": "No ferry folder on this machine." })));
+        return Ok(Json(
+            json!({ "projects": [], "missing": "No ferry folder on this machine." }),
+        ));
     };
     let path = root.path.join("logs").join("roadmaps.json");
     let Ok(text) = std::fs::read_to_string(&path) else {
-        return Ok(Json(json!({ "projects": [], "missing": "The roadmap check has not run yet." })));
+        return Ok(Json(
+            json!({ "projects": [], "missing": "The roadmap check has not run yet." }),
+        ));
     };
     serde_json::from_str::<Value>(&text)
         .map(Json)
@@ -9352,7 +9362,12 @@ mod tests {
             .find(|item| item["id"] == "head-kit")
             .cloned()
             .unwrap_or_else(|| panic!("listed: {view}"));
-        assert!(ours["title"].as_str().unwrap().starts_with("Make kit the head agent of "));
+        assert!(
+            ours["title"]
+                .as_str()
+                .unwrap()
+                .starts_with("Make kit the head agent of ")
+        );
 
         let done = post(
             &team.app,

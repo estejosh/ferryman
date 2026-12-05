@@ -13503,7 +13503,10 @@ fn channel(command: Channel) -> Result<()> {
                     let agent = ferryman_ops::identity::resolve(agent, &route.attachment)?;
                     let identity = signing_identity(&route, &agent)?;
                     let candidate = candidate.unwrap_or_else(|| agent.clone());
-                    let id = format!("head-{}", ferryman_channel::canonical_agent_name(&candidate));
+                    let id = format!(
+                        "head-{}",
+                        ferryman_channel::canonical_agent_name(&candidate)
+                    );
                     let asked = ferryman_channel::questions::ask(
                         &route,
                         &identity,
@@ -13514,7 +13517,10 @@ fn channel(command: Channel) -> Result<()> {
                         None,
                     )?;
                     if asked {
-                        println!("asked the master to make {candidate} head agent of {}", route.project_id);
+                        println!(
+                            "asked the master to make {candidate} head agent of {}",
+                            route.project_id
+                        );
                     } else {
                         println!("already asked: {id} in {}", route.project_id);
                     }
