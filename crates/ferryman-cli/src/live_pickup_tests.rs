@@ -13,7 +13,141 @@ use ferryman_channel::{AgentIdentity, AgentRoute, ProjectRoute};
 use ferryman_ops::Progress;
 use ferryman_ops::agent::AgentConfig;
 
-use super::{Propagation, Reevaluate, take_newly_approved, told_at_startup};
+use super::{Propagation, Reevaluate, reconcile_manifest, take_newly_approved, told_at_startup};
+
+fn local_project(
+    root: &Root,
+    dir: &Path,
+    id: &str,
+    master: &AgentIdentity,
+    worker: &AgentIdentity,
+) {
+    let workspace = dir.join(id);
+    let attachment = workspace.join(".ferryman");
+    let channel = root.comms_home(id);
+    fs::create_dir_all(&attachment).unwrap();
+    fs::create_dir_all(&channel).unwrap();
+    let route = ProjectRoute {
+        project_id: id.into(),
+        workspace: workspace.clone(),
+        attachment: attachment.clone(),
+        communications: channel.clone(),
+        shared_remote: format!("{id}-ferryman"),
+        git_remote: String::new(),
+        git_visibility: String::new(),
+        agents: Vec::new(),
+    };
+    let entry = AgentRoute {
+        name: master.name().into(),
+        role: "operator".into(),
+        capabilities: Vec::new(),
+        public_key: Some(master.public_key_hex()),
+        encryption_key: None,
+    };
+    ferryman_channel::register_agent(&route, &entry).unwrap();
+    ferryman_channel::master::initialize_master(&route, master, master.name()).unwrap();
+    fs::write(attachment.join("bridge.toml"), format!(
+        "project = \"{id}\"\nworkspace = \"{}\"\nattachment = \"{}\"\ncommunications = \"{}\"\n",
+        workspace.display(), attachment.display(), channel.display())).unwrap();
+    root.adopt(id, &channel, Some(&workspace)).unwrap();
+    ferryman_ops::fleet::enrol(
+        root,
+        worker.name(),
+        "worker",
+        &worker.public_key_hex(),
+        master.name(),
+        &mut |_, _| Ok(AgentIdentity::from_seed("josh", [7; 32])),
+    );
+}
+
+#[test]
+fn running_worker_picks_up_added_and_moved_projects_on_one_pass() {
+    ferryman_channel::ferry::isolate_root_search_for_this_thread();
+    let dir = tempfile::tempdir().unwrap();
+    ferryman_channel::licensing::use_machine_state_dir_per_thread(dir.path().join("license"));
+    let root = Root::create(&dir.path().join("ferry")).unwrap();
+    let master = AgentIdentity::from_seed("josh", [7; 32]);
+    let worker = AgentIdentity::from_seed("worker", [22; 32]);
+    let home = dir.path().join("home/.ferryman");
+    fs::create_dir_all(&home).unwrap();
+    worker.seat_in(&home).unwrap();
+    fs::write(
+        AgentConfig::path(&home),
+        "agent = \"worker\"\ncommand = \"claude\"\n",
+    )
+    .unwrap();
+    let config = AgentConfig::load(&home).unwrap();
+    local_project(&root, dir.path(), "old", &master, &worker);
+    let (plan, identity) = ferryman_ops::fleet::plan_worker(&root, &home, &config).unwrap();
+    let mut fleet = ferryman_ops::fleet::serve(plan, &identity, &config);
+    assert_eq!(fleet.served.len(), 1);
+    let mut locks = std::collections::BTreeMap::new();
+    let route = &fleet.served[0].0;
+    locks.insert(
+        route.project_id.clone(),
+        ferryman_ops::agent::WorkerLock::take(&route.attachment, "worker")
+            .unwrap()
+            .unwrap(),
+    );
+    let reevaluate = Reevaluate {
+        root: root.clone(),
+        home,
+        config,
+    };
+    let mut told = told_at_startup(&reevaluate, &fleet);
+    let said = Said::default();
+
+    let moved = dir.path().join("moved");
+    fs::rename(dir.path().join("old"), &moved).unwrap();
+    let attachment = moved.join(".ferryman");
+    let channel = root.comms_home("old");
+    fs::write(
+        attachment.join("bridge.toml"),
+        format!(
+            "project = \"old\"\nworkspace = \"{}\"\nattachment = \"{}\"\ncommunications = \"{}\"\n",
+            moved.display(),
+            attachment.display(),
+            channel.display()
+        ),
+    )
+    .unwrap();
+    let mut manifest = root.read();
+    manifest
+        .projects
+        .iter_mut()
+        .find(|entry| entry.project_id == "old")
+        .unwrap()
+        .repo = Some(moved.clone());
+    fs::write(root.manifest_path(), serde_json::to_vec(&manifest).unwrap()).unwrap();
+    local_project(&root, dir.path(), "new", &master, &worker);
+    reconcile_manifest(&reevaluate, &mut fleet, &mut locks, None, &said);
+    take_newly_approved(&reevaluate, &mut fleet, &mut locks, &mut told, None, &said);
+    assert_eq!(fleet.served.len(), 2, "{:?}", said.0.borrow());
+    assert!(
+        fleet
+            .served
+            .iter()
+            .any(|(route, _)| route.project_id == "old" && route.workspace == moved)
+    );
+    assert!(
+        fleet
+            .served
+            .iter()
+            .any(|(route, _)| route.project_id == "new")
+    );
+    assert_eq!(locks.len(), 2);
+    assert!(said.has("old moved") && said.has("now serving new"));
+
+    fs::write(root.manifest_path(), b"invalid").unwrap();
+    reconcile_manifest(&reevaluate, &mut fleet, &mut locks, None, &said);
+    assert_eq!(fleet.served.len(), 2);
+    let mut manifest = manifest;
+    manifest.projects.clear();
+    fs::write(root.manifest_path(), serde_json::to_vec(&manifest).unwrap()).unwrap();
+    reconcile_manifest(&reevaluate, &mut fleet, &mut locks, None, &said);
+    assert!(fleet.served.is_empty() && locks.is_empty());
+    assert!(said.has("removed from the manifest"));
+}
 
 /// Collects what the worker would say.
 #[derive(Default)]
@@ -160,7 +294,7 @@ async fn a_project_another_machine_made_is_served_by_the_running_worker_on_the_n
         config: config.clone(),
     };
     let mut told = told_at_startup(&reevaluate, &fleet);
-    let mut locks = Vec::new();
+    let mut locks = std::collections::BTreeMap::new();
     let mut propagation = Propagation::default();
     let said = Said::default();
 
@@ -227,7 +361,7 @@ fn a_project_that_appears_after_the_worker_started_and_is_not_open_yet_is_named_
     fs::create_dir_all(&channel).unwrap();
     root.adopt("late", &channel, None).unwrap();
     let said = Said::default();
-    let mut locks = Vec::new();
+    let mut locks = std::collections::BTreeMap::new();
     take_newly_approved(&reevaluate, &mut fleet, &mut locks, &mut told, None, &said);
     assert!(
         said.has("late: not serving yet - no checkout of late"),

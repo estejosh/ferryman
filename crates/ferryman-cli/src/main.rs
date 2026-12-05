@@ -8747,13 +8747,13 @@ async fn run_fleet(
     // One worker per identity per channel. Two under one name resume each other's
     // claims and run the same order twice; see WorkerLock.
     let mut fleet = fleet;
-    let mut locks = Vec::new();
+    let mut locks = std::collections::BTreeMap::new();
     let mut contested = Vec::new();
     let mut taken = Vec::new();
     for (route, config) in std::mem::take(&mut fleet.served) {
         match agent::WorkerLock::take(&route.attachment, &config.agent) {
             Ok(Some(lock)) => {
-                locks.push(lock);
+                locks.insert(route.project_id.clone(), lock);
                 taken.push((route, config));
             }
             Ok(None) if serving_everywhere => {
@@ -8783,7 +8783,7 @@ async fn run_fleet(
             contested.join(", ")
         );
     }
-    if fleet.served.is_empty() {
+    if fleet.served.is_empty() && !serving_everywhere {
         bail!("no project could be taken: each is held by another worker or has no lock to take");
     }
     // While sync works, keep this machine's saved copy of the rescue keys current, so a
@@ -9064,6 +9064,13 @@ async fn run_fleet(
             // cloned and attached, and is served by the re-plan just below, in this same
             // pass or the next. No restart (ADR 0030).
             propagation.run(reevaluate, report).await;
+            reconcile_manifest(
+                reevaluate,
+                &mut fleet,
+                &mut locks,
+                live_lane.as_ref(),
+                report,
+            );
             take_newly_approved(
                 reevaluate,
                 &mut fleet,
@@ -9394,6 +9401,58 @@ fn expire_when_due(
     }
 }
 
+/// Drop removed or moved routes between passes, after the preceding work has finished.
+/// An unreadable manifest is not an instruction to drop the entire fleet.
+fn reconcile_manifest(
+    reevaluate: &Reevaluate,
+    fleet: &mut agent::Fleet,
+    locks: &mut std::collections::BTreeMap<String, agent::WorkerLock>,
+    lane: Option<&lane::LiveLane>,
+    report: &impl ferryman_ops::Progress,
+) {
+    let manifest = std::fs::read(reevaluate.root.manifest_path())
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<ferryman_channel::ferry::Manifest>(&bytes).ok());
+    let Some(manifest) = manifest else {
+        report
+            .warn("could not read the ferry root manifest; keeping current projects for this pass");
+        return;
+    };
+    fleet.served.retain(|(route, config)| {
+        let entry = manifest
+            .projects
+            .iter()
+            .find(|entry| entry.project_id == route.project_id);
+        let moved = entry.is_some_and(|entry| {
+            entry.attachment().as_ref() != Some(&route.attachment)
+                || entry.channel != route.communications
+        });
+        if entry.is_some() && !moved {
+            return true;
+        }
+        if let Some(lane) = lane {
+            lane.follow(route, false, report);
+        }
+        if let Some(mut lock) = locks.remove(&route.project_id) {
+            if let Some(attachment) = entry.and_then(|entry| entry.attachment()) {
+                lock.follow_moved_checkout(&attachment, &config.agent);
+            }
+        }
+        if moved {
+            report.info(&format!(
+                "{} moved in the manifest; refreshing its checkout",
+                route.project_id
+            ));
+        } else {
+            report.info(&format!(
+                "stopped serving {}: removed from the manifest",
+                route.project_id
+            ));
+        }
+        false
+    });
+}
+
 /// Start serving the projects that have become open to a running `--all-projects` worker.
 ///
 /// Each gets what a project gets at startup: the worker lock (one worker per identity per
@@ -9402,7 +9461,7 @@ fn expire_when_due(
 fn take_newly_approved(
     reevaluate: &Reevaluate,
     fleet: &mut agent::Fleet,
-    locks: &mut Vec<agent::WorkerLock>,
+    locks: &mut std::collections::BTreeMap<String, agent::WorkerLock>,
     told: &mut std::collections::BTreeMap<String, String>,
     lane: Option<&lane::LiveLane>,
     report: &impl ferryman_ops::Progress,
@@ -9443,7 +9502,7 @@ fn take_newly_approved(
         match agent::WorkerLock::take(&route.attachment, &config.agent) {
             Ok(Some(lock)) => {
                 told.remove(&format!("lock:{}", route.project_id));
-                locks.push(lock);
+                locks.insert(route.project_id.clone(), lock);
             }
             Ok(None) => {
                 // This project is looked at again every pass until something serves it, so
@@ -9589,15 +9648,6 @@ async fn agent_command(command: Agent) -> Result<()> {
             }
             for note in &fleet.notes {
                 report.info(&format!("  {note}"));
-            }
-            if fleet.served.is_empty() {
-                bail!(
-                    "'{}' cannot serve any project under {}. 'ferry agent run --all-projects \
-                     --dry-run' says why for each; 'ferry team approve {} --all' enrols it",
-                    config.agent,
-                    root.path.display(),
-                    config.agent
-                );
             }
             report.info(&format!(
                 "worker '{}' serving {} project(s), engines {}, {} order(s) at a time across all of them",

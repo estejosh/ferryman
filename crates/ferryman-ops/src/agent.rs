@@ -2440,6 +2440,18 @@ pub struct WorkerLock {
 }
 
 impl WorkerLock {
+    /// Release a lock that moved with its checkout. Only follow it when the old
+    /// path vanished and the new file still names this process.
+    pub fn follow_moved_checkout(&mut self, attachment: &Path, agent: &str) {
+        let moved = attachment.join(format!("worker-{}.lock", canonical(agent)));
+        if !self.path.exists()
+            && fs::read_to_string(&moved).ok().as_deref()
+                == Some(std::process::id().to_string().as_str())
+        {
+            self.path = moved;
+        }
+    }
+
     /// Take the lock, or say who holds it.
     pub fn take(attachment: &Path, agent: &str) -> Result<Option<Self>> {
         let path = attachment.join(format!("worker-{}.lock", canonical(agent)));
