@@ -1916,6 +1916,8 @@ pages.teammates = async () => {
       </div>
     </div>
 
+    ${dl ? phonePanel(dl) : ""}
+
     ${pd ? improvementApprovalsPanel(pd) : ""}
 
     ${imp ? improvePanel(imp) : ""}
@@ -1924,7 +1926,6 @@ pages.teammates = async () => {
 
     ${ep ? policyPanel(ep) : ""}
 
-    ${dl ? phonePanel(dl) : ""}
 
     ${d.may_grant ? `
     <div class="panel" style="margin-bottom:18px">
@@ -3588,11 +3589,17 @@ function wireChat() {
 
 /* ---------- routing and refresh ---------- */
 
-let current = "home";
+// A link can open a page: /#teammates, and /#phone for the Telegram box (Josh, from his phone).
+let current = location.hash === "#phone" ? "teammates" : (location.hash.slice(1) || "home");
 
 async function render() {
   const main = $("#main");
   try {
+    if (!pages[current]) current = "home";
+    $$("#nav-main button, #nav-system button").forEach((o) => {
+      if (o.dataset.page === current) o.setAttribute("aria-current", "page");
+      else o.removeAttribute("aria-current");
+    });
     main.innerHTML = await pages[current]();
   } catch (err) {
     main.innerHTML = `<div class="head"><div><h1>${esc(current)}</h1></div></div>
