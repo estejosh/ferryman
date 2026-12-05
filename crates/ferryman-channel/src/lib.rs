@@ -9749,9 +9749,10 @@ mod serverless_tests {
                 worktree.to_str().unwrap(),
             ],
         );
+        // Compare canonical paths: macOS /var -> /private/var, Windows 8.3 short names.
         assert_eq!(
-            discover_attachment(&worktree),
-            Some(workspace.join(".ferryman"))
+            discover_attachment(&worktree).map(|p| p.canonicalize().unwrap()),
+            Some(workspace.join(".ferryman").canonicalize().unwrap())
         );
     }
 
