@@ -289,6 +289,21 @@ pub struct Bridge {
     charon_status: Option<Value>,
 }
 
+/// Questions only the master's own key can answer: an answer from the bridge would be
+/// recorded and then do nothing, and the dashboard would no longer offer it.
+fn master_key_only(kind: &str) -> bool {
+    kind == questions::SEAT || kind == questions::DELEGATE_REVIEW
+}
+
+/// ": <url>" when `FERRYMAN_DASHBOARD_URL` says where the master's dashboard is.
+fn dashboard_link() -> String {
+    std::env::var("FERRYMAN_DASHBOARD_URL")
+        .ok()
+        .filter(|url| url.starts_with("https://") || url.starts_with("http://"))
+        .map(|url| format!(": {url}"))
+        .unwrap_or_default()
+}
+
 fn button(label: impl Into<String>, data: impl Into<String>) -> (String, String) {
     (label.into(), data.into())
 }
@@ -1752,6 +1767,9 @@ impl Bridge {
         let Some(asked) = questions::read(&route, question) else {
             return vec![toast(callback_id, "That question is gone")];
         };
+        if master_key_only(&asked.kind) {
+            return vec![toast(callback_id, "Approve this one on the dashboard")];
+        }
         let Some(option) = option else {
             return vec![
                 toast(callback_id, ""),
@@ -2197,6 +2215,22 @@ impl Bridge {
                     continue;
                 }
                 self.state.posted.push(key);
+                // A seat or a reviewing head is granted with the master's own key, which the
+                // bridge never holds: it only points at the dashboard, where one tap signs it.
+                if master_key_only(&question.kind) {
+                    actions.push(send(
+                        home,
+                        format!(
+                            "{project} - waiting for your Approve on the dashboard{}
+
+{}",
+                            dashboard_link(),
+                            excerpt(&question.text, 1500)
+                        ),
+                        Vec::new(),
+                    ));
+                    continue;
+                }
                 let mut buttons: Vec<Row> = Vec::new();
                 for (index, option) in question.options.iter().enumerate() {
                     let data = self.data(format!("ans:{project}:{}:{index}", question.id));
@@ -3284,12 +3318,20 @@ per_month_usd = 50.0
         let (mut bridge, _, _) = bridge(dir.path());
         let now = Utc::now();
         let menu = bridge.handle(text(JOSH_TG, GROUP, 1, "/menu"), now);
-        assert!(!buttons(&menu).iter().any(|(l, _)| l == "Charon"), "no root, no button");
+        assert!(
+            !buttons(&menu).iter().any(|(l, _)| l == "Charon"),
+            "no root, no button"
+        );
         bridge.charon_root = Some(root.clone());
-        bridge.charon_status = Some(json!({"today_usd": 0.4, "month_usd": 9.0, "last_wake": "10:00"}));
+        bridge.charon_status =
+            Some(json!({"today_usd": 0.4, "month_usd": 9.0, "last_wake": "10:00"}));
         let menu = bridge.handle(text(JOSH_TG, GROUP, 2, "/menu"), now);
         let view = press_labelled(&mut bridge, &menu, "Charon", 3);
-        assert!(texts(&view)[0].contains("Today: $0.40 of $2.00"), "{:?}", texts(&view));
+        assert!(
+            texts(&view)[0].contains("Today: $0.40 of $2.00"),
+            "{:?}",
+            texts(&view)
+        );
 
         let view = press_labelled(&mut bridge, &view, "Stop Charon", 4);
         assert!(ferryman_channel::charon::is_stopped(&root));
@@ -3298,8 +3340,14 @@ per_month_usd = 50.0
         assert!(!ferryman_channel::charon::is_stopped(&root));
         let view = press_labelled(&mut bridge, &view, "Raise today +$1", 6);
         press_labelled(&mut bridge, &view, "Raise month +$10", 7);
-        assert_eq!(ferryman_channel::charon::limit(&root, "per_day_usd"), Some(3.0));
-        assert_eq!(ferryman_channel::charon::limit(&root, "per_month_usd"), Some(60.0));
+        assert_eq!(
+            ferryman_channel::charon::limit(&root, "per_day_usd"),
+            Some(3.0)
+        );
+        assert_eq!(
+            ferryman_channel::charon::limit(&root, "per_month_usd"),
+            Some(60.0)
+        );
 
         // A stranger's tap, even on a real button, changes nothing.
         bridge.handle(press(999, GROUP, 8, "cstop"), now);
