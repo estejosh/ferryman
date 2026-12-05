@@ -13,4 +13,6 @@ description = "Crypto/algorithm terminology in security docs (not secrets)"
 regexes = [
   'XChaCha20-Poly1305',
   'ephemeral/keychain',
+  # Test fixture: a made-up key proving a secret-shaped line is stripped from an answer.
+  'sk-abcdefghijklmnopqrstuvwxyz0123456789',
 ]
