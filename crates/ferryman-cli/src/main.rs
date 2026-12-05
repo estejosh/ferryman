@@ -8883,11 +8883,16 @@ async fn run_fleet(
         None
     };
     // Notices tools hand in for the operator: the all-projects worker delivers them.
-    let mut notices_pass = if serving_everywhere {
-        notify::NoticesPass::for_worker(report)
-    } else {
-        None
-    };
+    // They go out on their own clock, not between jobs: the loop below can sit in one long
+    // job for hours, and on 5 Dec grouchly's alarms waited three hours behind one.
+    if serving_everywhere && let Some(mut notices) = notify::NoticesPass::for_worker(report) {
+        tokio::spawn(async move {
+            loop {
+                notices.pass(&ferryman_ops::Stdout).await;
+                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            }
+        });
+    }
     // Services, jobs and mounts the operator named in `[health]`: one notice on failure,
     // one on recovery.
     let mut health = if serving_everywhere {
@@ -9060,9 +9065,6 @@ async fn run_fleet(
         }
         if let Some(health) = health.as_mut() {
             tokio::task::block_in_place(|| health.pass());
-        }
-        if let Some(notices) = notices_pass.as_mut() {
-            notices.pass(report).await;
         }
         // Join requests nobody has answered by their deadline go back to the head, on the
         // machine that serves the head's project.

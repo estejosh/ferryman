@@ -206,6 +206,8 @@ pub struct NoticesPass {
     dir: PathBuf,
     rules: Rules,
     chat: Option<Chat>,
+    /// Where the chat settings live; re-read while no chat is set up.
+    root: Option<PathBuf>,
     last: Option<Instant>,
 }
 
@@ -223,6 +225,7 @@ impl NoticesPass {
             dir,
             rules: root.as_deref().map(Rules::load).unwrap_or_default(),
             chat,
+            root,
             last: None,
         })
     }
@@ -235,6 +238,10 @@ impl NoticesPass {
             return;
         }
         self.last = Some(Instant::now());
+        if self.chat.is_none() && self.root.is_some() {
+            // Set up after the worker started: no restart needed to start sending.
+            self.chat = Chat::from_root(self.root.as_deref());
+        }
         let (taken, bad) = notices::take_inbox(&self.dir);
         for path in bad {
             report.warn(&format!("notices: dropped {path}: not a notice"));
@@ -291,6 +298,7 @@ mod tests {
             dir: dir.path().to_path_buf(),
             rules: Rules::default(),
             chat: None,
+            root: None,
             last: None,
         };
         let notice = Notice {
