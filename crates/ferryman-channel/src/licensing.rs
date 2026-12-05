@@ -274,7 +274,8 @@ pub fn use_machine_state_dir_per_thread(base: PathBuf) {
     // caller's: it is one directory that lives as long as the process.
     let _ = base;
     MACHINE_STATE_DIR.get_or_init(|| {
-        let dir = std::env::temp_dir().join(format!("ferryman-test-machine-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("ferryman-test-machine-{}", std::process::id()));
         // A pid is reused across runs. Without this, last run's keys make this run's agents
         // "already published with a different key".
         let _ = fs::remove_dir_all(&dir);

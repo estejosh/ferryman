@@ -2403,7 +2403,10 @@ fn one_machine_asks_another_where_a_project_is_and_gets_the_path_back() {
 #[test]
 fn an_answer_never_carries_a_secret() {
     let said = ferryman_ops::askmachine::clean(
-        concat!("fine\nDEEPSEEK_API_KEY=sk-", "abcdefghijklmnopqrstuvwxyz0123456789\nok"),
+        concat!(
+            "fine\nDEEPSEEK_API_KEY=sk-",
+            "abcdefghijklmnopqrstuvwxyz0123456789\nok"
+        ),
         &|l| secret_shape(l).is_some(),
     );
     assert!(!said.contains("sk-abc"), "{said}");
