@@ -9735,9 +9735,12 @@ mod serverless_tests {
                 worktree.to_str().unwrap(),
             ],
         );
+        // git reports the main checkout by its canonical path (symlinks resolved, 8.3
+        // names expanded), so compare canonical paths: /var is /private/var on macOS.
+        let canonical = |p: PathBuf| fs::canonicalize(p).unwrap();
         assert_eq!(
-            discover_attachment(&worktree),
-            Some(workspace.join(".ferryman"))
+            discover_attachment(&worktree).map(canonical),
+            Some(canonical(workspace.join(".ferryman")))
         );
     }
 

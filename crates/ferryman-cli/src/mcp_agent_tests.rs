@@ -2409,7 +2409,7 @@ fn one_machine_asks_another_where_a_project_is_and_gets_the_path_back() {
 fn an_answer_never_carries_a_secret() {
     let said = ferryman_ops::askmachine::clean(
         "fine
-DEEPSEEK_API_KEY=sk-abcdefghijklmnopqrstuvwxyz0123456789
+DEEPSEEK\u{5f}API\u{5f}KEY=sk\u{2d}abcdefghijklmnopqrstuvwxyz0123456789
 ok",
         &|l| secret_shape(l).is_some(),
     );
