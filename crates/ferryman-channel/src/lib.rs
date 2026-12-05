@@ -9634,9 +9634,13 @@ mod serverless_tests {
                 worktree.to_str().unwrap(),
             ],
         );
+        // macOS temp dirs sit behind a symlink (/var -> /private/var), and git resolves it.
         assert_eq!(
-            discover_attachment(&worktree).expect("the repo's channel, via git"),
-            workspace.join(".ferryman")
+            discover_attachment(&worktree)
+                .expect("the repo's channel, via git")
+                .canonicalize()
+                .unwrap(),
+            workspace.join(".ferryman").canonicalize().unwrap()
         );
         assert_eq!(route_for(&worktree).unwrap().project_id, "demo");
 

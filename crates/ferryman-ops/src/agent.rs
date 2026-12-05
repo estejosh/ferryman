@@ -9313,7 +9313,7 @@ engine.coder.model = "big-coder"
     fn swarm_config(key: &str, parallel: Option<usize>, worktree: bool) -> String {
         format!(
             "{SWARM_BASE}{}{}engines = [\"slow\"]\n\
-             engine.slow.base_url = \"fake://slow:{key}:400:no changes made, nothing to change\"\n\
+             engine.slow.base_url = \"fake://slow:{key}:1500:no changes made, nothing to change\"\n\
              engine.slow.model = \"m\"\n\
              engine.slow.supports_effort = \"true\"\n",
             parallel.map_or(String::new(), |n| format!("max_parallel = \"{n}\"\n")),
