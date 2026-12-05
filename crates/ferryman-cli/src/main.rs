@@ -2722,6 +2722,13 @@ enum HeadAction {
         /// The agent to propose. Defaults to this machine's agent.
         candidate: Option<String>,
     },
+    /// Ask the master to let an agent (the head) accept or send back hand-ins under the
+    /// master's name, in this project only: one Approve on "Needs your approval" signs a
+    /// `review` delegation. It still can never accept its own work.
+    Reviews {
+        /// The agent to propose. Defaults to this machine's agent.
+        candidate: Option<String>,
+    },
 }
 
 /// The part of `ferry channel status` that answers "did my orders get there?".
@@ -13599,6 +13606,36 @@ fn channel(command: Channel) -> Result<()> {
                     if asked {
                         println!(
                             "asked the master to make {candidate} head agent of {}",
+                            route.project_id
+                        );
+                    } else {
+                        println!("already asked: {id} in {}", route.project_id);
+                    }
+                }
+                Some(HeadAction::Reviews { candidate }) => {
+                    let agent = ferryman_ops::identity::resolve(agent, &route.attachment)?;
+                    let identity = signing_identity(&route, &agent)?;
+                    let candidate = candidate.unwrap_or_else(|| agent.clone());
+                    let id = format!(
+                        "review-{}",
+                        ferryman_channel::canonical_agent_name(&candidate)
+                    );
+                    let asked = ferryman_channel::questions::ask(
+                        &route,
+                        &identity,
+                        &id,
+                        ferryman_channel::questions::DELEGATE_REVIEW,
+                        &format!(
+                            "Let {candidate} accept or send back hand-ins on {} for you
+It reviews under your name in this project only and can never accept its own work. Revoke it any time on the Teammates page.",
+                            route.project_id
+                        ),
+                        &["Approve".to_string(), "Decline".to_string()],
+                        None,
+                    )?;
+                    if asked {
+                        println!(
+                            "asked the master to let {candidate} review on {}",
                             route.project_id
                         );
                     } else {

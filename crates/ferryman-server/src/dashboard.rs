@@ -1846,6 +1846,20 @@ async fn answer_question(
         ferryman_channel::seat::approve(&route, &current, alias)
             .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, format!("{error:#}")))?;
     }
+    // Letting the head review is the master's `review` delegation, in this project only.
+    if recorded.answer == "Approve"
+        && let Some(agent) = ferryman_channel::questions::review_delegate(&question)
+    {
+        ferryman_channel::delegation::grant(
+            &route.communications,
+            &route.project_id,
+            &current,
+            agent,
+            &[ferryman_channel::delegation::REVIEW.to_string()],
+            None,
+        )
+        .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, format!("{error:#}")))?;
+    }
     let _ = ferryman_channel::ledger::append_ledger_entry(
         &route,
         &current,
@@ -1868,10 +1882,11 @@ async fn answer_question(
 /// The question kinds the dashboard's Approve and Decline buttons answer. `ask` is an
 /// agent's `ferry_ask_human`: a request that needs the master's tap (tier 2 or 3) waits
 /// here as one item with its recommendation, never as a line someone has to type.
-const ANSWERED_HERE: [&str; 4] = [
+const ANSWERED_HERE: [&str; 5] = [
     ferryman_channel::questions::ACCESS,
     ferryman_channel::questions::HEAD,
     ferryman_channel::questions::SEAT,
+    ferryman_channel::questions::DELEGATE_REVIEW,
     "ask",
 ];
 
@@ -9459,6 +9474,57 @@ mod tests {
         assert_eq!(
             ferryman_channel::access::level_of(&live.communications, &live.project_id, "hone-chat"),
             ferryman_channel::access::Level::Member
+        );
+    }
+
+    #[tokio::test]
+    async fn the_master_lets_the_head_review_with_one_tap() {
+        let dir = tempfile::tempdir().unwrap();
+        let team = team_with_master(dir.path()).await;
+        let live = route_with_live_roster(&team.route);
+        let head = AgentIdentity::from_seed("kit", [9u8; 32]);
+        ferryman_channel::register_agent_key(
+            &live,
+            &ferryman_channel::AgentRoute {
+                name: "kit".to_string(),
+                role: "worker".to_string(),
+                capabilities: vec!["messages.receive".to_string()],
+                public_key: Some(head.public_key_hex()),
+                encryption_key: None,
+            },
+            &head,
+        )
+        .unwrap();
+        let live = route_with_live_roster(&live);
+        ferryman_channel::questions::ask(
+            &live,
+            &team.alice,
+            "review-kit",
+            ferryman_channel::questions::DELEGATE_REVIEW,
+            "Let kit accept or send back hand-ins",
+            &["Approve".to_string(), "Decline".to_string()],
+            None,
+        )
+        .unwrap();
+        let done = post(
+            &team.app,
+            "/api/questions/review-kit/answer",
+            r#"{"answer":"Approve"}"#,
+            Some(&team.token),
+        )
+        .await;
+        assert_eq!(done.status(), StatusCode::OK);
+        let master = team.alice.name().to_string();
+        assert!(
+            ferryman_channel::delegation::authority(
+                &live.communications,
+                &live.project_id,
+                &master,
+                "kit",
+                ferryman_channel::delegation::REVIEW,
+                chrono::Utc::now(),
+            )
+            .allowed()
         );
     }
 
