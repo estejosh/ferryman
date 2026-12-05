@@ -13,4 +13,6 @@ description = "Crypto/algorithm terminology in security docs (not secrets)"
 regexes = [
   'XChaCha20-Poly1305',
   'ephemeral/keychain',
+  # Dummy key in the scrubbing test in crates/ferryman-cli/src/mcp_agent_tests.rs.
+  'sk-abc',
 ]
