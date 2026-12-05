@@ -9735,9 +9735,10 @@ mod serverless_tests {
                 worktree.to_str().unwrap(),
             ],
         );
+        // Compare real paths: macOS tempdirs sit behind /var -> /private/var.
         assert_eq!(
-            discover_attachment(&worktree),
-            Some(workspace.join(".ferryman"))
+            discover_attachment(&worktree).map(|p| p.canonicalize().unwrap()),
+            Some(workspace.join(".ferryman").canonicalize().unwrap())
         );
     }
 
