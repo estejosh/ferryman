@@ -236,9 +236,15 @@ mod tests {
         let other = person("other", 2);
         let route = route(dir.path(), &[&lead, &other]);
         marvin::take(&route, &lead, "", false).unwrap();
-        assert!(!keep_own(&route, &lead, Utc::now()).unwrap(), "fresh: not due");
+        assert!(
+            !keep_own(&route, &lead, Utc::now()).unwrap(),
+            "fresh: not due"
+        );
         let later = Utc::now() + Duration::minutes(TOUCH_EVERY_MINUTES + 1);
-        assert!(!keep_own(&route, &other, later).unwrap(), "not other's to touch");
+        assert!(
+            !keep_own(&route, &other, later).unwrap(),
+            "not other's to touch"
+        );
         assert!(keep_own(&route, &lead, later).unwrap(), "due: refreshed");
     }
 
