@@ -72,6 +72,9 @@ async fn a_project_another_machine_made_is_served_by_the_running_worker_on_the_n
         std::env::temp_dir().join(format!("ferryman-cli-pickup-{}", std::process::id())),
     );
     let dir = tempfile::tempdir().unwrap();
+    // The peer must never be the machine this test runs on: the worker skips entries from
+    // its own machine. The host's name is not fixed (a machine may be named "beastly").
+    let peer = format!("{}-peer", ferryman_ops::identity::machine_name().unwrap());
     let josh = AgentIdentity::from_seed("josh", [7u8; 32]);
     let beastly_machine = AgentIdentity::from_seed("beastly-ferry", [11u8; 32]);
     let beastly_worker = AgentIdentity::from_seed("beastly-worker", [12u8; 32]);
@@ -82,7 +85,7 @@ async fn a_project_another_machine_made_is_served_by_the_running_worker_on_the_n
     let b = Root::create(&dir.path().join("beastly").join("ferry")).unwrap();
     home::init(&b, &josh).unwrap();
     home::enrol(&b, &beastly_machine).unwrap();
-    home::admit(&b, &josh, "beastly-ferry", "beastly").unwrap();
+    home::admit(&b, &josh, "beastly-ferry", &peer).unwrap();
     let channel = b.comms_home("snifrig");
     fs::create_dir_all(&channel).unwrap();
     let workspace = dir.path().join("beastly").join("snifrig");
@@ -122,10 +125,10 @@ async fn a_project_another_machine_made_is_served_by_the_running_worker_on_the_n
             master: Some("josh".into()),
         },
     )]);
-    home::publish_directory_with(&b, "beastly", &beastly_machine, &adverts).unwrap();
+    home::publish_directory_with(&b, &peer, &beastly_machine, &adverts).unwrap();
     home::publish_machine(
         &b,
-        "beastly",
+        &peer,
         &beastly_machine,
         &Facts {
             version: "0.6.2".into(),
@@ -177,7 +180,7 @@ async fn a_project_another_machine_made_is_served_by_the_running_worker_on_the_n
         .collect();
     assert_eq!(served, vec!["snifrig"], "said: {:?}", said.0.borrow());
     assert_eq!(locks.len(), 1);
-    assert!(said.has("snifrig arrived from beastly: filed, cloning"));
+    assert!(said.has(&format!("snifrig arrived from {peer}: filed, cloning")));
     assert!(said.has("now serving snifrig"));
     let entry = g.read().projects.into_iter().next().unwrap();
     assert_eq!(entry.repo, Some(g.managed_clone_of("snifrig")));

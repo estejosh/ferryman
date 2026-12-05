@@ -9749,9 +9749,12 @@ mod serverless_tests {
                 worktree.to_str().unwrap(),
             ],
         );
+        // git reports the real path (macOS /private/var, Windows long names); compare
+        // canonical forms so only the location, not its spelling, is under test.
+        let found = discover_attachment(&worktree).map(|p| fs::canonicalize(p).unwrap());
         assert_eq!(
-            discover_attachment(&worktree),
-            Some(workspace.join(".ferryman"))
+            found,
+            Some(fs::canonicalize(workspace.join(".ferryman")).unwrap())
         );
     }
 
