@@ -3151,7 +3151,13 @@ pub async fn work_once(
     // orders would have to share a checkout.
     let (width, memory_cut) = crate::governor::parallel_width(
         effective_parallel(route, config),
-        crate::governor::available_memory_mb(),
+        // The swarm tests count orders run together; a small CI runner's free memory would
+        // cut the width and fail them, so tests do not read the machine.
+        if cfg!(test) {
+            None
+        } else {
+            crate::governor::available_memory_mb()
+        },
     );
     if let Some(why) = memory_cut {
         report.info(&format!("  {why}"));

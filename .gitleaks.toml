@@ -13,4 +13,6 @@ description = "Crypto/algorithm terminology in security docs (not secrets)"
 regexes = [
   'XChaCha20-Poly1305',
   'ephemeral/keychain',
+  # Fake key in the secret-redaction test; not a credential.
+  'sk-abcdefghijklmnopqrstuvwxyz0123456789',
 ]
