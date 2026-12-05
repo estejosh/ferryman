@@ -1206,6 +1206,10 @@ enum McpCommand {
         /// only Host the server answers to. Required unless --http is a loopback address.
         #[arg(long, requires = "http")]
         public_url: Option<String>,
+        /// Where this server keeps its connected apps and pairing codes. Give every
+        /// `--http` server on a machine its own, and pass the same to `ferry mcp pair`.
+        #[arg(long, requires = "http")]
+        state_dir: Option<PathBuf>,
     },
     /// Projects on this machine where an MCP identity this machine serves is not seated yet,
     /// with the command that seats it.
@@ -1224,7 +1228,11 @@ enum McpCommand {
     },
     /// Print a single-use pairing code (valid 10 minutes) for connecting an app to
     /// `ferry mcp serve --http`. The server stores only its hash.
-    Pair,
+    Pair {
+        /// The `--state-dir` of the server the app will connect to.
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
+    },
     /// Connect to an external MCP server and print the tools it advertises.
     List {
         /// The server command and its arguments, e.g.
@@ -5485,6 +5493,7 @@ async fn run(cli: Cli) -> Result<()> {
                 all_projects,
                 http,
                 public_url,
+                state_dir,
             } => mcp::serve(&mcp::Options {
                 workspace,
                 agent,
@@ -5495,7 +5504,7 @@ async fn run(cli: Cli) -> Result<()> {
                 http: http.map(|addr| mcp_http::HttpOptions {
                     addr,
                     public_url,
-                    state_dir: None,
+                    state_dir,
                 }),
             })?,
             McpCommand::Status => fleetsetup::mcp_status()?,
@@ -5504,8 +5513,11 @@ async fn run(cli: Cli) -> Result<()> {
                 print,
                 config,
             } => mcp_setup::run(&client, print, config)?,
-            McpCommand::Pair => {
-                let dir = mcp_http::default_state_dir()?;
+            McpCommand::Pair { state_dir } => {
+                let dir = match state_dir {
+                    Some(dir) => dir,
+                    None => mcp_http::default_state_dir()?,
+                };
                 let code = mcp_oauth::mint_pairing_code(&dir, mcp_oauth::unix_now())?;
                 println!("pairing code: {code}");
                 println!(
