@@ -66,6 +66,11 @@ ROUTABLE = {"Crane": "ichabod-grouchly-swarm", "Ichabod": "ichabod-beastly-swarm
 DEADLINE_MIN = 15
 GROUCHLY_WORDS = ("grouchly", "n8n", "heltec", "flash", "usb", "sensecap")                              # each escalation step, in minutes
 REQUESTS = ("ask", "route")
+RERAISE_MIN = 30                                                                                       # a left item is put to Josh again after this
+ROUTINE_WORDS = ("merge", "deploy", "restart", "seat")                                                 # standing approval, SYSTEMDIRECTIVES v26
+# ponytail: keyword match; a request with these words needs Josh (tier 2 or 3) whatever else it says.
+TIER_WORDS = ("flash", "power", "spend", "money", "lockout", "firewall", "dns", "tailscale", "delete", "legal", "signing")
+SUPERSEDED = re.compile(r"superseded|duplicate|already done", re.I)
 
 # The projects Charon leads: its heartbeat is taken in each, so ferry_primary shows it alive there.
 LEADS = [p.strip() for p in os.environ.get("CHARON_LEADS", "ferryman,hone").split(",") if p.strip()]
@@ -368,8 +373,9 @@ def decide(dossiers, budget, model="sonnet", general=False):
     return cost, verdicts, err
 
 
-def act(v, d, josh, ash):
-    """Carry out one verdict. Returns a short line for the report."""
+def act(v, d, josh):
+    """Carry out one verdict. Returns a short line for the report. Nothing ends as "left": every
+    item goes to an agent that can do it or to Josh as one tap."""
     tid, ch, verdict, note = v.get("id"), v.get("project"), v.get("verdict"), (v.get("note") or "").strip()
     if d is None:
         return f"{tid}: unknown item, ignored"
@@ -382,29 +388,28 @@ def act(v, d, josh, ash):
     if d["kind"] in REQUESTS:
         if verdict == "route":
             return route(ch, tid, v.get("to"), v.get("task") or order_text(ch, tid), note)
-        if verdict == "reject":
+        if verdict == "reject" and not (routine(d["order"]) and not SUPERSEDED.search(note)):
             fix = (v.get("fix") or "").strip()
             return close(ch, tid, f"Rejected by Ferryman: {note}" + (f" To fix: {fix}" if fix else ""), "rejected")
         if verdict == "tap":
             return tap(ch, tid, v.get("to"), v.get("task") or order_text(ch, tid), note, v.get("recommendation") or "")
-        return f"{tid}: not ended ({verdict}: {note[:80]}); its deadline escalates it"
+        # Reaches here with no usable verdict, or with a reject on who may do a routine request
+        # ("only Ash", "Cerberus only"), which is not a reason: route it.
+        return leave_request(ch, tid, d, note)
     if verdict == "accept":
         ok, o = ferry("channel", "review", tid, "--accept", "--notes", f"Charon: {note}", ch=ch)
         if ok:
             return f"{tid}: accepted ({note})"
-        ash.append(f"- {ch} {tid}: accept — {note}")
-        return f"{tid}: accept recommended to Ash (not head yet)"
+        return ask_josh(ch, tid, f"accept not filed: {note}")
     if verdict == "send_back":
         ok, o = ferry("channel", "review", tid, "--notes", f"Charon: {note}", ch=ch)
         if ok:
             return f"{tid}: sent back ({note})"
-        ash.append(f"- {ch} {tid}: send back — {note}")
-        return f"{tid}: send-back recommended to Ash (not head yet)"
+        return ask_josh(ch, tid, f"send-back not filed: {note}")
     if verdict == "josh":
         josh.append(f"{tid} ({ch[:-9] if ch.endswith('-ferryman') else ch}): {note[:80]}")
         return f"{tid}: code change, to Josh"
-    ash.append(f"- {ch} {tid}: left — {note}")
-    return f"{tid}: left ({note})"
+    return ask_josh(ch, tid, note or "no decision")
 
 
 
@@ -485,8 +490,8 @@ def route(ch, tid, to, task, note):
     the request with the new order's id and its place in that agent's line."""
     alias = next((a for a in ROUTABLE if a.lower() == str(to or "").lower()
                   or ROUTABLE[a] == to), None)
-    if not alias:
-        return f"{tid}: route to '{to}' refused (no queue there); its deadline escalates it"
+    if not alias:                                     # Cerberus and other no-queue names: never a dead end
+        return leave_request(ch, tid, {"order": task}, f"no queue at '{to}'")
     ident, new = ROUTABLE[alias], f"{tid}-r"[:120]
     f = scratch(f"{new}.md", f"{task.strip()}\n\nFrom Ferryman: {note}\nRequest: {tid} in {ch}.\n"
                              f"If this is outside your charter, refuse it with the reason; it comes back to Charon.\n")
@@ -509,6 +514,86 @@ def route(ch, tid, to, task, note):
                if quiet and quiet > 30 else "")
             + f"Why {alias}: {note}")
     return close(ch, tid, text, f"routed to {alias} ({new}, #{place})")
+
+
+def routine(text):
+    low = (text or "").lower()
+    return any(w in low for w in ROUTINE_WORDS) and not any(w in low for w in TIER_WORDS)
+
+
+def home(text):
+    """Who does a routine request: grouchly's own hardware and services to Crane, the rest to Ichabod."""
+    return "Crane" if any(w in (text or "").lower() for w in GROUCHLY_WORDS) else "Ichabod"
+
+
+def leave_request(ch, tid, d, note):
+    """Charon has no verdict it can carry out. A request never sits: a routine one goes to the agent
+    that does it, anything else is one tap for Josh."""
+    text = d.get("order") or ""
+    if routine(text):
+        return route(ch, tid, home(text), text, f"Routine by standing approval (SYSTEMDIRECTIVES v26). {note}")
+    return tap(ch, tid, home(text), text, note, "")
+
+
+def left_items():
+    try:
+        return json.loads((STATE / "left.json").read_text())
+    except Exception:
+        return {}
+
+
+def ask_josh(ch, tid, note):
+    """A hand-in or review Charon cannot decide: one tap for Josh, and a notice so it is never only in
+    a file. Re-raised every RERAISE_MIN minutes by deadlines() while it stays open."""
+    qid = f"left-{tid}"[:120]
+    f = scratch(f"{qid}.md", f"Charon could not decide {tid} in {ch[:-9] if ch.endswith('-ferryman') else ch}: {note}\n"
+                             "Tell Charon what to do on the dashboard, or act on it yourself.")
+    try:
+        ok, out = ferry("channel", "head", "tap", "--id", qid, "--text-file", str(f), "--order", tid,
+                        "--agent", "charon", ch=ch)
+    finally:
+        f.unlink(missing_ok=True)
+    left = left_items()
+    left[f"{ch}/{tid}"] = {"ch": ch, "tid": tid, "note": note, "at": now().isoformat()}
+    (STATE / "left.json").write_text(json.dumps(left))
+    notify(f"Needs you: {tid} ({ch[:-9] if ch.endswith('-ferryman') else ch}). Charon could not decide it: {note[:160]}",
+           level="act", state="waiting", subject="ask")
+    return f"{tid}: could not decide; put to Josh" + ("" if ok else f" (tap not filed: {out[-80:]})")
+
+
+def open_item(ch, tid):
+    try:
+        names = os.listdir(COMMS / ch / "tasks" / tid)
+    except OSError:
+        return False
+    return not any(n.startswith(("result", "review", "kill", "cancel", "retire", "superseded")) for n in names)
+
+
+def reraise():
+    """Items put to Josh and still open after RERAISE_MIN minutes go to him again (run by deadlines)."""
+    t, lines = now(), []
+
+    def stale(at):
+        return (t - dt.datetime.fromisoformat(at)).total_seconds() >= RERAISE_MIN * 60
+
+    left = left_items()
+    for key, r in list(left.items()):
+        if not open_item(r["ch"], r["tid"]):
+            del left[key]
+        elif stale(r["at"]):
+            notify(f"Still waiting for you: {r['tid']}. Charon could not decide it: {r['note'][:160]}",
+                   level="act", state="waiting", subject="ask")
+            r["at"] = t.isoformat()
+            lines.append(f"{r['tid']}: re-raised to Josh")
+    (STATE / "left.json").write_text(json.dumps(left))
+    t_all = taps()
+    for qid, r in t_all.items():                       # requests waiting on Josh's tap
+        if stale(r["at"]):
+            notify(f"Still waiting for your tap: {r['tid']}.", level="act", state="waiting", subject="tap")
+            r["at"] = t.isoformat()
+            lines.append(f"{r['tid']}: tap re-raised to Josh")
+    (STATE / "taps.json").write_text(json.dumps(t_all))
+    return lines
 
 
 def taps():
@@ -576,7 +661,7 @@ def deadlines():
     if (HOME / "stop").exists():
         return {"ran": False, "why": "stopped"}
     with exclusive():
-        lines = check_taps()
+        lines = check_taps() + reraise()
         steps_path = STATE / "deadlines.json"
         try:
             steps = json.loads(steps_path.read_text())
@@ -682,7 +767,7 @@ def judge(items, budget, lim, day, month, reason="manual", model="sonnet", gener
     dossiers = [dossier(k, ch, tid) for k, ch, tid, _, _ in items]
     by_id = {(d["project"], d["id"]): d for d in dossiers}
     started = now()
-    lines, josh, ash = [], [], []
+    lines, josh = [], []
     try:
         cost, verdicts, err = decide([d for d in dossiers if not d["code"]], budget, model, general) \
             if any(not d["code"] for d in dossiers) else (0.0, [], "")
@@ -699,16 +784,13 @@ def judge(items, budget, lim, day, month, reason="manual", model="sonnet", gener
         pass
     today = f"{now():%Y-%m-%d}"
     for v in verdicts:
-        lines.append(act(v, by_id.get((v.get("project"), v.get("id"))), josh, ash))
+        lines.append(act(v, by_id.get((v.get("project"), v.get("id"))), josh))
         seen[f"{v.get('project')}/{v.get('id')}"] = "josh" if v.get("verdict") == "josh" else today
     (STATE / "seen.json").write_text(json.dumps(seen))
     if josh:
         notify("Code changes waiting for you: " + "; ".join(josh), level="act", state="waiting",
                subject="code-reviews")
-    if ash:
-        with open(HOME / "for-ash.md", "a") as f:
-            f.write(f"\n## {now():%Y-%m-%d %H:%M}Z\n" + "\n".join(ash) + "\n")
-    row = {"ts": started.isoformat(), "secs": int((now() - started).total_seconds()), "cost_usd": round(cost, 4),
+    row ={"ts": started.isoformat(), "secs": int((now() - started).total_seconds()), "cost_usd": round(cost, 4),
            "budget_usd": budget, "items": [i[2] for i in items], "reason": reason,
            "done": lines, "error": err}
     with open(LEDGER, "a") as f:

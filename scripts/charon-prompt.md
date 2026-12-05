@@ -34,6 +34,8 @@ request ends now in exactly one state. Pick one; leave is not allowed for a requ
   rules). Say why in the note and, in fix, what the requester itself can change to have it accepted.
   A fix is never "send it to someone else": if another agent should do it, that is route, not reject.
   "Only the head merges" or "only Ash" is a reason to route to Ichabod, never to reject.
+  Cerberus has no queue: a request naming Cerberus is routed to Ichabod (the work), never to Cerberus.
+  There is no leave for a request: if you are unsure, route a routine one or tap a tier 2 or 3 one.
 - tap: only tier 2 or 3 (v26): flashing or power-cycling hardware, root commands that touch devices,
   spending past a cap or on a new paid service, messages to people outside the fleet, deleting data
   with no backup, changes that could lock the fleet out of a machine (SSH, firewall, DNS, Tailscale),
