@@ -249,6 +249,7 @@ impl NoticesPass {
         if taken.is_empty() {
             return;
         }
+        report.info(&format!("notices: {} handed in", taken.len()));
         let mut ledger = Ledger::load(&self.dir);
         for notice in taken {
             let now = Utc::now();

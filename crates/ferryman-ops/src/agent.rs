@@ -1570,6 +1570,30 @@ impl Drop for TaskHeartbeat {
     }
 }
 
+/// The prompt written out for an engine that reads it from a file; removed on drop.
+struct PromptFile(PathBuf);
+
+impl PromptFile {
+    fn for_args(args: &[String], prompt: &str) -> Result<Option<Self>> {
+        if !args.iter().any(|arg| arg.contains("{prompt_file}")) {
+            return Ok(None);
+        }
+        let path = std::env::temp_dir().join(format!(
+            "ferryman-prompt-{}-{}.txt",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        std::fs::write(&path, prompt).with_context(|| format!("write {}", path.display()))?;
+        Ok(Some(Self(path)))
+    }
+}
+
+impl Drop for PromptFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 /// stdout is the result. stderr is kept because a failed run's only explanation is
 /// usually there, and discarding it turns a diagnosable problem into a silent retry.
 async fn run_agent(
@@ -1580,6 +1604,17 @@ async fn run_agent(
     heartbeat: Option<TaskHeartbeat>,
 ) -> Result<AgentRun> {
     let (binary, args) = run_command(config, workspace, prompt, credentials);
+    // `{prompt_file}`: the prompt in a file, for engines whose prompt outgrows a command
+    // line (Windows stops at 32,767 characters: on 5 Dec every beastly order failed to
+    // start with os error 206). The file is removed when the run ends.
+    let prompt_file = PromptFile::for_args(&args, prompt)?;
+    let args = match &prompt_file {
+        Some(file) => args
+            .iter()
+            .map(|arg| arg.replace("{prompt_file}", &file.0.to_string_lossy()))
+            .collect(),
+        None => args,
+    };
     // ADR 0028, pending snifrig agreement: a heavy order runs through the machine's snifrig
     // queue, but only when the operator turned `snifrig_heavy` on and a snifrig that has the
     // can-i-start check is on PATH. Otherwise this is the same command as always.
@@ -5848,6 +5883,22 @@ pub fn pending(route: &ProjectRoute) -> Result<Vec<(String, Recommendation)>> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_prompt_file_holds_the_prompt_until_the_run_ends() {
+        let args = vec!["-File".to_string(), "{prompt_file}".to_string()];
+        let file = PromptFile::for_args(&args, "a long prompt")
+            .unwrap()
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(&file.0).unwrap(), "a long prompt");
+        let path = file.0.clone();
+        drop(file);
+        assert!(!path.exists());
+        assert!(
+            PromptFile::for_args(&["{prompt}".to_string()], "x")
+                .unwrap()
+                .is_none()
+        );
+    }
 
     /// A sandboxed agent must be able to reach the credential it authenticates with.
     ///
