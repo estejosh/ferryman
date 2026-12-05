@@ -9749,9 +9749,11 @@ mod serverless_tests {
                 worktree.to_str().unwrap(),
             ],
         );
+        // macOS temp dirs sit behind a /var -> /private/var symlink; git reports the real path.
+        let real = |p: Option<PathBuf>| p.map(|p| p.canonicalize().unwrap());
         assert_eq!(
-            discover_attachment(&worktree),
-            Some(workspace.join(".ferryman"))
+            real(discover_attachment(&worktree)),
+            real(Some(workspace.join(".ferryman")))
         );
     }
 
