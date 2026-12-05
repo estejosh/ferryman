@@ -4746,8 +4746,9 @@ async fn run(cli: Cli) -> Result<()> {
                 Some(DashboardSetup::DeferToBrowser) => Some(DashboardOutcome::Deferred),
                 None => None,
             };
+            let app_manifest = starter_app_manifest(&outcome.workspace, &outcome.project);
             if as_json {
-                report_enable_json(&outcome, dashboard.as_ref(), &seed_report)?;
+                report_enable_json(&outcome, dashboard.as_ref(), &seed_report, &app_manifest)?;
             } else {
                 report_enable_human(
                     &outcome,
@@ -4755,6 +4756,13 @@ async fn run(cli: Cli) -> Result<()> {
                     &seed_report,
                     phrase.as_deref(),
                 );
+                if let Some(state) = app_manifest["state"].as_str().filter(|s| *s == "written") {
+                    println!(
+                        "  app: wrote {} (set its url; {})",
+                        app_manifest["path"].as_str().unwrap_or_default(),
+                        state
+                    );
+                }
             }
         }
         Command::Doctor {
@@ -6230,10 +6238,103 @@ fn resolve_dashboard_setup(
     }))
 }
 
+/// The starter `ferryman-app.json` for a project with a web server (docs/APP_PROTOCOL.md).
+///
+/// A web server is a port in `compose.yaml`, an `EXPOSE` in a Containerfile or Dockerfile,
+/// or a `dev`/`start` script in `package.json`. The file is written only when none exists,
+/// and its `url` stays `TODO` until a person sets it, so the dashboard skips it until then.
+/// Returns the report for `ferry enable`: `state` is `written`, `present`, or `none`.
+fn starter_app_manifest(dir: &Path, project: &str) -> Value {
+    let path = dir.join("ferryman-app.json");
+    let Some((port, found)) = detect_web_server(dir) else {
+        return json!({ "state": "none", "note": "no web server found (compose.yaml port, Containerfile EXPOSE or a dev script)" });
+    };
+    if path.exists() {
+        return json!({ "state": "present", "path": path.display().to_string(), "found": found });
+    }
+    let id: String = project
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    let id = id.trim_matches('-');
+    let manifest = json!({
+        "ferryman_app": 1,
+        "apps": [{
+            "id": format!("{id}-web"),
+            "name": project,
+            "project": project,
+            "description": "TODO: one sentence on what a person does in this app.",
+            "url": "TODO",
+            "embed": false,
+            "walled": false,
+        }],
+    });
+    let text = serde_json::to_string_pretty(&manifest).unwrap_or_default() + "\n";
+    match std::fs::write(&path, text) {
+        Ok(()) => json!({
+            "state": "written",
+            "path": path.display().to_string(),
+            "found": found,
+            "port": port,
+            "todo": match port {
+                Some(p) => format!("set \"url\" to http://127.0.0.1:{p}/ (or the address people open) and the description"),
+                None => "set \"url\" to the address people open, and the description".to_string(),
+            },
+        }),
+        Err(err) => json!({ "state": "error", "path": path.display().to_string(), "note": err.to_string() }),
+    }
+}
+
+/// The port and source of the project's web server, when it has one. Heuristic on purpose:
+/// it reads the usual spellings and falls back to "a web server, port unknown".
+fn detect_web_server(dir: &Path) -> Option<(Option<u16>, String)> {
+    for name in ["compose.yaml", "compose.yml", "docker-compose.yml", "docker-compose.yaml"] {
+        let Ok(text) = std::fs::read_to_string(dir.join(name)) else { continue };
+        // A list item "8080:80" or "127.0.0.1:8080:80": the host port is second from last.
+        let port = text.lines().find_map(|line| {
+            let item = line.trim().strip_prefix("- ")?.trim().trim_matches(|c| c == '"' || c == '\'');
+            let parts: Vec<&str> = item.split(':').collect();
+            (parts.len() >= 2).then(|| parts[parts.len() - 2].parse::<u16>().ok()).flatten()
+        });
+        if port.is_some() {
+            return Some((port, name.to_string()));
+        }
+    }
+    for name in ["Containerfile", "Dockerfile"] {
+        let Ok(text) = std::fs::read_to_string(dir.join(name)) else { continue };
+        let port = text.lines().find_map(|line| {
+            let rest = line.trim().strip_prefix("EXPOSE ").or_else(|| line.trim().strip_prefix("expose "))?;
+            rest.split_whitespace().next()?.split('/').next()?.parse::<u16>().ok()
+        });
+        if port.is_some() {
+            return Some((port, name.to_string()));
+        }
+    }
+    if let Ok(text) = std::fs::read_to_string(dir.join("package.json"))
+        && let Ok(pkg) = serde_json::from_str::<Value>(&text)
+    {
+        for script in ["dev", "start"] {
+            if let Some(cmd) = pkg["scripts"][script].as_str() {
+                let words: Vec<&str> = cmd.split_whitespace().collect();
+                let port = words.iter().enumerate().find_map(|(i, w)| {
+                    if let Some(p) = w.strip_prefix("PORT=") {
+                        return p.parse::<u16>().ok();
+                    }
+                    matches!(*w, "--port" | "-p").then(|| words.get(i + 1)?.parse::<u16>().ok()).flatten()
+                });
+                return Some((port, format!("package.json {script} script")));
+            }
+        }
+    }
+    None
+}
+
 fn report_enable_json(
     outcome: &enable::Outcome,
     dashboard: Option<&DashboardOutcome>,
     seed: &SeedReport,
+    app_manifest: &Value,
 ) -> Result<()> {
     println!(
         "{}",
@@ -6254,6 +6355,9 @@ fn report_enable_json(
             "review": outcome.config.review.as_str(),
             "public_key": outcome.public_key,
             "already_configured": outcome.steps.iter().all(|s| !s.created),
+            // The starter app manifest (docs/APP_PROTOCOL.md): "written" with a TODO url
+            // when the project has a web server, "present" or "none" otherwise.
+            "app_manifest": app_manifest,
             // The operator seed, without its phrase. The phrase is the one secret
             // that has to survive and must never reach a result payload: an agent
             // running `--json` is told here that the seed was created or found, and
@@ -16057,6 +16161,32 @@ mod tests {
         let not_json = dir.path().join("not.json");
         std::fs::write(&not_json, "{").unwrap();
         assert!(super::read_shape_file(&not_json).is_err());
+    }
+
+    /// A starter app file appears only for a project with a web server, carries the port it
+    /// found, keeps a TODO url, and is never overwritten.
+    #[test]
+    fn starter_app_manifest_follows_the_web_server() {
+        use super::{Value, detect_web_server, starter_app_manifest};
+        let bare = tempfile::tempdir().unwrap();
+        std::fs::write(bare.path().join("compose.yaml"), "services:\n  db:\n    image: postgres:16\n").unwrap();
+        assert_eq!(starter_app_manifest(bare.path(), "bare")["state"], "none");
+        assert!(!bare.path().join("ferryman-app.json").exists());
+
+        let web = tempfile::tempdir().unwrap();
+        std::fs::write(web.path().join("compose.yaml"), "services:\n  web:\n    ports:\n      - \"127.0.0.1:8081:80\"\n").unwrap();
+        let first = starter_app_manifest(web.path(), "Shelf Stable");
+        assert_eq!(first["state"], "written");
+        assert_eq!(first["port"], 8081);
+        let text = std::fs::read_to_string(web.path().join("ferryman-app.json")).unwrap();
+        let app: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(app["apps"][0]["url"], "TODO");
+        assert_eq!(app["apps"][0]["id"], "shelf-stable-web");
+        assert_eq!(starter_app_manifest(web.path(), "Shelf Stable")["state"], "present");
+
+        let script = tempfile::tempdir().unwrap();
+        std::fs::write(script.path().join("package.json"), r#"{"scripts":{"dev":"vite --port 5173"}}"#).unwrap();
+        assert_eq!(detect_web_server(script.path()), Some((Some(5173), "package.json dev script".to_string())));
     }
 
     /// A seed is created once, used silently after that, and never created unattended.

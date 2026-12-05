@@ -1008,6 +1008,9 @@ function wireRows() {
 
 pages.home = async () => {
   const tasks = state.tasks;
+  // The Apps page's "needs you" counts, summed; signed out or no apps just shows 0.
+  let appsNeed = 0;
+  try { appsNeed = ((await api("/api/apps")).added || []).reduce((n, r) => n + ((r.live && r.live.needs_you) || 0), 0); } catch (_) { /* signed out */ }
   const counts = tasks.reduce((acc, t) => {
     acc[stateOf(t).word] = (acc[stateOf(t).word] || 0) + 1; return acc;
   }, {});
@@ -1021,8 +1024,8 @@ pages.home = async () => {
     <div class="head">
       <div><h1>Home</h1><p>What the fleet is doing right now, read from the channel.</p></div>
     </div>
-    ${await approvalsPanel()}
-    ${unverified ? `<div class="notice"><b>Attention</b><div>${unverified}
+    ${await approvalsPanel(`<button data-goto="apps" title="Waiting on you across every app">Apps needing you <span class="pill num">${esc(appsNeed)}</span></button>`)}
+    ${unverified ?`<div class="notice"><b>Attention</b><div>${unverified}
       ${unverified === 1 ? "record does" : "records do"} not carry a valid signature.
       Anything unverifiable is shown as it is, never treated as fine.</div></div>` : ""}
     ${stale ? `<div class="notice"><b>${stale} stale</b><div>A holder's heartbeat has lapsed. This is display only —
@@ -1153,7 +1156,7 @@ pages.review = async () => {
 
 // Requests waiting on the master's Approve or Decline, across every project, each saying
 // in plain words what it does and why. Shared by Home and Needs review.
-async function approvalsPanel() {
+async function approvalsPanel(side = "") {
   let approvals = state.approvals || [];
   try { approvals = state.approvals = (await api("/api/approvals")).items || []; } catch (_) { /* signed out */ }
   const row = (a) => `
@@ -1164,7 +1167,7 @@ async function approvalsPanel() {
       ${(a.options || []).map((o) => `<button class="btn${/^approve$/i.test(o) ? " primary" : ""}" data-approve-project="${esc(a.project)}" data-approve-id="${esc(a.id)}" data-approve-answer="${esc(o)}">${esc(o)}</button>`).join("")}
     </div>`;
   return `
-    <div class="tabs"><button aria-selected="true">Requests for your approval${approvals.length ? ` (${approvals.length})` : ""}</button></div>
+    <div class="tabs"><button aria-selected="true">Requests for your approval${approvals.length ? ` (${approvals.length})` : ""}</button>${side}</div>
     <div class="panel" style="margin-bottom:22px">${
       approvals.length ? approvals.map(row).join("")
       : `<div class="empty">No requests are waiting for your approval.</div>`
@@ -3832,6 +3835,12 @@ function wireApprovals() {
     }
   }));
 }
+
+// A [data-goto="<page>"] button opens that page: the same click as its nav button.
+document.addEventListener("click", (ev) => {
+  const go = ev.target.closest && ev.target.closest("[data-goto]");
+  if (go) document.querySelector(`#nav-main button[data-page="${go.dataset.goto}"]`).click();
+});
 
 $$("#nav-main button, #nav-system button").forEach((b) => {
   b.addEventListener("click", async () => {

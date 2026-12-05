@@ -1,0 +1,14 @@
+{
+  "ferryman_app": 1,
+  "apps": [
+    {
+      "id": "ferryman-dashboard",
+      "name": "Ferryman dashboard",
+      "project": "ferryman",
+      "description": "The Ferryman dashboard on this machine: the fleet's home, requests and apps.",
+      "url": "http://127.0.0.1:8788/",
+      "embed": false,
+      "walled": false
+    }
+  ]
+}
