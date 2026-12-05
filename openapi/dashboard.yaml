@@ -549,6 +549,34 @@ paths:
         '401': {description: no active session}
         '403': {description: read-only, or not the master}
         '404': {description: the home project's channel is not on this machine}
+  /api/charon:
+    get:
+      summary: Charon's card
+      description: >
+        Spend against limits, the switch and the last wake: `lines`, `stopped`, and
+        `may_act` (true for the master only).
+      responses:
+        '200': {description: the card}
+        '401': {description: no active session}
+    post:
+      summary: Stop, start or raise Charon's limits
+      description: >
+        The master sends `{"action": "stop" | "start" | "raise_day" | "raise_month"}`.
+        Moves the same files as the Telegram buttons (`fleet/charon/stop`, `limits.json`).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [action]
+              properties:
+                action: {type: string, enum: [stop, start, raise_day, raise_month]}
+      responses:
+        '200': {description: the card after the change}
+        '400': {description: unknown action}
+        '401': {description: no active session}
+        '403': {description: read-only, or not the master}
   /api/improve/pending:
     get:
       summary: Improvements waiting on a key

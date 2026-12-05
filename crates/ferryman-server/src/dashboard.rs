@@ -440,6 +440,7 @@ pub fn router(state: DashboardState) -> Router {
         .route("/api/engine-policy/settings", post(engine_policy_settings))
         .route("/api/focus", get(focus_get).post(focus_set))
         .route("/api/focus/clear", post(focus_clear))
+        .route("/api/charon", get(charon_get).post(charon_act))
         .route("/api/improve/pending", get(improve_pending))
         .route("/api/improve/decide", post(improve_decide))
         .route("/api/suggestions", get(suggestions_get))
@@ -3184,6 +3185,86 @@ async fn focus_set(
     .map(|changed| {
         Json(json!({ "changed": changed, "tier": tier.as_str(), "projects": body.projects }))
     })
+}
+
+/// Charon's card: spend against limits, the switch and the last wake. `may_act` is the
+/// master only, like the focus; the same files the Telegram buttons move.
+async fn charon_card(
+    state: &DashboardState,
+    headers: &HeaderMap,
+    root: &std::path::Path,
+) -> Value {
+    let status: Option<Value> = async {
+        reqwest::Client::new()
+            .get(ferryman_channel::charon::STATUS_URL)
+            .timeout(std::time::Duration::from_secs(2))
+            .send()
+            .await
+            .ok()?
+            .json()
+            .await
+            .ok()
+    }
+    .await;
+    json!({
+        "lines": ferryman_channel::charon::summary(root, status.as_ref()),
+        "stopped": ferryman_channel::charon::is_stopped(root),
+        "may_act": charon_may_act(state, headers),
+    })
+}
+
+fn charon_may_act(state: &DashboardState, headers: &HeaderMap) -> bool {
+    !state.read_only
+        && ferryman_channel::ferry::master_of(&state.route.communications)
+            .ok()
+            .flatten()
+            .zip(state.sessions.resolve(session_token(headers)))
+            .is_some_and(|(master, me)| master.eq_ignore_ascii_case(me.name()))
+}
+
+/// GET /api/charon.
+async fn charon_get(
+    State(state): State<DashboardState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, DashboardError> {
+    if state.sessions.resolve(session_token(&headers)).is_none() {
+        return Err((StatusCode::UNAUTHORIZED, "no active session; sign in again".into()));
+    }
+    let root = ferryman_channel::ferry::find_root()
+        .ok_or((StatusCode::NOT_FOUND, "no ferry root on this machine".to_string()))?;
+    Ok(Json(charon_card(&state, &headers, &root.path).await))
+}
+
+#[derive(Deserialize)]
+struct CharonBody {
+    /// stop, start, raise_day or raise_month.
+    action: String,
+}
+
+/// POST /api/charon - the master stops, starts or raises Charon's limits.
+async fn charon_act(
+    State(state): State<DashboardState>,
+    headers: HeaderMap,
+    Json(body): Json<CharonBody>,
+) -> Result<Json<Value>, DashboardError> {
+    use ferryman_channel::charon as c;
+    session_identity(&state, &headers)?;
+    if !charon_may_act(&state, &headers) {
+        return Err((StatusCode::FORBIDDEN, "only the master drives Charon".into()));
+    }
+    let root = ferryman_channel::ferry::find_root()
+        .ok_or((StatusCode::NOT_FOUND, "no ferry root on this machine".to_string()))?;
+    let done = match body.action.as_str() {
+        "stop" => c::set_stopped(&root.path, true).map(|_| ()),
+        "start" => c::set_stopped(&root.path, false).map(|_| ()),
+        "raise_day" => c::raise(&root.path, "per_day_usd", c::RAISE_DAY_USD).map(|_| ()),
+        "raise_month" => c::raise(&root.path, "per_month_usd", c::RAISE_MONTH_USD).map(|_| ()),
+        other => {
+            return Err((StatusCode::BAD_REQUEST, format!("unknown action {other}")));
+        }
+    };
+    done.map_err(|e| (StatusCode::BAD_REQUEST, format!("{e:#}")))?;
+    Ok(Json(charon_card(&state, &headers, &root.path).await))
 }
 
 #[derive(Deserialize, Default)]
@@ -6217,6 +6298,7 @@ mod tests {
             "/api/engine-policy/team",
             "/api/improve/pending",
             "/api/focus",
+            "/api/charon",
             "/api/suggestions",
         ] {
             let response = app
@@ -6242,6 +6324,7 @@ mod tests {
             ("/api/engine-policy/settings", r#"{"width":{"build":9}}"#),
             ("/api/focus", r#"{"projects":["ferryman"],"tier":"paused"}"#),
             ("/api/focus/clear", "{}"),
+            ("/api/charon", r#"{"action":"stop"}"#),
             (
                 "/api/suggestions/decide",
                 r#"{"issue":1,"choice":"accept"}"#,
