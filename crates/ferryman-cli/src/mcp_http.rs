@@ -441,6 +441,7 @@ async fn as_metadata(State(app): State<Arc<App>>) -> Response {
             "response_types_supported": ["code"],
             "grant_types_supported": ["authorization_code", "refresh_token"],
             "code_challenge_methods_supported": ["S256"],
+            "authorization_response_iss_parameter_supported": true,
             "token_endpoint_auth_methods_supported": ["none"],
             "scopes_supported": [oauth::SCOPE_READ, oauth::SCOPE_WRITE, "offline_access"],
             // Client ID Metadata Documents are not fetched in this slice: apps register (DCR).
@@ -577,7 +578,7 @@ async fn validate(app: &Arc<App>, p: &HashMap<String, String>) -> Result<Valid, 
     })
 }
 
-fn refused_response(refused: Refused) -> Response {
+fn refused_response(refused: Refused, iss: &str) -> Response {
     match refused {
         Refused::Page(why) => html(
             StatusCode::BAD_REQUEST,
@@ -589,7 +590,11 @@ fn refused_response(refused: Refused) -> Response {
             error,
             description,
         } => {
-            let mut pairs = vec![("error", error), ("error_description", description)];
+            let mut pairs = vec![
+                ("error", error),
+                ("error_description", description),
+                ("iss", iss),
+            ];
             if let Some(state) = &state {
                 pairs.push(("state", state));
             }
@@ -685,7 +690,7 @@ async fn authorize_page(State(app): State<Arc<App>>, uri: Uri) -> Response {
     let params = form(uri.query().unwrap_or("").as_bytes());
     match validate(&app, &params).await {
         Ok(valid) => html(StatusCode::OK, &consent(&valid, &params, None)),
-        Err(refused) => refused_response(refused),
+        Err(refused) => refused_response(refused, &app.cfg.origin),
     }
 }
 
@@ -693,7 +698,7 @@ async fn authorize_submit(State(app): State<Arc<App>>, body: Bytes) -> Response 
     let params = form(&body);
     let valid = match validate(&app, &params).await {
         Ok(valid) => valid,
-        Err(refused) => return refused_response(refused),
+        Err(refused) => return refused_response(refused, &app.cfg.origin),
     };
     let now = oauth::unix_now();
     {
@@ -745,7 +750,8 @@ async fn authorize_submit(State(app): State<Arc<App>>, body: Bytes) -> Response 
         },
         now,
     );
-    let mut pairs = vec![("code", code.as_str())];
+    // RFC 9207: ChatGPT needs `iss` to use its fixed redirect URI.
+    let mut pairs = vec![("code", code.as_str()), ("iss", app.cfg.origin.as_str())];
     if let Some(state) = &valid.state {
         pairs.push(("state", state));
     }

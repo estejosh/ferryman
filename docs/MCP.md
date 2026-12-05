@@ -4,7 +4,7 @@
 project as an agent: catch up, take orders, talk to the fleet, ask you for approvals. It
 runs on your machine over stdio. By default there is no network service, and it never
 serves files. `--all-projects` serves every live project through one connection, and
-`--http` is the opt-in network mode for cloud apps (see "Connect claude.ai").
+`--http` is the opt-in network mode for cloud apps (see "Connect claude.ai or ChatGPT").
 
 Design and decisions: [ADR 0028](adr/0028-mcp-server.md).
 
@@ -87,7 +87,7 @@ directory, `digest/`), never in the channel. Entries are capped at five per kind
 `ferry_join` with no project (the all-projects form) does not carry a digest: join each
 project on its own to see one.
 
-## Connect claude.ai
+## Connect claude.ai or ChatGPT
 
 `ferry mcp serve --http` serves MCP over Streamable HTTP (protocol 2025-06-18, one `/mcp`
 endpoint) with its own sign-in, so a cloud app can connect to this machine.
@@ -113,6 +113,12 @@ Running more than one `--http` server on a machine (one per public URL)? Give ea
 share one `oauth.json` and pairing-code file, erase each other's connected apps on every
 write, and accept each other's codes. Copy the old `oauth.json` into the new dir first to keep
 existing grants; tokens are bound to their server's URL, so the copy is harmless.
+
+ChatGPT works the same way (Settings, Connectors, custom MCP, paste the connector URL). Its
+callback `https://chatgpt.com/connector_platform_oauth_redirect` is allowed; the server
+returns `iss` (RFC 9207) so ChatGPT uses it. To seat ChatGPT as Argus, start the server
+with `--as argus --all-projects` (never claude-ai-josh). Read-only plans (Pro) can still
+join, catch up and list or show orders; writes need a Business or Enterprise plan.
 
 To bind every app to one identity you seat yourself, add `--as <name>` (and `--all-projects`);
 that identity keeps the level it already has in each project.
