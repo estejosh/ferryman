@@ -273,8 +273,33 @@ pub fn use_machine_state_dir_per_thread(base: PathBuf) {
     // while they are still writing keys and pause markers there. So the base is not the
     // caller's: it is one directory that lives as long as the process.
     let _ = base;
-    let _ = MACHINE_STATE_DIR
-        .set(std::env::temp_dir().join(format!("ferryman-test-machine-{}", std::process::id())));
+    let tmp = std::env::temp_dir();
+    if MACHINE_STATE_DIR
+        .set(tmp.join(format!("ferryman-test-machine-{}", std::process::id())))
+        .is_ok()
+    {
+        sweep_old_test_machines(&tmp);
+    }
+}
+
+/// Nothing removes a test binary's machine when it exits, and each run left 1.5 GB in /tmp
+/// until grouchly's quota stopped every test (5 Dec). So the next run removes the ones older
+/// than any test run lasts.
+fn sweep_old_test_machines(tmp: &Path) {
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(6 * 3600);
+    for entry in std::fs::read_dir(tmp).into_iter().flatten().flatten() {
+        let stale = entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with("ferryman-test-machine-")
+            && entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .is_ok_and(|at| at < old);
+        if stale {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
 }
 
 /// The per-user directory that holds what belongs to this *machine* rather than to any
