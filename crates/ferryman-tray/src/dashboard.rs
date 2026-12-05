@@ -47,11 +47,16 @@ pub fn projects() -> Vec<ProjectRoute> {
     };
     let mut entries = root.projects();
     entries.sort_by(|a, b| {
-        (a.project_id != "ferryman", a.attachment().is_none(), &a.project_id).cmp(&(
-            b.project_id != "ferryman",
-            b.attachment().is_none(),
-            &b.project_id,
-        ))
+        (
+            a.project_id != "ferryman",
+            a.attachment().is_none(),
+            &a.project_id,
+        )
+            .cmp(&(
+                b.project_id != "ferryman",
+                b.attachment().is_none(),
+                &b.project_id,
+            ))
     });
     entries
         .iter()
@@ -117,6 +122,8 @@ pub fn open() {
     } else if cfg!(target_os = "macos") {
         ferryman_channel::proc::command("open").arg(&url).spawn()
     } else {
-        ferryman_channel::proc::command("xdg-open").arg(&url).spawn()
+        ferryman_channel::proc::command("xdg-open")
+            .arg(&url)
+            .spawn()
     };
 }
