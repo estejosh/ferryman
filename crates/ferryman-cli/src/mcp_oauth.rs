@@ -819,6 +819,19 @@ mod tests {
     }
 
     #[test]
+    fn stores_in_different_dirs_share_nothing() {
+        let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let mut sa = Store::open(a.path()).unwrap();
+        let c = client(&mut sa, 0);
+        let t = tokens(&mut sa, &c, 0);
+        let code = mint_pairing_code(a.path(), 0).unwrap();
+        let sb = Store::open(b.path()).unwrap();
+        assert!(!sb.verify_access(t["access_token"].as_str().unwrap(), AUD, "claude-ai", 1));
+        assert!(!consume_pairing_code(b.path(), &code, 1));
+        assert!(consume_pairing_code(a.path(), &code, 1));
+    }
+
+    #[test]
     fn tokens_are_stored_only_as_hashes() {
         let dir = tempfile::tempdir().unwrap();
         let mut s = Store::open(dir.path()).unwrap();

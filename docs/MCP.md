@@ -108,6 +108,12 @@ endpoint) with its own sign-in, so a cloud app can connect to this machine.
    its own, and sees only its own seats. Raise one with `ferry access set` like any agent.
    Orchestrators and the master identity are refused over HTTP.
 
+Running more than one `--http` server on a machine (one per public URL)? Give each its own
+`--state-dir` on `serve`, and pass the same `--state-dir` to `ferry mcp pair`. Without it they
+share one `oauth.json` and pairing-code file, erase each other's connected apps on every
+write, and accept each other's codes. Copy the old `oauth.json` into the new dir first to keep
+existing grants; tokens are bound to their server's URL, so the copy is harmless.
+
 To bind every app to one identity you seat yourself, add `--as <name>` (and `--all-projects`);
 that identity keeps the level it already has in each project.
 
