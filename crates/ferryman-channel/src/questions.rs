@@ -52,6 +52,21 @@ pub const HEAD: &str = "head";
 /// the master taps once and never needs a terminal; see [`crate::seat::approve`].
 pub const SEAT: &str = "seat";
 
+/// The master lets the project's head agent accept or send back hand-ins under the
+/// master's name: Approve or Decline. The question id is `review-<agent>`. Approving makes
+/// the master's dashboard sign a `review` delegation to that agent in this project only; it
+/// still never accepts its own work. See [`crate::delegation`].
+pub const DELEGATE_REVIEW: &str = "delegate-review";
+
+/// The agent a [`DELEGATE_REVIEW`] question would let review, read from its id.
+#[must_use]
+pub fn review_delegate(question: &Question) -> Option<&str> {
+    (question.kind == DELEGATE_REVIEW)
+        .then(|| question.id.strip_prefix("review-"))
+        .flatten()
+        .filter(|agent| !agent.is_empty())
+}
+
 /// The seat a [`SEAT`] question asks to approve, read from its id.
 #[must_use]
 pub fn seat_candidate(question: &Question) -> Option<&str> {
