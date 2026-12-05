@@ -8885,10 +8885,23 @@ async fn run_fleet(
     // Notices tools hand in for the operator: the all-projects worker delivers them.
     // They go out on their own clock, not between jobs: the loop below can sit in one long
     // job for hours, and on 5 Dec grouchly's alarms waited three hours behind one.
-    if serving_everywhere && let Some(mut notices) = notify::NoticesPass::for_worker(report) {
+    if serving_everywhere {
+        match notify::NoticesPass::for_worker(report) {
+            Some(notices) => {
+                report.info("notices: delivering every 30 s");
+                spawn_notices(notices);
+            }
+            None => report.warn("notices: no machine state folder, so none are delivered"),
+        }
+    }
+    fn spawn_notices(mut notices: notify::NoticesPass) {
         tokio::spawn(async move {
+            // Its warnings go to worker.log: a hidden scheduled task has nobody reading stdout.
+            let report = ferryman_ops::runlog::Logged {
+                inner: ferryman_ops::Silent,
+            };
             loop {
-                notices.pass(&ferryman_ops::Stdout).await;
+                notices.pass(&report).await;
                 tokio::time::sleep(std::time::Duration::from_secs(30)).await;
             }
         });
