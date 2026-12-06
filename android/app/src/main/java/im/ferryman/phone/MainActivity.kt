@@ -759,10 +759,10 @@ class MainActivity : AppCompatActivity() {
                     item {
                         // Questions waiting: a slim band, so the first Approve is within reach.
                         val slim = shown.isNotEmpty() || offline
-                        Box(Modifier.fillMaxWidth().height(if (slim) 210.dp else 290.dp)) {
+                        Box(Modifier.fillMaxWidth().height(if (slim) 228.dp else 290.dp)) {
                             // Sea low and ferry small, so the words sit in clear sky above them.
                             Sea(Modifier.fillMaxSize(), horizon = if (slim) 0.76f else 0.68f, boatSize = if (slim) 0.16f else 0.2f)
-                            Column(Modifier.statusBarsPadding().padding(start = 20.dp, end = 64.dp, top = if (slim) 28.dp else 40.dp)) {
+                            Column(Modifier.statusBarsPadding().padding(start = 20.dp, end = 64.dp, top = if (slim) 16.dp else 40.dp)) {
                                 Text(
                                     "${greeting()}, ${Vault.name(this@MainActivity).replaceFirstChar { it.uppercase() }}",
                                     fontSize = 16.sp, color = Color.White.copy(alpha = 0.85f),
