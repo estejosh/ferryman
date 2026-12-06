@@ -398,6 +398,7 @@ textarea.notes:focus{border-color:var(--accent-dim)}
     <div class="nav" id="nav-main">
       <button data-page="home" aria-current="page">Home</button>
       <button data-page="apps">Apps</button>
+      <button data-page="allowance">Leftover allowance</button>
       <button data-page="tasks">Tasks <span class="pill num" id="count-tasks">0</span></button>
       <button data-page="contracts">Contracts</button>
       <button data-page="review">Needs review <span class="pill num" id="count-review">0</span></button>
@@ -2543,6 +2544,79 @@ pages.apps = async () => {
     </div><div class="r"><button class="btn primary" id="app-add-address">Add</button></div></div></div>`;
 };
 
+// Leftover allowance: how much of each subscription is unused before it resets, read from
+// <ferry root>/logs/allowance.json (tools/allowance/allowance.py), and a button to spend it.
+pages.allowance = async () => {
+  const d = await api("/api/allowance");
+  const buttons = `<div class="r">
+      <button class="btn" data-allowance="check">Refresh</button>
+      ${d ? `<button class="btn primary" data-allowance="burn">Use the rest now</button>` : ""}
+    </div>`;
+  const head = `<div class="head"><div><h1>Leftover allowance</h1>
+      <p>How much of each AI subscription is still unused before it resets. <b>Use the rest now</b> starts real work from the projects' roadmaps so nothing goes to waste. Nothing is bought or signed.</p>
+      ${d && d.updated ? `<p>Checked ${esc(ago(d.updated))}.</p>` : ""}</div>${buttons}</div>
+    <div class="m" id="allowance-msg"></div>`;
+  if (!d) return `${head}<div class="panel"><div class="empty">No reading yet. Click Refresh to take one.</div></div>`;
+  const when = (iso) => {
+    const t = new Date(iso);
+    return Number.isFinite(t.getTime())
+      ? t.toLocaleString([], { weekday: "long", day: "numeric", month: "short", hour: "numeric", minute: "2-digit" })
+      : "";
+  };
+  const num = (v) => (typeof v === "number" && Number.isFinite(v) ? v : null);
+  const rows = (d.allowances || []).map((a) => {
+    const used = num(a.used_pct);
+    const pct = used === null ? 0 : Math.max(0, Math.min(100, used));
+    const hours = num(a.hours_left);
+    const unused = num(a.unused_at_reset_pct);
+    const tone = a.status === "gap" ? "warn" : a.status === "error" ? "bad" : "good";
+    const word = a.status === "gap" ? "gap" : a.status === "error" ? "could not read" : "ok";
+    return `
+      <div class="row"><div style="flex:1">
+        <div class="t">${esc(a.name || a.id)} <span class="badge ${tone}">${esc(word)}</span></div>
+        <div style="height:10px;border-radius:5px;background:#8883;margin:6px 0;overflow:hidden">
+          <div style="height:100%;width:${pct}%;background:var(--accent, #4a8)"></div></div>
+        <div class="m">${used === null ? "Use not known" : `${esc(Math.round(used))}% used`}${
+          a.resets_at ? `, resets ${esc(when(a.resets_at))}` : ""}${
+          hours === null ? "" : ` (${esc(Math.round(hours))} hours left)`}${
+          unused === null ? "" : `. About ${esc(Math.round(unused))}% will go unused if nothing changes`}.</div>
+        ${a.note ? `<div class="m">${a.status === "gap" ? "Gap: " : ""}${esc(a.note)}</div>` : ""}
+      </div></div>`;
+  }).join("");
+  const b = d.burner || {};
+  const jobs = (b.jobs || []).map((j) => `
+      <div class="row"><div>
+        <div class="t">${esc(j.name)} ${j.state ? `<span class="badge">${esc(j.state)}</span>` : ""}</div>
+        <div class="m">${j.engine ? `On ${esc(j.engine)}` : ""}${j.branch ? ` <span class="mono">${esc(j.branch)}</span>` : ""}</div>
+      </div></div>`).join("");
+  const burner = b.running
+    ? `Working now${b.started ? `, since ${esc(ago(b.started))}` : ""}.`
+    : `Not running${b.stopped ? `; last stopped ${esc(ago(b.stopped))}` : ""}.`;
+  const report = b.report ? `<div class="m">${esc(typeof b.report === "string" ? b.report : JSON.stringify(b.report))}</div>` : "";
+  return `${head}
+    <div class="panel">${rows || `<div class="empty">No allowances in the reading.</div>`}</div>
+    <h2>Using the rest</h2>
+    <div class="panel"><div class="row"><div><div class="t">${burner}</div>${report}</div></div>${jobs}</div>`;
+};
+
+function wireAllowance() {
+  $$("[data-allowance]").forEach((b) => b.addEventListener("click", async () => {
+    const msg = $("#allowance-msg");
+    const action = b.dataset.allowance;
+    $$("[data-allowance]").forEach((o) => { o.disabled = true; });
+    try {
+      await api(`/api/allowance/${action}`, { method: "POST" });
+      if (msg) msg.textContent = action === "burn"
+        ? "Started. The work shows up below in a minute."
+        : "Checking. The page updates in a moment.";
+      setTimeout(() => { if (current === "allowance") render(); }, 8000);
+    } catch (err) {
+      if (msg) msg.textContent = `Could not do that: ${err.message}`;
+      $$("[data-allowance]").forEach((o) => { o.disabled = false; });
+    }
+  }));
+}
+
 function wireApps() {
   const say = (text) => { const m = $("#app-msg"); if (m) m.textContent = text; };
   const post = async (path, body) => {
@@ -3665,6 +3739,7 @@ async function render() {
   wireNewOrder();
   wireApprovals();
   wireApps();
+  wireAllowance();
 }
 
 // Approve or Decline on the home page: answers the question as the signed-in master.

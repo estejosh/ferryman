@@ -1186,3 +1186,23 @@ paths:
       summary: Take an app off the Apps page by id; its project is untouched
       responses:
         '200': {description: the id removed}
+  /api/allowance:
+    get:
+      summary: The leftover-allowance reading (<ferry root>/logs/allowance.json, written by tools/allowance/allowance.py), or null when there is none yet
+      responses:
+        '200': {description: updated, allowances and burner, or null}
+  /api/allowance/check:
+    post:
+      summary: Start allowance.py check hidden, to take a fresh reading
+      responses:
+        '200': {description: started}
+  /api/allowance/burn:
+    post:
+      summary: Use the rest now - start allowance.py burn hidden
+      responses:
+        '200': {description: started}
+  /api/allowance/auto:
+    post:
+      summary: n8n's hourly call (curl on loopback) - runs allowance.py auto hidden, waits up to 100 s, answers {started, message}. No session needed unless the request carries Origin (browsers)
+      responses:
+        '200': {description: 'started (true only when this call set the burner going) and message, one plain line'}
