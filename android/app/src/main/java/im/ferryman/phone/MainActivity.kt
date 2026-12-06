@@ -358,13 +358,13 @@ class MainActivity : AppCompatActivity() {
             )
             if (advanced) {
                 OutlinedTextField(
-                    base, { base = it }, label = { Text("Computer's web address") }, singleLine = true,
-                    supportingText = { Text("Only change this if you were told to.") },
+                    base, { base = it }, label = { Text("Computer address") }, singleLine = true,
+                    supportingText = { Text("Leave it as it is unless you were given a different one.") },
                     modifier = Modifier.fillMaxWidth(),
                 )
             } else {
                 Text(
-                    "Connecting to a different computer?", color = Accent, fontSize = 14.sp,
+                    "Using another computer? Tap here", color = Accent, fontSize = 14.sp,
                     modifier = Modifier.clickable { advanced = true }.padding(vertical = 4.dp),
                 )
             }
@@ -402,7 +402,7 @@ class MainActivity : AppCompatActivity() {
             Spacer(Modifier.height(20.dp))
             Text("Ferry", fontSize = 34.sp, fontWeight = FontWeight.Bold, color = Color.White)
             Spacer(Modifier.height(6.dp))
-            Text("Touch the fingerprint sensor to open", color = Muted, fontSize = 16.sp)
+            Text("Touch the fingerprint sensor", color = Muted, fontSize = 16.sp)
             Spacer(Modifier.weight(1f))
             error?.let { ErrorBox(it); Spacer(Modifier.height(16.dp)) }
             Button(
@@ -414,7 +414,7 @@ class MainActivity : AppCompatActivity() {
                 Text(if (busy) "Opening..." else if (error != null) "Try again" else "Open with fingerprint", fontSize = 18.sp)
             }
             TextButton(onClick = { confirm = true }, modifier = Modifier.padding(top = 8.dp)) {
-                Text("Not ${Vault.name(this@MainActivity)}? Set this phone up again", color = Muted)
+                Text("Not ${Vault.name(this@MainActivity).replaceFirstChar { it.uppercase() }}? Set this phone up again", color = Muted)
             }
         }
         if (confirm) SignOutDialog { confirm = false }
@@ -492,6 +492,7 @@ class MainActivity : AppCompatActivity() {
                                 "2. On this phone, open the Tailscale app (it links your phone to your computer) and switch it on.",
                         ) { refresh() }
                     }
+                    if (updateReady && !updateLater) item { UpdateCard() }
                     if (shown.isEmpty() && !busy) item { AllDone() }
                     items(shown, key = { it.key }) { ApprovalCard(it) }
                     if (shown.isNotEmpty()) item {
@@ -501,8 +502,6 @@ class MainActivity : AppCompatActivity() {
                             fontSize = 15.sp, color = Body, lineHeight = 21.sp, modifier = Modifier.padding(horizontal = 4.dp),
                         )
                     }
-                    // Below the questions: an update never pushes an answer off the screen.
-                    if (updateReady && !updateLater) item { UpdateCard() }
                     if (history.isNotEmpty()) {
                         item {
                             Text(
@@ -584,28 +583,18 @@ class MainActivity : AppCompatActivity() {
 
     @Composable
     private fun UpdateCard() {
-        Card(
-            Modifier.fillMaxWidth(), shape = RoundedCornerShape(18.dp),
-            colors = CardDefaults.cardColors(containerColor = Panel),
-        ) {
-            Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text("A newer Ferry is ready", fontSize = 17.sp, fontWeight = FontWeight.SemiBold, color = Color.White)
-                Text(
-                    "From your own Ferry computer. Takes about a minute, and you stay signed in.",
-                    fontSize = 14.sp, color = Muted,
-                )
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                    TextButton(onClick = { updateLater = true }) { Text("Later") }
-                    Spacer(Modifier.width(8.dp))
-                    Button(onClick = { update() }) { Text("Update") }
-                }
+        // One slim line at the top: seen at once, and it barely moves the questions.
+        Surface(color = Color(0xFF1E3A5F), shape = RoundedCornerShape(14.dp), modifier = Modifier.fillMaxWidth()) {
+            Row(Modifier.padding(start = 16.dp, end = 6.dp, top = 6.dp, bottom = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text("A newer Ferry is ready (1 minute, you stay signed in)", Modifier.weight(1f), color = Color.White, fontSize = 15.sp)
+                TextButton(onClick = { updateLater = true }) { Text("Later", color = Body) }
+                Button(onClick = { update() }) { Text("Update") }
             }
         }
     }
 
     @Composable
     private fun ApprovalCard(item: Item) {
-        var open by remember { mutableStateOf(false) }
         Card(
             Modifier.fillMaxWidth(), shape = RoundedCornerShape(18.dp),
             colors = CardDefaults.cardColors(containerColor = Panel),
@@ -621,15 +610,8 @@ class MainActivity : AppCompatActivity() {
                 }
                 Text(item.title, fontSize = 20.sp, fontWeight = FontWeight.SemiBold, color = Color.White, lineHeight = 26.sp)
                 if (item.why.isNotBlank()) {
-                    Text(
-                        item.why, fontSize = 16.sp, color = Body, lineHeight = 23.sp,
-                        maxLines = if (open) Int.MAX_VALUE else 4, overflow = TextOverflow.Ellipsis,
-                    )
-                    if (item.why.length > 180) {
-                        TextButton(onClick = { open = !open }, contentPadding = PaddingValues(0.dp)) {
-                            Text(if (open) "Show less" else "Read more")
-                        }
-                    }
+                    // Always whole: nobody should approve a sentence that stops half-way.
+                    Text(item.why, fontSize = 16.sp, color = Body, lineHeight = 23.sp)
                 }
                 val (yes, rest) = item.options.partition { isApprove(it) }
                 Spacer(Modifier.height(4.dp))
