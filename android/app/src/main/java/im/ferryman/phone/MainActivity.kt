@@ -26,7 +26,9 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
@@ -331,7 +333,11 @@ class MainActivity : AppCompatActivity() {
             OutlinedTextField(
                 password, { password = it }, label = { Text("Your Ferry password") }, singleLine = true,
                 visualTransformation = if (show) VisualTransformation.None else PasswordVisualTransformation(),
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Go),
+                // The keyboard hides the button on small phones, so its Go key sets up too.
+                keyboardActions = KeyboardActions(onGo = {
+                    if (!busy && password.isNotBlank() && name.isNotBlank()) pair(base.trim().trimEnd('/'), name, password)
+                }),
                 trailingIcon = { TextButton(onClick = { show = !show }) { Text(if (show) "Hide" else "Show") } },
                 modifier = Modifier.fillMaxWidth(),
             )

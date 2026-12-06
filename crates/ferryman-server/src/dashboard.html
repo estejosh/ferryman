@@ -571,7 +571,9 @@ function renderAuth() {
       ? "Paste your 24-word recovery phrase. It restores the seed this machine's identity derives from."
       : (lost
         ? `${orphaned.join(", ")} ${orphaned.length > 1 ? "are" : "is"} in this channel, but the key is not on this machine.`
-        : "This dashboard is bound to loopback. Your identity is held on this machine."));
+        : (isCreate
+          ? "Set up the first account on this computer. Your password stays here."
+          : "Sign in with your name and password. On your phone, the Ferry app signs you in with your fingerprint.")));
   $("#auth-submit").textContent = isRecover ? "Recover" : (isCreate ? "Create identity" : "Sign in");
   $("#auth-phrase-label").hidden = !isRecover;
   $("#auth-phrase").hidden = !isRecover;
