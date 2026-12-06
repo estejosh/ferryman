@@ -284,6 +284,55 @@ fn a_member_works_an_order_end_to_end_and_cannot_take_over() {
 }
 
 #[test]
+fn the_requester_withdraws_its_own_order_and_it_ends_in_a_clear_state() {
+    let w = world();
+    let member = agent(&w, MEMBER);
+    let worker = agent(&w, WORKER);
+    let create = |title: &str| {
+        let made = call(
+            &member,
+            "ferry_orders",
+            json!({ "action": "create", "title": title, "task": "please" }),
+        );
+        ok(&made)["id"].as_str().unwrap().to_string()
+    };
+
+    // Unclaimed: only the requester (or the lead) may take it back, and it ends at once.
+    let id = create("ask: [demo] one hero image");
+    let stranger = call(
+        &worker,
+        "ferry_orders",
+        json!({ "action": "withdraw", "id": id, "note": "not mine" }),
+    );
+    assert!(refused(&stranger, "refused").contains("only they"));
+    let gone = call(
+        &member,
+        "ferry_orders",
+        json!({ "action": "withdraw", "id": id, "note": "asked the wrong way" }),
+    );
+    assert_eq!(ok(&gone)["state"], "withdrawn");
+    let shown = call(&member, "ferry_orders", json!({ "action": "show", "id": id }));
+    assert_eq!(ok(&shown)["state"], "killed");
+    let claim = call(&worker, "ferry_orders", json!({ "action": "claim", "id": id }));
+    refused(&claim, "refused");
+    let again = call(&member, "ferry_orders", json!({ "action": "withdraw", "id": id }));
+    assert_eq!(ok(&again)["ok"], false);
+
+    // Claimed: the holder is asked to stop; its submit is the end state.
+    let id = create("ask: [demo] a second image");
+    ok(&call(&worker, "ferry_orders", json!({ "action": "claim", "id": id })));
+    let asked = call(
+        &member,
+        "ferry_orders",
+        json!({ "action": "withdraw", "id": id, "note": "no longer needed" }),
+    );
+    assert_eq!(ok(&asked)["state"], "withdraw_requested");
+    assert_eq!(ok(&asked)["holder"], WORKER);
+    let steers = ferryman_channel::interrupt::pending_interrupts(&w.route, &id, WORKER).unwrap();
+    assert!(steers[0].note.contains("WITHDRAW REQUEST"), "{steers:?}");
+}
+
+#[test]
 fn an_agent_cannot_submit_or_progress_an_order_it_does_not_hold() {
     let w = world();
     issue(&w, "o-x", "someone else's");
