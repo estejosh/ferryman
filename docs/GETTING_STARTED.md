@@ -29,9 +29,12 @@ older toolchain fails on language features rather than telling you the version:
 `cargo install --git https://github.com/estejosh/ferryman ferryman-cli`.
 Check it with `ferry --version`.
 
-Ferryman also needs Syncthing installed and running to reach other machines
-([downloads](https://syncthing.net/downloads/)). Everything works locally
-without it; nothing crosses machines until it runs.
+Everything works on one machine as installed. Nothing crosses machines until you
+turn a transport on in the ferry root's `ferry.toml` (make the root once with `ferry root init ~/ferry`; `ferry root show` prints where it
+is): `[iroh] enabled = true` ([IROH_LANE.md](IROH_LANE.md)) or
+`[syncthing] enabled = true`. With Syncthing on, `ferry enable` installs it if
+it is missing (winget, Homebrew, or the official Linux release) and starts its own
+instance.
 
 ## 2. Enable the project
 
@@ -45,8 +48,8 @@ The email registers this deployment for the free licence tier; nothing about
 your code or work is ever transmitted ([PRIVACY.md](PRIVACY.md) lists exactly
 what check-ins carry). One command does all of it: writes `.ferryman/`
 configuration, creates the channel folder, generates a signing key, keeps the
-key out of git and out of the synced folder, registers the machine, and shares
-the channel folder through your local Syncthing.
+key out of git and out of the synced folder, registers the machine, and (with Syncthing
+turned on) shares the channel folder through your local Syncthing.
 
 It never overwrites a config you edited and is safe to re-run — if you are unsure
 whether you already ran it, run it again. Under `--json`, or anywhere that is not a
@@ -108,7 +111,8 @@ not know — usually an order issued without `--agent <your enabled name>`.
 
 ## 6. Add another machine
 
-Pair the two machines in Syncthing once — exchanging device IDs is a trust
+Turn a transport on in `ferry.toml` on both machines first (section 1): with iroh,
+follow [IROH_LANE.md](IROH_LANE.md). With Syncthing, pair the two machines once — exchanging device IDs is a trust
 decision Ferryman will not make for you — then run steps 1–2 on the other
 machine. `enable` shares the new channel folder with devices Syncthing already
 trusts, and the two channels merge file by file.

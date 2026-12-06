@@ -133,13 +133,16 @@ terminal is instead prompted for the password, typed without echo.
 
 ## Step 3 — join the other machines
 
-**`enable` already did this.** It registered the channel folder with the local Syncthing
-and shared it with every device that Syncthing already trusts. Check `syncthing` in the
+**`enable` already did this** when Syncthing is turned on: it registered the channel
+folder with the local Syncthing and shared it with every device that Syncthing already
+trusts. Check `syncthing` in the
 JSON:
 
-- `available: false` — Syncthing is not installed or not running. The channel still
-  works locally. Report the `note` field to your human; installing Syncthing is not
-  your call to make silently.
+- `syncthing: null` — Syncthing is off, which is the default: the channel works on
+  this machine, and the human turns a transport on (`[iroh]` or `[syncthing]` in the
+  ferry root's `ferry.toml`) to reach other machines. Not your call to make.
+- `available: false` — Syncthing is turned on but could not be installed or started.
+  Report the `note` field to your human.
 - `shared_with: []` — nothing else is paired with this Syncthing yet. Normal on a first
   machine.
 - `device_id` — this machine's Syncthing id. Your human needs it to pair another

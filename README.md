@@ -47,12 +47,14 @@ irm https://raw.githubusercontent.com/estejosh/ferryman/main/scripts/install.ps1
 ```
 
 No Rust toolchain, no compile. Both scripts verify the release checksum and
-install for the current user. Ferryman needs [Syncthing](https://syncthing.net/downloads/)
-running to reach your other machines; it says so plainly if it can't find it.
+install for the current user. One machine works as installed. To reach your other
+machines, turn a transport on in the ferry root's `ferry.toml` (make the root once with `ferry root init ~/ferry`; `ferry root show` prints where it
+is): `[iroh] enabled = true` ([IROH_LANE.md](docs/IROH_LANE.md)) or
+`[syncthing] enabled = true`.
 
 **Or don't run it yourself.** [docs/INSTALL_PROMPT.md](docs/INSTALL_PROMPT.md) is a
 block you paste into any coding agent — it installs Ferryman, enables the
-project, wires the Syncthing folder and starts working without asking anything.
+project and starts working without asking anything.
 `ferry enable` never prompts under `--json` or when it is not attached to a
 terminal, is safe to run twice, and reports in JSON. At a terminal it does ask one
 question — whether to set up the web dashboard — because that is a decision with a
