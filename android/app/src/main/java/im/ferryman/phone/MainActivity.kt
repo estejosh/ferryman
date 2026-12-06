@@ -106,7 +106,7 @@ fun riskOf(text: String): Risk? {
     fun has(vararg w: String) = w.any { Regex("""\b$it""").containsMatchIn(t) }
     return when {
         has("delete", "remove", "wipe", "erase", "drop") -> Risk("Deletes something", Color(0xFFF87171))
-        has("token", "password", "secret", "api key", "credential", "private key") -> Risk("Shares a secret", Color(0xFFFBBF24))
+        has("token", "password", "secret", "api key", "login", "credential", "private key") -> Risk("Shares a secret", Color(0xFFFBBF24))
         has("pay", "spend", "cost", "purchase", "subscription", "buy") || t.contains("$") -> Risk("Costs money", Color(0xFFFBBF24))
         has("email", "post", "publish", "tweet", "public") -> Risk("Reaches outside", Color(0xFFFBBF24))
         has("merge", "deploy", "release", "production", "restart") -> Risk("Changes what is running", Color(0xFF60A5FA))
@@ -399,7 +399,7 @@ class MainActivity : AppCompatActivity() {
 
     /** The ferry riding a moving sea, under a sun by day and a moon and stars by night. */
     @Composable
-    private fun Sea(modifier: Modifier = Modifier, boat: Boolean = true) {
+    private fun Sea(modifier: Modifier = Modifier, horizon: Float = 0.62f, boatSize: Float = 0.3f) {
         val night = remember { Calendar.getInstance().get(Calendar.HOUR_OF_DAY) !in 6..18 }
         val waves = rememberInfiniteTransition(label = "sea")
         val phase by waves.animateFloat(
@@ -416,7 +416,7 @@ class MainActivity : AppCompatActivity() {
                 ),
             )
             if (night) stars.forEach { drawCircle(Color.White.copy(alpha = 0.6f), 1.4.dp.toPx(), Offset(it.x * w, it.y * h)) }
-            val orb = Offset(w * 0.86f, h * 0.5f)
+            val orb = Offset(w * 0.86f, h * (horizon - 0.1f))
             val r = minOf(w, h) * 0.07f
             val glow = if (night) Color(0xFFE2E8F0) else Color(0xFFFCD34D)
             drawCircle(glow.copy(alpha = 0.14f), r * 2.4f, orb)
@@ -432,15 +432,15 @@ class MainActivity : AppCompatActivity() {
                 }
                 drawPath(p, color)
             }
-            wave(h * 0.62f, h * 0.025f, 2f, 2.1f, if (night) Color(0xFF1C3D6B) else Color(0xFF2B6AA8))
+            wave(h * horizon, h * 0.025f, 2f, 2.1f, if (night) Color(0xFF1C3D6B) else Color(0xFF2B6AA8))
             // The ferry floats on the middle wave: drawn before it, so the hull sits in the water.
-            val bm = h * 0.72f
+            val bm = h * (horizon + 0.1f)
             val am = h * 0.03f
-            if (boat) {
+            run {
                 val cx = w * 0.28f
                 val ym = y(bm, am, 1f, 0f, cx)
                 val slope = am * 2f * PI.toFloat() / w * cos(cx / w * 2f * PI.toFloat() + phase)
-                val s = h * 0.3f
+                val s = h * boatSize
                 rotate(atan(slope) * 180f / PI.toFloat(), Offset(cx, ym)) {
                     translate(cx - s / 2, ym - s * 0.74f) {
                         with(ship) { draw(Size(s, s), colorFilter = ColorFilter.tint(Color.White)) }
@@ -448,7 +448,7 @@ class MainActivity : AppCompatActivity() {
                 }
             }
             wave(bm, am, 1f, 0f, if (night) Color(0xFF122B4C) else Color(0xFF1A4775))
-            wave(h * 0.86f, h * 0.02f, 1.5f, 4f, Navy)
+            wave(h * minOf(horizon + 0.24f, 0.92f), h * 0.02f, 1.5f, 4f, Navy)
         }
     }
 
@@ -649,9 +649,10 @@ class MainActivity : AppCompatActivity() {
                     verticalArrangement = Arrangement.spacedBy(14.dp),
                 ) {
                     item {
-                        Box(Modifier.fillMaxWidth().height(250.dp)) {
-                            Sea(Modifier.fillMaxSize())
-                            Column(Modifier.statusBarsPadding().padding(start = 20.dp, end = 20.dp, top = 48.dp)) {
+                        Box(Modifier.fillMaxWidth().height(290.dp)) {
+                            // Sea low and ferry small, so the words sit in clear sky above them.
+                            Sea(Modifier.fillMaxSize(), horizon = 0.68f, boatSize = 0.2f)
+                            Column(Modifier.statusBarsPadding().padding(start = 20.dp, end = 64.dp, top = 40.dp)) {
                                 Text(
                                     "${greeting()}, ${Vault.name(this@MainActivity).replaceFirstChar { it.uppercase() }}",
                                     fontSize = 16.sp, color = Color.White.copy(alpha = 0.85f),
