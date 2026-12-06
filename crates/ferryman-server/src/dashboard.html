@@ -1827,7 +1827,9 @@ function phonePanel(dl) {
             : `<span class="s" style="color:var(--dim)">No bridge has published its key yet; start <code>ferry telegram</code> once.</span>`}
           <span class="s" id="tm-delegate-msg" style="color:var(--dim)"></span></div>` : ""}
         <div style="margin-top:12px"><a class="btn" href="/phone/ferry.apk">Get the Ferry phone app</a>
-          <span class="s" style="color:var(--dim)">Android. Sign in once with your password in it, then your fingerprint signs you in and approvals arrive as notifications.</span></div>
+          <button class="btn primary" id="tm-pair-code">Pair a phone with a code</button>
+          <span class="s" style="color:var(--dim)">Android. Make a code here and type it into the app: no password on the phone. Then your fingerprint signs you in and questions arrive as notifications.</span></div>
+        <div id="tm-pair-out" class="s" style="margin-top:8px"></div>
         <div id="tm-devices" class="s" style="margin-top:8px"></div>
       </div>
     </div>`;
@@ -1835,6 +1837,22 @@ function phonePanel(dl) {
 
 /* Phones paired through the Ferry app, each with Unpair. */
 async function wireDevices() {
+  const make = $("#tm-pair-code");
+  if (make && !make.dataset.wired) {
+    make.dataset.wired = "1";
+    make.addEventListener("click", async () => {
+      const out = $("#tm-pair-out");
+      try {
+        const t = await api("/api/auth/device/ticket", { method: "POST", headers: { "content-type": "application/json" }, body: "{}" });
+        // The QR is drawn by the server from modules only; it carries no text to escape.
+        out.innerHTML = `<div style="display:flex;gap:18px;align-items:center;flex-wrap:wrap">
+          <div style="background:#fff;padding:10px;border-radius:12px;line-height:0">${t.qr_svg || ""}</div>
+          <div>Point your phone's camera at the square, then tap <b>Open in Ferry</b>.<br>
+          Or type this code in the app: <b style="font-size:28px;letter-spacing:4px;font-family:monospace">${esc(t.ticket)}</b><br>
+          <span style="color:var(--dim)">Computer address: ${esc(t.base)}. The code works once, for ${Math.round(t.expires_in / 60)} minutes.</span></div></div>`;
+      } catch (err) { out.textContent = String(err.message || err).slice(0, 160); }
+    });
+  }
   const box = $("#tm-devices");
   if (!box) return;
   let list = [];

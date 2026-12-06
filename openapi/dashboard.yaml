@@ -98,6 +98,23 @@ paths:
       responses:
         '200': {description: session token}
         '401': {description: not paired, or unpaired}
+  /api/auth/device/ticket:
+    post:
+      summary: A short pairing code for the phone app, good once for ten minutes
+      responses:
+        '200': {description: the code and how many seconds it lasts}
+  /phone/pair:
+    get:
+      summary: The page a scanned pairing QR opens; it hands the code to the phone app
+      responses:
+        '200': {description: HTML page}
+  /api/auth/device/claim:
+    post:
+      summary: A phone trades a pairing code for its pairing, without the password
+      responses:
+        '200': {description: device id and pairing code}
+        '401': {description: wrong, used or expired code}
+        '429': {description: too many tries}
   /api/auth/device/unpair:
     post:
       summary: Unpair one of the signed-in operator's phones

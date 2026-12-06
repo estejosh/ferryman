@@ -16,12 +16,11 @@ import javax.crypto.spec.GCMParameterSpec
  * reads what waits for approval, so it is kept plainly for the background check.
  */
 object Vault {
-    const val DEFAULT_BASE = "https://beastly.tailbdd0ba.ts.net:8443"
     private const val KEY = "ferry-unlock"
 
     private fun prefs(c: Context) = c.getSharedPreferences("ferry", Context.MODE_PRIVATE)
 
-    fun base(c: Context): String = prefs(c).getString("base", DEFAULT_BASE)!!
+    fun base(c: Context): String = prefs(c).getString("base", "")!!
     fun setBase(c: Context, base: String) = prefs(c).edit().putString("base", base).apply()
     fun paired(c: Context) = prefs(c).contains("unlock_ct")
     fun name(c: Context) = prefs(c).getString("name", "")!!
@@ -29,8 +28,15 @@ object Vault {
     fun notifyHeader(c: Context): String? =
         if (paired(c)) "${name(c)}:${id(c)}:${prefs(c).getString("notify", "")}" else null
 
+    /** Pairings made since the PIN fallback have a key the phone's PIN also opens. */
+    fun pinAllowed(c: Context) = prefs(c).getBoolean("pin_ok", false)
+
     fun seen(c: Context): Set<String> = prefs(c).getStringSet("seen", emptySet())!!
     fun setSeen(c: Context, ids: Set<String>) = prefs(c).edit().putStringSet("seen", ids).apply()
+
+    /** When the background check last heard from the computer (0 = never). */
+    fun lastHeard(c: Context) = prefs(c).getLong("heard", 0L)
+    fun setLastHeard(c: Context, at: Long) = prefs(c).edit().putLong("heard", at).apply()
 
     fun forget(c: Context) {
         val base = base(c)
@@ -47,7 +53,7 @@ object Vault {
                 .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
                 .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
                 .setUserAuthenticationRequired(true)
-                .setUserAuthenticationParameters(0, KeyProperties.AUTH_BIOMETRIC_STRONG)
+                .setUserAuthenticationParameters(0, KeyProperties.AUTH_BIOMETRIC_STRONG or KeyProperties.AUTH_DEVICE_CREDENTIAL)
                 .setInvalidatedByBiometricEnrollment(true)
                 .build()
         )
@@ -74,6 +80,7 @@ object Vault {
             .putString("name", p[1]).putString("id", p[2]).putString("notify", p[4])
             .putString("unlock_ct", Base64.encodeToString(ct, Base64.NO_WRAP))
             .putString("unlock_iv", Base64.encodeToString(cipher.iv, Base64.NO_WRAP))
+            .putBoolean("pin_ok", true)
             .apply()
     }
 

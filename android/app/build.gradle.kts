@@ -50,4 +50,6 @@ dependencies {
     implementation("androidx.appcompat:appcompat:1.6.1")
     implementation("androidx.biometric:biometric:1.1.0")
     implementation("androidx.work:work-runtime-ktx:2.9.1")
+    // Scans the pairing square with Google's own scanner: no camera permission for Ferry.
+    implementation("com.google.android.gms:play-services-code-scanner:16.1.0")
 }
