@@ -331,7 +331,7 @@ pub fn install_text(text: &str) -> Result<Entitlement> {
     }
     let entitlement: Entitlement = serde_json::from_str(text).map_err(|_| {
         anyhow::anyhow!(
-            "that is not a Ferryman licence. Paste the whole file you were sent, from the              first {{ to the last }}"
+            "that is not a Ferryman licence. Paste the whole file you were sent, from the first {{ to the last }}"
         )
     })?;
     if entitlement.signature.is_none() {
@@ -341,7 +341,7 @@ pub fn install_text(text: &str) -> Result<Entitlement> {
     }
     if !entitlement.verifies() {
         bail!(
-            "that licence does not check out: it was changed after it was signed, or it was              not issued by Ferryman's seller. Paste the file exactly as you received it, or              ask the seller to send it again"
+            "that licence does not check out: it was changed after it was signed, or it was not issued by Ferryman's seller. Paste the file exactly as you received it, or ask the seller to send it again"
         );
     }
     let path = installed_path().context("no machine state directory to install into")?;
@@ -374,7 +374,7 @@ pub fn issued_elsewhere(entitlement: &Entitlement) -> Option<String> {
     let mine = machine_subject()?;
     (mine != entitlement.subject).then(|| {
         format!(
-            "this licence was issued to licence ID {}, and this machine's is {mine}. That is              fine on a second computer of the same customer; otherwise ask the seller to              reissue it to this ID",
+            "this licence was issued to licence ID {}, and this machine's is {mine}. That is fine on a second computer of the same customer; otherwise ask the seller to reissue it to this ID",
             short(&entitlement.subject)
         )
     })

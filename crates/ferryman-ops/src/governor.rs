@@ -224,9 +224,6 @@ impl Decision {
     }
 }
 
-/// Memory the operating system says is available, in megabytes.
-///
-/// `None` means it could not be determined, which is deliberately **not** treated as a
 /// Disk use, in percent, at which the operator hears once, and at which nothing new starts.
 pub const DISK_WARN_PERCENT: u8 = 85;
 pub const DISK_STOP_PERCENT: u8 = 95;
@@ -269,6 +266,9 @@ pub fn judge_disk(folder: &std::path::Path, used: u8) -> (Option<String>, Option
     }
 }
 
+/// Memory the operating system says is available, in megabytes.
+///
+/// `None` means it could not be determined, which is deliberately **not** treated as a
 /// reason to wait: a machine whose memory cannot be read must still be able to work.
 /// Refusing on missing information would turn a diagnostic gap into an outage.
 #[must_use]
