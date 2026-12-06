@@ -431,13 +431,13 @@ pub fn core_tools() -> Vec<Value> {
         ),
         tool(
             "ferry_orders",
-            "Orders (units of work). list: scope mine|claimable|open|all (default open), page with since. show/claim (id). progress (id, note). submit (id, ref, note). review (id, verdict, notes; member+). create (title, task; member+).",
+            "Orders. list: scope, page with since. show/claim (id). progress (id, note). submit (id, ref, note). review (id, verdict, notes; member+). create (title, task; member+). withdraw (id, note): take back yours.",
             &json!({"type":"object","properties":{
-                "action":{"enum":["list","show","claim","progress","submit","review","create"]},
+                "action":{"enum":["list","show","claim","progress","submit","review","create","withdraw"]},
                 "id":text("an order id, from list"),
                 "scope":{"enum":["mine","claimable","open","all"],"description":"list: mine = yours, claimable = you may claim now, open = not finished (default), all = also finished"},
                 "since":text("list: the next cursor from the last list, for the next page"),
-                "note":text("progress: one line of status; submit: a short summary (the work itself is a commit)"),
+                "note":text("progress: one line of status; submit: a short summary (the work itself is a commit); withdraw: why"),
                 "ref":text("submit: the commit sha or hand-in id of the finished work"),
                 "verdict":{"enum":["accept","changes"],"description":"review: accept, or send back with changes (then notes says what)"},
                 "notes":text("review: what to change"),
@@ -1887,6 +1887,7 @@ impl Agent {
         match action {
             "list" => self.orders_list(&route, arg_str(args, "scope"), arg_str(args, "since")),
             "create" => self.orders_create(&route, args),
+            "withdraw" => self.orders_withdraw(&route, args),
             "show" => self.orders_show(&route, need(args, "id", "show")?),
             "claim" => {
                 self.require_unpaused("claim orders")?;
@@ -2308,6 +2309,83 @@ impl Agent {
             ),
             json!({ "id": id, "state": "open", "to": to, "next": "ferry_orders list" }),
         ))
+    }
+
+    /// Take back an order. Only its issuer, or the project's lead, may. Unclaimed, it ends at
+    /// once as a signed kill, which no machine may claim again and Charon skips. Claimed, the
+    /// holder is asked to stop (a steer its worker reads between steps, and a message) and
+    /// ends it by submitting; that answer is the clear end state. Finished: nothing to take back.
+    fn orders_withdraw(&self, route: &ProjectRoute, args: &Value) -> Result<Reply> {
+        use ferryman_channel::interrupt::{Interrupt, InterruptAction, write_interrupt};
+        let id = need(args, "id", "withdraw")?;
+        safe_id(id)?;
+        let why = arg_str(args, "note").unwrap_or("no reason given");
+        guard("note", why)?;
+        if why.chars().count() > 300 {
+            return Err(bad("a withdraw reason is at most 300 characters"));
+        }
+        let task = read_order(route, id)?;
+        if !is_me(&task.order.issued_by, &self.me) && self.level() < Level::Orchestrator {
+            return Err(refusal(
+                "refused",
+                format!(
+                    "{id} was created by {}; only they or the project's lead may withdraw it. Ask them with ferry_talk",
+                    task.order.issued_by
+                ),
+            ));
+        }
+        let state = task.state();
+        let holder = match &state {
+            TaskState::Open | TaskState::Offered { .. } => None,
+            TaskState::Claimed { by } | TaskState::Stale { by, .. } => Some(by.clone()),
+            other => {
+                return Ok(Reply::new(
+                    format!("{id} is already {}; nothing to withdraw", state_name(other)),
+                    json!({ "id": id, "state": state_name(other), "ok": false }),
+                ));
+            }
+        };
+        let identity = self.identity()?;
+        let note = match &holder {
+            None => format!("withdrawn by {}: {why}", self.me),
+            Some(_) => format!(
+                "WITHDRAW REQUEST from {}: {why}. Stop, and submit a result that starts with \"withdrawn\" and says what was already done; or submit why it cannot stop.",
+                self.me
+            ),
+        };
+        let mut interrupt = Interrupt {
+            order_id: id.to_string(),
+            action: if holder.is_none() { InterruptAction::Kill } else { InterruptAction::Steer },
+            note: short(&note, 500),
+            issued_by: self.me.clone(),
+            created_at: chrono::Utc::now(),
+            signed_by: None,
+            signature: None,
+        };
+        identity.sign_interrupt(&mut interrupt);
+        write_interrupt(route, &interrupt)?;
+        ferryman_channel::ledger::append_ledger_entry(
+            route,
+            &identity,
+            "withdraw",
+            &self.me,
+            &short(&note, 300),
+            Some(id),
+        )?;
+        match holder {
+            None => Ok(Reply::new(
+                format!("{id} withdrawn; it is closed and nobody will start it"),
+                json!({ "id": id, "state": "withdrawn", "ok": true }),
+            )),
+            Some(by) => {
+                // Best effort: the steer is the record; the message only makes it prompt.
+                let _ = self.send(route, &identity, &by, &short(&note, 1500));
+                Ok(Reply::new(
+                    format!("{by} holds {id}; asked them to stop. Their submit ends it (ferry_orders show {id})"),
+                    json!({ "id": id, "state": "withdraw_requested", "holder": by, "ok": true }),
+                ))
+            }
+        }
     }
 
     fn orders_show(&self, route: &ProjectRoute, id: &str) -> Result<Reply> {
