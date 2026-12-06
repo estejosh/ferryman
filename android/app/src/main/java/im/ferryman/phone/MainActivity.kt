@@ -420,6 +420,8 @@ class MainActivity : AppCompatActivity() {
             Text("Ferry", fontSize = 34.sp, fontWeight = FontWeight.Bold, color = Color.White)
             Spacer(Modifier.height(6.dp))
             Text("Touch the fingerprint sensor", color = Muted, fontSize = 16.sp)
+            Spacer(Modifier.height(4.dp))
+            Text("Nothing shows until your fingerprint opens it.", color = Muted, fontSize = 14.sp)
             Spacer(Modifier.weight(1f))
             error?.let { ErrorBox(it); Spacer(Modifier.height(16.dp)) }
             Button(
@@ -445,7 +447,8 @@ class MainActivity : AppCompatActivity() {
             text = {
                 Text(
                     "This phone stops getting questions and can no longer answer them. " +
-                        "You can set it up again any time with your password.",
+                        "You can set it up again any time with your password. " +
+                        "Lost the phone? On your computer, open Teammates and press Unpair beside it.",
                 )
             },
             confirmButton = { TextButton(onClick = { close(); signOut() }) { Text("Sign out", color = Bad) } },
@@ -523,7 +526,7 @@ class MainActivity : AppCompatActivity() {
                     if (shown.isNotEmpty()) item {
                         Text(
                             "Approve asks for your fingerprint. Send back asks them to change it and try again. " +
-                                "Decline says no. Every answer can be undone for a few seconds.",
+                                "Decline says no. Every answer can be undone for 6 seconds.",
                             fontSize = 15.sp, color = Body, lineHeight = 21.sp, modifier = Modifier.padding(horizontal = 4.dp),
                         )
                     }
