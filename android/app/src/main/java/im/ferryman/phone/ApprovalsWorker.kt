@@ -24,9 +24,12 @@ import java.util.concurrent.TimeUnit
 class ApprovalsWorker(ctx: Context, params: WorkerParameters) : Worker(ctx, params) {
     override fun doWork(): Result {
         val c = applicationContext
+        try {
+            Updater.check(c)
+        } catch (e: Exception) { /* next time */ }
         val header = Vault.notifyHeader(c) ?: return Result.success()
         val items = try {
-            Api.approvals(Vault.base(c), header) ?: return Result.success()
+            Api.approvalsForNotify(Vault.base(c), header)
         } catch (e: Exception) {
             return Result.retry()
         }

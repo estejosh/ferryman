@@ -120,6 +120,12 @@ paths:
       responses:
         '200': {description: the APK}
         '404': {description: not built yet}
+  /phone/version.json:
+    get:
+      summary: The newest phone app build number, so the app can update itself
+      responses:
+        '200': {description: '{"versionCode": N}'}
+        '404': {description: not built yet}
   /api/auth/whoami:
     get:
       summary: Report the session's operator, or 401 when there is no live session

@@ -349,6 +349,7 @@ const PUBLIC_PATHS: &[&str] = &[
     // The phone app itself: it holds no secret, and a phone has no session until it is
     // installed. The dashboard is tailnet-only, so this is too.
     "/phone/ferry.apk",
+    "/phone/version.json",
 ];
 
 /// Require a live session for every path except [`PUBLIC_PATHS`].
@@ -395,6 +396,7 @@ pub fn router(state: DashboardState) -> Router {
         .route("/api/auth/devices", get(list_devices))
         .route("/api/device/approvals", get(device_approvals))
         .route("/phone/ferry.apk", get(phone_apk))
+        .route("/phone/version.json", get(phone_version))
         .route("/api/auth/whoami", get(whoami))
         .route("/api/auth/recover", post(recover_operator))
         .route("/api/auth/status", get(auth_status))
@@ -1231,18 +1233,29 @@ async fn device_approvals(
     Ok(approvals(State(state)).await)
 }
 
-/// GET /phone/ferry.apk - the Ferry phone app, from `<ferry root>/fleet/phone/ferry.apk`.
-async fn phone_apk() -> Result<axum::response::Response, DashboardError> {
-    use axum::response::IntoResponse;
+fn phone_file(name: &str) -> Result<Vec<u8>, DashboardError> {
     let path = ferryman_channel::ferry::find_root()
-        .map(|root| root.path.join("fleet").join("phone").join("ferry.apk"))
+        .map(|root| root.path.join("fleet").join("phone").join(name))
         .ok_or((StatusCode::NOT_FOUND, "no ferry root".to_string()))?;
-    let bytes = std::fs::read(&path).map_err(|_| {
+    std::fs::read(&path).map_err(|_| {
         (
             StatusCode::NOT_FOUND,
             "the phone app is not built yet".to_string(),
         )
-    })?;
+    })
+}
+
+/// GET /phone/version.json - `{"versionCode": N}` of the newest build; the app updates itself from it.
+async fn phone_version() -> Result<axum::response::Response, DashboardError> {
+    use axum::response::IntoResponse;
+    let bytes = phone_file("version.json")?;
+    Ok(([(axum::http::header::CONTENT_TYPE, "application/json")], bytes).into_response())
+}
+
+/// GET /phone/ferry.apk - the Ferry phone app, from `<ferry root>/fleet/phone/ferry.apk`.
+async fn phone_apk() -> Result<axum::response::Response, DashboardError> {
+    use axum::response::IntoResponse;
+    let bytes = phone_file("ferry.apk")?;
     Ok((
         [
             (
