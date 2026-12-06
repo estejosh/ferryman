@@ -1820,7 +1820,9 @@ function phonePanel(dl) {
         ${rows.length ? `<div style="margin-top:12px;overflow-x:auto"><table class="grid"><thead><tr><th>Agent</th><th>For</th><th>May</th><th>Standing</th><th>Until</th><th></th></tr></thead><tbody>${rows.join("")}</tbody></table></div>` : ""}
         ${dl.may_set ? `<div style="margin-top:10px;display:flex;gap:10px;align-items:center;flex-wrap:wrap">${offered.map((name) =>
           `<button class="btn primary" data-delegate="${esc(name)}">Let ${esc(name)} act for me in every project</button>`).join("")}
-          ${offered.length ? "" : `<span class="s" style="color:var(--dim)">No bridge has published its key yet; start <code>ferry telegram</code> once.</span>`}
+          ${offered.length ? "" : (dl.candidates || []).length
+            ? `<span class="s" style="color:var(--dim)">Every bridge already acts for you.</span>`
+            : `<span class="s" style="color:var(--dim)">No bridge has published its key yet; start <code>ferry telegram</code> once.</span>`}
           <span class="s" id="tm-delegate-msg" style="color:var(--dim)"></span></div>` : ""}
         <div style="margin-top:12px"><a class="btn" href="/phone/ferry.apk">Get the Ferry phone app</a>
           <span class="s" style="color:var(--dim)">Android. Sign in once with your password in it, then your fingerprint signs you in and approvals arrive as notifications.</span></div>
