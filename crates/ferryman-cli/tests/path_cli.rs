@@ -8,7 +8,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 const PATH_MD: &str = "# PATH: alpha\n\nStage: prototype\n\n## Stages\n- idea\n- prototype\n- beta\n\n\
-## Exit criteria\n### prototype\n- [ ] file: README.md\n- [x] josh says: it works\n\n\
+## Exit criteria\n### prototype\n- [ ] file: README.md\n- [x] owner says: it works\n\n\
 ## Next steps\n1. first\n2. second\n";
 
 fn cmd(root: &Root, state: &Path, base: &Path, repo: &Path) -> Command {

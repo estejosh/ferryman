@@ -31,7 +31,7 @@ Each criterion is one checkbox line. Its text decides how it is checked:
 | `command: <shell command>` | the command exits 0, run in the repo root |
 | `file: <path>` | that path exists in the repo (relative to the root) |
 | `order: <order id>` | that Ferryman order is accepted or done |
-| anything else, e.g. `josh says: ...` | the box is ticked `[x]` |
+| anything else, e.g. `owner says: ...` | the box is ticked `[x]` |
 
 Command criteria run the text through the shell (`cmd /C` on Windows, `sh -c` elsewhere) in the
 repo, with output discarded. They run with the rights of whoever runs `ferry path check`, so write

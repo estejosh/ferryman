@@ -24,7 +24,7 @@ pub enum Check {
     File(String),
     /// `order: <id>`: met when that order is accepted or done.
     Order(String),
-    /// Anything else (for example `josh says: ...`): met only when ticked `[x]`.
+    /// Anything else (for example `owner says: ...`): met only when ticked `[x]`.
     Manual,
 }
 
@@ -317,10 +317,10 @@ Last reviewed: 2026-12-01
 - [ ] command: exit 0
 - [ ] file: README.md
 - [ ] order: ord-42
-- [x] josh says: the demo is good enough
+- [x] owner says: the demo is good enough
 
 ### beta
-- [ ] josh says: testers invited
+- [ ] owner says: testers invited
 
 ## Next steps
 1. wire the demo to the sample data
@@ -388,8 +388,8 @@ Stage: prototype
 - [ ] file: missing.md
 - [ ] order: ord-1
 - [ ] order: ord-2
-- [x] josh says: ok
-- [ ] josh says: not yet
+- [x] owner says: ok
+- [ ] owner says: not yet
 ";
         let plan = parse(text).unwrap();
         let done = |id: &str| id == "ord-1";
