@@ -318,12 +318,30 @@ fn standing_from(path: &Path) -> Standing {
 /// moment someone can still do something about it, not a surprise months later.
 pub fn install(from: &Path) -> Result<Entitlement> {
     let text = std::fs::read_to_string(from).with_context(|| format!("read {}", from.display()))?;
-    let entitlement: Entitlement =
-        serde_json::from_str(&text).context("that file is not a Ferryman entitlement")?;
+    install_text(&text)
+}
+
+/// Install a licence from the text of the file the licensor sent, as the dashboard's
+/// Activate form does. Every refusal says what to do next, because the person reading
+/// it has just paid and is holding the file.
+pub fn install_text(text: &str) -> Result<Entitlement> {
+    let text = text.trim();
+    if text.is_empty() {
+        bail!("paste the whole licence file, or choose it with the file button");
+    }
+    let entitlement: Entitlement = serde_json::from_str(text).map_err(|_| {
+        anyhow::anyhow!(
+            "that is not a Ferryman licence. Paste the whole file you were sent, from the              first {{ to the last }}"
+        )
+    })?;
+    if entitlement.signature.is_none() {
+        bail!(
+            "that licence has no signature, so it proves nothing. Ask the seller to send it again"
+        );
+    }
     if !entitlement.verifies() {
         bail!(
-            "that entitlement is not signed by the licensor this build trusts, so installing \
-             it would prove nothing"
+            "that licence does not check out: it was changed after it was signed, or it was              not issued by Ferryman's seller. Paste the file exactly as you received it, or              ask the seller to send it again"
         );
     }
     let path = installed_path().context("no machine state directory to install into")?;
@@ -332,6 +350,92 @@ pub fn install(from: &Path) -> Result<Entitlement> {
     }
     crate::atomic_json(&path, &entitlement).with_context(|| format!("write {}", path.display()))?;
     Ok(entitlement)
+}
+
+/// This machine's licence ID: the operator fingerprint a licence is issued to.
+///
+/// `None` before the machine has an identity. Shown on the Licence page so a buyer can
+/// give it to the seller without opening a terminal.
+#[must_use]
+pub fn machine_subject() -> Option<String> {
+    crate::seed::OperatorSeed::load_for_machine()
+        .ok()
+        .flatten()
+        .and_then(|seed| seed.operator_fingerprint().ok())
+}
+
+/// A warning when a licence names a different licence ID than this machine's.
+///
+/// A warning, not a refusal: a customer with several computers installs the one licence
+/// on each, and only the machine holding the seed it names shares its ID. Whether it is
+/// used within its terms is the licence's business, not this check's.
+#[must_use]
+pub fn issued_elsewhere(entitlement: &Entitlement) -> Option<String> {
+    let mine = machine_subject()?;
+    (mine != entitlement.subject).then(|| {
+        format!(
+            "this licence was issued to licence ID {}, and this machine's is {mine}. That is              fine on a second computer of the same customer; otherwise ask the seller to              reissue it to this ID",
+            short(&entitlement.subject)
+        )
+    })
+}
+
+fn short(id: &str) -> &str {
+    &id[..id.len().min(16)]
+}
+
+/// The licence in words a buyer recognises: the plan, what it allows, and when updates
+/// stop being covered. `now` is only used for the renewal reminder, never to decide what
+/// is licensed (see the module notes).
+#[must_use]
+pub fn summary(standing: &Standing, now: DateTime<Utc>) -> serde_json::Value {
+    let allowance = |value: Option<usize>| match value {
+        Some(count) => count.to_string(),
+        None => "unlimited".to_string(),
+    };
+    let state = match standing {
+        Standing::Free => "free",
+        Standing::Licensed(_) => "licensed",
+        Standing::Lapsed(_) => "lapsed",
+        Standing::Unverified(_) => "unverified",
+    };
+    let mut out = serde_json::json!({
+        "state": state,
+        "describe": standing.describe(),
+        "build_date": build_date().map(|at| at.format("%Y-%m-%d").to_string()),
+        "free_tier": {
+            "seats": crate::licensing::FREE_SEATS,
+            "computers": crate::licensing::FREE_COMPUTERS,
+            "mobile_devices": crate::licensing::FREE_MOBILE_DEVICES,
+        },
+    });
+    let Some(entitlement) = standing.entitlement() else {
+        out["plan"] = "Free".into();
+        return out;
+    };
+    let plan = match entitlement.seats {
+        None => "Unlimited".to_string(),
+        Some(1) => "1 seat".to_string(),
+        Some(seats) => format!("{seats} seats"),
+    };
+    let renew_soon = entitlement
+        .covers_builds_before
+        .is_some_and(|until| now + chrono::Duration::days(30) >= until);
+    out["plan"] = plan.into();
+    out["licence"] = serde_json::json!({
+        "id": entitlement.id,
+        "issued_to": entitlement.subject,
+        "issued": entitlement.issued.format("%Y-%m-%d").to_string(),
+        "seats": allowance(entitlement.seats),
+        "computers": allowance(entitlement.computers),
+        "mobile_devices": allowance(entitlement.mobile_devices),
+        "updates_until": entitlement
+            .covers_builds_before
+            .map(|at| at.format("%Y-%m-%d").to_string()),
+        "note": entitlement.note,
+        "renew_soon": renew_soon,
+    });
+    out
 }
 
 #[cfg(test)]
@@ -500,6 +604,56 @@ mod tests {
         let rubbish = dir.path().join("rubbish.json");
         std::fs::write(&rubbish, "not json").unwrap();
         assert!(matches!(standing_from(&rubbish), Standing::Unverified(_)));
+    }
+
+    /// What the Activate form says for each way a pasted licence can be wrong, and that a
+    /// good one is installed and then read back as the standing.
+    #[test]
+    fn activating_says_what_is_wrong_and_installs_what_is_right() {
+        let key = licensor();
+        let refused = |text: &str| install_text(text).unwrap_err().to_string();
+        assert!(refused("  ").contains("paste the whole licence file"));
+        assert!(refused("hello").contains("not a Ferryman licence"));
+
+        let mut ent = entitlement(Some(Utc.with_ymd_and_hms(2099, 1, 1, 0, 0, 0).unwrap()));
+        let unsigned = serde_json::to_string(&ent).unwrap();
+        assert!(refused(&unsigned).contains("no signature"));
+
+        ent.sign(&key);
+        let mut forged = ent.clone();
+        forged.seats = None;
+        assert!(refused(&serde_json::to_string(&forged).unwrap()).contains("does not check out"));
+
+        let installed = install_text(&format!(
+            "
+{}
+",
+            serde_json::to_string(&ent).unwrap()
+        ))
+        .unwrap();
+        assert_eq!(installed, ent);
+        let standing = standing();
+        assert!(matches!(standing, Standing::Licensed(_)), "{standing:?}");
+
+        let view = summary(
+            &standing,
+            Utc.with_ymd_and_hms(2026, 12, 6, 0, 0, 0).unwrap(),
+        );
+        assert_eq!(view["state"], "licensed");
+        assert_eq!(view["plan"], "3 seats");
+        assert_eq!(view["licence"]["computers"], "5");
+        assert_eq!(view["licence"]["mobile_devices"], "unlimited");
+        assert_eq!(view["licence"]["updates_until"], "2099-01-01");
+        assert_eq!(view["licence"]["renew_soon"], false);
+        let late = summary(
+            &standing,
+            Utc.with_ymd_and_hms(2098, 12, 15, 0, 0, 0).unwrap(),
+        );
+        assert_eq!(
+            late["licence"]["renew_soon"], true,
+            "30 days before the window closes"
+        );
+        assert_eq!(summary(&Standing::Free, Utc::now())["plan"], "Free");
     }
 }
 

@@ -108,10 +108,6 @@ pub fn keygen(out: &Path, password: &str) -> Result<SealedLicensor> {
 /// Open a sealed licensor key. The password is asked for at the terminal by the caller
 /// and never reaches this from an argument, where it would sit in shell history and in
 /// the process list for anyone on the machine to read.
-///
-/// Unused by any command yet - issuing is the next half - and kept because the round
-/// trip is what the tests prove. A seal nobody has ever opened is not known to work.
-#[allow(dead_code)]
 pub fn open(from: &Path, password: &str) -> Result<SigningKey> {
     let text = std::fs::read_to_string(from).with_context(|| format!("read {}", from.display()))?;
     let record: SealedLicensor =
@@ -176,6 +172,56 @@ mod tests {
         let path = dir.path().join("licensor.json");
         keygen(&path, "a long enough password").unwrap();
         assert!(keygen(&path, "a long enough password").is_err());
+    }
+
+    /// The whole sale, end to end, with a throwaway licensor minted here: the seller mints
+    /// and seals a key, opens it to issue a licence file, and the buyer's machine installs
+    /// that file and reads itself as licensed - offline, with nothing to ask. Never a real
+    /// licensor key: this one lives and dies in a temp folder.
+    #[test]
+    fn a_licence_issued_with_a_test_key_installs_and_validates_offline() {
+        use ferryman_channel::entitlement::{self, Entitlement, Standing};
+        let dir = tempfile::tempdir().unwrap();
+        ferryman_channel::licensing::use_machine_state_dir_per_thread(dir.path().join("buyer"));
+
+        let sealed = dir.path().join("test-licensor.json");
+        let record = keygen(&sealed, "test password, not a real one").unwrap();
+        let signing = open(&sealed, "test password, not a real one").unwrap();
+        entitlement::use_licensor_key(signing.verifying_key());
+        assert_eq!(
+            entitlement::licensor_key().map(|k| hex::encode(k.to_bytes())),
+            Some(record.public_key_hex)
+        );
+
+        let mut licence = Entitlement {
+            id: "test-1".to_string(),
+            subject: "ab".repeat(32),
+            seats: Some(10),
+            computers: None,
+            mobile_devices: None,
+            issued: chrono::Utc::now(),
+            covers_builds_before: Some(chrono::Utc::now() + chrono::Duration::days(3650)),
+            note: "test order".to_string(),
+            referred_by: None,
+            signed_by: None,
+            signature: None,
+        };
+        licence.sign(&signing);
+        let file = dir.path().join("buyer.ferryman-licence");
+        std::fs::write(&file, serde_json::to_vec_pretty(&licence).unwrap()).unwrap();
+
+        assert_eq!(entitlement::standing(), Standing::Free);
+        entitlement::install(&file).unwrap();
+        let standing = entitlement::standing();
+        assert_eq!(standing, Standing::Licensed(licence.clone()));
+        assert!(standing.describe().starts_with("licensed to abab"));
+
+        // A licence signed by anyone but this licensor is refused, and the good one stays.
+        let mut other = licence.clone();
+        other.sign(&SigningKey::from_bytes(&[3u8; 32]));
+        std::fs::write(&file, serde_json::to_vec(&other).unwrap()).unwrap();
+        assert!(entitlement::install(&file).is_err());
+        assert!(matches!(entitlement::standing(), Standing::Licensed(_)));
     }
 
     /// This key signs money. A four-character password is not a password.

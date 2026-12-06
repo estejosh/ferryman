@@ -1206,3 +1206,14 @@ paths:
       summary: n8n's hourly call (curl on loopback) - runs allowance.py auto hidden, waits up to 100 s, answers {started, message}. No session needed unless the request carries Origin (browsers)
       responses:
         '200': {description: 'started (true only when this call set the burner going) and message, one plain line'}
+  /api/licence:
+    get:
+      summary: This machine's licence - plan, what it allows, when updates stop being covered, its licence ID, and the counted seats and machines
+      responses:
+        '200': {description: the licence summary}
+  /api/licence/activate:
+    post:
+      summary: Check a pasted licence file offline against the compiled-in licensor key and install it on this machine
+      responses:
+        '200': {description: the new standing, and a warning if it names another licence ID}
+        '400': {description: why the licence was refused, in words a buyer can act on}
