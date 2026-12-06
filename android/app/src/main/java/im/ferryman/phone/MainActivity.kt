@@ -119,14 +119,9 @@ class MainActivity : AppCompatActivity() {
         history = loadHistory()
         ApprovalsWorker.schedule(this)
         screen = if (Vault.paired(this)) Screen.Locked else Screen.Pair
-        // The permission dialog would cancel a fingerprint prompt, so ask first and unlock after.
-        if (Build.VERSION.SDK_INT >= 33 &&
-            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
-        ) {
-            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
-        } else {
-            start()
-        }
+        // Ask for notifications only once the phone is set up (it means nothing before), and
+        // before a fingerprint prompt: the permission dialog would cancel one.
+        if (!askNotifications()) start()
         background { updateReady = Api.latestVersion(Vault.base(this)) > BuildConfig.VERSION_CODE }
         setContent { MaterialTheme(colorScheme = FerryColors) { App() } }
     }
@@ -145,6 +140,15 @@ class MainActivity : AppCompatActivity() {
         super.onStop()
         // Leaving the app sends a held answer now rather than losing it.
         if (held != null) { main.removeCallbacks(send); send.run() }
+    }
+
+    /** True when it asked (start() then runs from the result). */
+    private fun askNotifications(): Boolean {
+        if (!Vault.paired(this) || Build.VERSION.SDK_INT < 33 ||
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+        ) return false
+        requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
+        return true
     }
 
     private fun start() {
@@ -171,6 +175,7 @@ class MainActivity : AppCompatActivity() {
                     screen = Screen.Home
                     refresh()
                     ApprovalsWorker.schedule(this)
+                    askNotifications()
                 }
             }
         }
@@ -267,6 +272,14 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun isApprove(a: String) = a.equals("approve", true) || a.equals("yes", true)
+
+    /** The answer as something done: Approved, Declined, Sent back. */
+    private fun done(a: String) = when {
+        isApprove(a) -> "Approved"
+        a.equals("decline", true) -> "Declined"
+        a.equals("send back", true) -> "Sent back"
+        else -> a
+    }
 
     // ---------- screens ----------
 
@@ -433,7 +446,7 @@ class MainActivity : AppCompatActivity() {
         LaunchedEffect(h) {
             if (h != null) {
                 val (item, a) = h
-                val text = "${if (isApprove(a)) "Approved" else a}: ${item.title}"
+                val text = "${done(a)}: ${item.title}"
                 val r = snack.showSnackbar(text, actionLabel = "Undo", duration = SnackbarDuration.Indefinite)
                 if (r == SnackbarResult.ActionPerformed) undo()
             } else {
@@ -489,12 +502,20 @@ class MainActivity : AppCompatActivity() {
                     if (offline || error != null) item {
                         ErrorBox(
                             error ?: "Can't reach your Ferry computer. Check it is switched on, and that the " +
-                                "Tailscale app on this phone is on. The list below may be out of date.",
+                                "Tailscale app on this phone (it links your phone to your computer) is switched on. This list may be out of date.",
                         ) { refresh() }
                     }
-                    if (updateReady && !updateLater) item { UpdateCard() }
                     if (shown.isEmpty() && !busy) item { AllDone() }
                     items(shown, key = { it.key }) { ApprovalCard(it) }
+                    if (shown.isNotEmpty()) item {
+                        Text(
+                            "Approve asks for your fingerprint. Send back asks them to change it and try again. " +
+                                "Decline says no. Every answer can be undone for a few seconds.",
+                            fontSize = 13.sp, color = Muted, lineHeight = 18.sp, modifier = Modifier.padding(horizontal = 4.dp),
+                        )
+                    }
+                    // Below the questions: an update never pushes an answer off the screen.
+                    if (updateReady && !updateLater) item { UpdateCard() }
                     if (history.isNotEmpty()) {
                         item {
                             Text(
@@ -540,13 +561,15 @@ class MainActivity : AppCompatActivity() {
 
     @Composable
     private fun PastRow(p: Past) {
-        Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text(
-                if (isApprove(p.answer)) "Approved" else p.answer, fontSize = 14.sp, fontWeight = FontWeight.SemiBold,
-                color = if (isApprove(p.answer)) Good else Body, modifier = Modifier.width(92.dp),
-            )
-            Text("${p.who}: ${p.title}", fontSize = 14.sp, color = Body, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
-            Text(DateFormat.getTimeInstance(DateFormat.SHORT).format(Date(p.at)), fontSize = 13.sp, color = Muted)
+        Column(Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 4.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    "${done(p.answer)} for ${p.who}", fontSize = 14.sp, fontWeight = FontWeight.SemiBold,
+                    color = if (isApprove(p.answer)) Good else Body, modifier = Modifier.weight(1f),
+                )
+                Text(DateFormat.getTimeInstance(DateFormat.SHORT).format(Date(p.at)), fontSize = 13.sp, color = Muted)
+            }
+            Text(p.title, fontSize = 14.sp, color = Muted, maxLines = 2, overflow = TextOverflow.Ellipsis)
         }
     }
 
@@ -596,7 +619,7 @@ class MainActivity : AppCompatActivity() {
                 Spacer(Modifier.height(4.dp))
                 yes.forEach {
                     Button(
-                        onClick = { answer(item, it) }, enabled = held == null,
+                        onClick = { answer(item, it) },
                         modifier = Modifier.fillMaxWidth().height(56.dp), shape = RoundedCornerShape(14.dp),
                         colors = ButtonDefaults.buttonColors(containerColor = Good, contentColor = Color(0xFF052E16)),
                     ) {
@@ -610,20 +633,13 @@ class MainActivity : AppCompatActivity() {
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         rest.forEach {
                             OutlinedButton(
-                                onClick = { answer(item, it) }, enabled = held == null,
+                                onClick = { answer(item, it) },
                                 modifier = Modifier.weight(1f).height(52.dp), shape = RoundedCornerShape(14.dp),
                                 colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White),
                             ) { Text(it, fontSize = 16.sp) }
                         }
                     }
                 }
-                val hints = buildList {
-                    if (yes.isNotEmpty()) add("Approving asks for your fingerprint.")
-                    if (rest.any { it.equals("send back", true) }) add("Send back asks them to change it and try again.")
-                    if (rest.any { it.equals("decline", true) }) add("Decline says no.")
-                    add("You can undo for a few seconds.")
-                }
-                Text(hints.joinToString(" "), fontSize = 13.sp, color = Muted, lineHeight = 18.sp)
             }
         }
     }
@@ -721,8 +737,8 @@ class MainActivity : AppCompatActivity() {
                 if (screen == Screen.Home) {
                     offline = true
                 } else {
-                    error = "Can't reach your Ferry computer. Check it is switched on, and that the Tailscale " +
-                        "app on this phone is on. Then try again."
+                    error = "Can't reach your Ferry computer. Check it is switched on, and that the Tailscale app on " +
+                        "this phone (it links your phone to your computer) is switched on. Then try again."
                 }
             }
         } catch (e: Exception) {
