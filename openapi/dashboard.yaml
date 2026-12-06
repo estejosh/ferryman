@@ -87,6 +87,33 @@ paths:
       summary: End the current session immediately
       responses:
         '204': {description: session revoked}
+  /api/auth/device/pair:
+    post:
+      summary: Pair a phone with the signed-in operator; returns its one-time pairing code
+      responses:
+        '200': {description: device id and pairing code}
+  /api/auth/device/login:
+    post:
+      summary: A paired phone signs in with its unlock secret (after its fingerprint)
+      responses:
+        '200': {description: session token}
+        '401': {description: not paired, or unpaired}
+  /api/auth/device/unpair:
+    post:
+      summary: Unpair one of the signed-in operator's phones
+      responses:
+        '200': {description: unpaired}
+  /api/auth/devices:
+    get:
+      summary: The phones paired with the signed-in operator
+      responses:
+        '200': {description: devices}
+  /api/device/approvals:
+    get:
+      summary: What waits for approval, read by a paired phone with its notify secret (header x-ferry-device)
+      responses:
+        '200': {description: same shape as /api/approvals}
+        '401': {description: not paired}
   /api/auth/whoami:
     get:
       summary: Report the session's operator, or 401 when there is no live session
