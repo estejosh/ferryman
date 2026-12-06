@@ -51,9 +51,10 @@ pub struct DashboardState {
     bootstrap: Arc<Mutex<Option<String>>>,
     /// Short pairing codes shown on this computer, each good once for [`TICKET_LIFE`], so a
     /// phone pairs without the password ever being typed on it.
-    tickets: Arc<Mutex<HashMap<String, (Arc<AgentIdentity>, Instant)>>>,
+    tickets: Arc<Mutex<HashMap<String, Ticket>>>,
 }
 
+type Ticket = (Arc<AgentIdentity>, Instant);
 const TICKET_LIFE: Duration = Duration::from_secs(600);
 /// No 0/O, 1/I/L: a code read off a screen and typed on a phone.
 const TICKET_ALPHABET: &[u8] = b"ABCDEFGHJKMNPQRSTUVWXYZ23456789";
