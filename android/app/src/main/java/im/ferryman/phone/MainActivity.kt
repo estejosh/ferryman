@@ -166,6 +166,7 @@ private fun greeting() = when (Calendar.getInstance().get(Calendar.HOUR_OF_DAY))
 
 private const val UNDO_MS = 10000L
 private const val TAILSCALE = "com.tailscale.ipn"
+private const val SUPPORT = "support@ferryman.im"
 private const val NO_INTERNET = "Your phone has no internet. Check Wi-Fi or mobile data, then try again."
 private const val OFFLINE = "Can't reach your computer. Check it is switched on, and that Tailscale is on in this phone."
 
@@ -259,6 +260,13 @@ class MainActivity : AppCompatActivity() {
             .addOnFailureListener {
                 error = "The camera couldn't start. Tap \"Can't scan? Type the code instead\"."
             }
+    }
+
+    /** A person to write to: opens the phone's mail app, addressed to support. */
+    private fun getHelp() {
+        val mail = Intent(Intent.ACTION_SENDTO, Uri.parse("mailto:$SUPPORT"))
+            .putExtra(Intent.EXTRA_SUBJECT, "Ferry phone app: help")
+        try { startActivity(mail) } catch (e: Exception) { /* no mail app: the address is on screen */ }
     }
 
     private fun getTailscale() {
@@ -650,6 +658,10 @@ class MainActivity : AppCompatActivity() {
                         modifier = Modifier.clickable { withPassword = true; typed = false }.padding(vertical = 6.dp),
                     )
                 }
+                Text(
+                    "Stuck? Email $SUPPORT", color = Accent, fontSize = 14.sp,
+                    modifier = Modifier.clickable { getHelp() }.padding(vertical = 6.dp),
+                )
             }
         }
     }
@@ -810,6 +822,7 @@ class MainActivity : AppCompatActivity() {
                                     DropdownMenu(menu, { menu = false }) {
                                         DropdownMenuItem({ Text("See how your projects are doing") }, { menu = false; screen = Screen.Dashboard })
                                         DropdownMenuItem({ Text("Check for a new version") }, { menu = false; updateLater = false; update() })
+                                        DropdownMenuItem({ Text("Get help ($SUPPORT)") }, { menu = false; getHelp() })
                                         DropdownMenuItem({ Text("Sign this phone out", color = Bad) }, { menu = false; confirm = true })
                                     }
                                 }
