@@ -77,7 +77,7 @@ try {
 
     & (Join-Path $BinDir 'ferry.exe') --version
     Say "next: cd into your project and run  ferry enable --email you@example.com"
-    Say 'to reach your other machines, turn on iroh or Syncthing in ferry.toml (ferry root show)'
+    Say 'to reach your other machines, run  ferry root init $HOME\ferry  and turn on iroh or Syncthing in its ferry.toml'
 }
 finally {
     Remove-Item $work -Recurse -Force -ErrorAction SilentlyContinue

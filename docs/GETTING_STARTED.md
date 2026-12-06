@@ -30,7 +30,7 @@ older toolchain fails on language features rather than telling you the version:
 Check it with `ferry --version`.
 
 Everything works on one machine as installed. Nothing crosses machines until you
-turn a transport on in the ferry root's `ferry.toml` (`ferry root show` prints where it
+turn a transport on in the ferry root's `ferry.toml` (make the root once with `ferry root init ~/ferry`; `ferry root show` prints where it
 is): `[iroh] enabled = true` ([IROH_LANE.md](IROH_LANE.md)) or
 `[syncthing] enabled = true`. With Syncthing on, `ferry enable` installs it if
 it is missing (winget, Homebrew, or the official Linux release) and starts its own

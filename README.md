@@ -48,7 +48,7 @@ irm https://raw.githubusercontent.com/estejosh/ferryman/main/scripts/install.ps1
 
 No Rust toolchain, no compile. Both scripts verify the release checksum and
 install for the current user. One machine works as installed. To reach your other
-machines, turn a transport on in the ferry root's `ferry.toml` (`ferry root show` prints where it
+machines, turn a transport on in the ferry root's `ferry.toml` (make the root once with `ferry root init ~/ferry`; `ferry root show` prints where it
 is): `[iroh] enabled = true` ([IROH_LANE.md](docs/IROH_LANE.md)) or
 `[syncthing] enabled = true`.
 
