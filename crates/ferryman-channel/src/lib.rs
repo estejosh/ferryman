@@ -9750,9 +9750,12 @@ mod serverless_tests {
                 worktree.to_str().unwrap(),
             ],
         );
+        // Compare canonical paths: macOS temp dirs are symlinked (/var -> /private/var)
+        // and Windows temp dirs may use 8.3 short names.
+        let canon = |p: PathBuf| std::fs::canonicalize(p).unwrap();
         assert_eq!(
-            discover_attachment(&worktree),
-            Some(workspace.join(".ferryman"))
+            discover_attachment(&worktree).map(canon),
+            Some(canon(workspace.join(".ferryman")))
         );
     }
 
