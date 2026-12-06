@@ -9750,9 +9750,12 @@ mod serverless_tests {
                 worktree.to_str().unwrap(),
             ],
         );
+        // Compared canonicalised: macOS tmp is /var -> /private/var, and git reports the
+        // resolved path; Windows reports a different spelling again.
+        let canon = |p: Option<PathBuf>| p.map(|p| p.canonicalize().unwrap());
         assert_eq!(
-            discover_attachment(&worktree),
-            Some(workspace.join(".ferryman"))
+            canon(discover_attachment(&worktree)),
+            canon(Some(workspace.join(".ferryman")))
         );
     }
 
