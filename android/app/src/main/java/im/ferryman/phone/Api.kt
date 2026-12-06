@@ -28,11 +28,25 @@ object Api {
         val text = (if (code in 200..299) conn.inputStream else conn.errorStream)
             ?.bufferedReader()?.use { it.readText() } ?: ""
         if (code == 401) throw SignedOut(text.ifBlank { "signed out" })
-        if (code !in 200..299) throw RuntimeException(text.ifBlank { "HTTP $code" })
-        return if (text.isBlank()) JSONObject() else JSONObject(text)
+        if (code !in 200..299) throw Refused(code, plain(code, text))
+        return if (text.isBlank() || text.trim() == "null") JSONObject() else JSONObject(text)
     }
 
     class SignedOut(msg: String) : RuntimeException(msg)
+
+    /** The computer answered, but no. The message is already fit to show a person. */
+    class Refused(val code: Int, msg: String) : RuntimeException(msg)
+
+    /** A server reply as one plain sentence: its own `error` line if short and readable, never raw JSON or HTML. */
+    fun plain(code: Int, text: String): String {
+        val said = (try { JSONObject(text).opt("error") as? String } catch (e: Exception) { null } ?: "").trim()
+        if (said.isNotEmpty() && said.length <= 200) return said.replaceFirstChar { it.uppercase() }.let { if (it.endsWith(".")) it else "$it." }
+        return when (code) {
+            404 -> "Your computer's Ferry doesn't know this yet. Update Ferry on your computer, then try again."
+            in 500..599 -> "Your computer hit a problem. Try again in a minute."
+            else -> "Your computer said no (code $code). Try again, or email support if it keeps happening."
+        }
+    }
 
     private fun session(token: String) = mapOf("x-ferryman-dashboard-token" to token)
 
@@ -68,6 +82,9 @@ object Api {
             session(token),
         )
     }
+
+    /** The leftover-allowance reading; null when the computer has none yet. */
+    fun allowance(base: String, token: String): Allowance? = Allowance.parse(call("$base/api/allowance", null, session(token)))
 
     /** What waits for approval, read with the notify secret (background, no fingerprint). */
     fun approvalsForNotify(base: String, notifyHeader: String): JSONArray =

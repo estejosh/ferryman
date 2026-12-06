@@ -52,4 +52,7 @@ dependencies {
     implementation("androidx.work:work-runtime-ktx:2.9.1")
     // Scans the pairing square with Google's own scanner: no camera permission for Ferry.
     implementation("com.google.android.gms:play-services-code-scanner:16.1.0")
+    testImplementation("junit:junit:4.13.2")
+    // Android's org.json is a stub off the phone; the real one for unit tests.
+    testImplementation("org.json:json:20240303")
 }

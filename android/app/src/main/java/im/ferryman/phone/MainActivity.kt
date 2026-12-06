@@ -40,6 +40,7 @@ import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.semantics.Role
 import java.util.Calendar
 import kotlin.math.PI
 import kotlin.math.atan
@@ -135,18 +136,20 @@ sealed interface Screen {
     data object Locked : Screen
     data object Home : Screen
     data object Dashboard : Screen
+    data object Allowance : Screen
 }
 
 private val Navy = Color(0xFF0B1320)
 private val Panel = Color(0xFF15202E)
-private val Accent = Color(0xFF3B82F6)
+// Light blue with navy text on buttons: 7:1 both as a button and as link text on the navy (WCAG AA).
+private val Accent = Color(0xFF60A5FA)
 private val Good = Color(0xFF22C55E)
 private val Muted = Color(0xFF94A3B8)
 private val Body = Color(0xFFD5DEEA)
 private val Bad = Color(0xFFFCA5A5)
 
 private val FerryColors = darkColorScheme(
-    primary = Accent, onPrimary = Color.White, background = Navy, surface = Panel,
+    primary = Accent, onPrimary = Navy, background = Navy, surface = Panel,
     onSurface = Color(0xFFE6EDF5), onBackground = Color(0xFFE6EDF5), surfaceVariant = Color(0xFF1E2A3A),
     surfaceContainer = Panel, surfaceContainerHigh = Color(0xFF1E2A3A),
 )
@@ -318,11 +321,24 @@ class MainActivity : AppCompatActivity() {
                 Api.pair(base, s, label)
             }
             val p = code.split(":")
+            // A malformed code (an old computer, a cut-off reply) must not crash the app.
+            if (p.size != 5 || p[0] != "ferry1") throw RuntimeException("Your computer's Ferry gave an answer this app doesn't understand. Update Ferry on your computer, then try again.")
             val session = Api.login(base, p[1], p[2], p[3])
             runOnUiThread {
-                fingerprint("Last step: your fingerprint", "From now on your fingerprint opens Ferry", Vault.sealCipher()) { cipher ->
+                val seal = try { Vault.sealCipher() } catch (e: Exception) {
+                    busy = false
+                    error = "This phone needs a screen lock (fingerprint or PIN) before Ferry can keep your key safe. Set one in Settings, then try again."
+                    return@runOnUiThread
+                }
+                fingerprint("Last step: your fingerprint", "From now on your fingerprint opens Ferry", seal) { cipher ->
+                    try {
+                        Vault.store(this, code, cipher!!)
+                    } catch (e: Exception) {
+                        busy = false
+                        error = "Setting up didn't finish. Try again."
+                        return@fingerprint
+                    }
                     Vault.setBase(this, base)
-                    Vault.store(this, code, cipher!!)
                     token = session
                     screen = Screen.Home
                     refresh()
@@ -344,7 +360,13 @@ class MainActivity : AppCompatActivity() {
             return
         }
         fingerprint("Open Ferry", null, cipher) { unlocked ->
-            val unlock = Vault.unlock(this, unlocked!!)
+            val unlock = try { Vault.unlock(this, unlocked!!) } catch (e: Exception) {
+                // The key no longer opens what it sealed: start again rather than crash.
+                Vault.forget(this)
+                error = "Ferry needs setting up again on this phone. It takes a minute."
+                screen = Screen.Pair
+                return@fingerprint
+            }
             busy = true
             background {
                 val t = Api.login(Vault.base(this), Vault.name(this), Vault.id(this), unlock)
@@ -397,7 +419,16 @@ class MainActivity : AppCompatActivity() {
     private fun deliver(item: Item, answer: String) {
         val t = token ?: return
         background {
-            Api.answer(Vault.base(this), t, item.project, item.id, answer)
+            try {
+                Api.answer(Vault.base(this), t, item.project, item.id, answer)
+            } catch (e: java.io.IOException) {
+                // Never let a lost answer look sent: the question stays, with a plain line why.
+                runOnUiThread {
+                    error = "Your answer to ${item.who} (${done(answer)}) didn't reach your computer. The question is still here: answer it again once you're connected."
+                    refresh()
+                }
+                return@background
+            }
             runOnUiThread {
                 history = (listOf(Past(item.who, item.title, answer, System.currentTimeMillis(), item.why)) + history).take(20)
                 saveHistory(history)
@@ -448,6 +479,7 @@ class MainActivity : AppCompatActivity() {
                         when (screen) {
                             Screen.Pair -> PairScreen()
                             Screen.Locked -> LockedScreen()
+                            Screen.Allowance -> AllowanceScreen()
                             else -> HomeScreen()
                         }
                     }
@@ -578,17 +610,14 @@ class MainActivity : AppCompatActivity() {
                         modifier = Modifier.fillMaxWidth().height(60.dp), shape = RoundedCornerShape(16.dp),
                     ) {
                         if (busy) {
-                            CircularProgressIndicator(Modifier.size(22.dp), color = Color.White, strokeWidth = 2.dp)
+                            CircularProgressIndicator(Modifier.size(22.dp), color = Navy, strokeWidth = 2.dp)
                             Spacer(Modifier.width(12.dp))
                             Text("Setting up...", fontSize = 18.sp)
                         } else {
                             Text("Scan the square", fontSize = 19.sp, fontWeight = FontWeight.SemiBold)
                         }
                     }
-                    Text(
-                        "Can't scan? Type the code instead", color = Accent, fontSize = 15.sp,
-                        modifier = Modifier.clickable { typed = true }.padding(vertical = 6.dp),
-                    )
+                    Link("Can't scan? Type the code instead", Accent, 15) { typed = true }
                 }
                 if (typed && !withPassword) {
                     OutlinedTextField(
@@ -632,7 +661,7 @@ class MainActivity : AppCompatActivity() {
                         modifier = Modifier.fillMaxWidth().height(58.dp), shape = RoundedCornerShape(16.dp),
                     ) {
                         if (busy) {
-                            CircularProgressIndicator(Modifier.size(22.dp), color = Color.White, strokeWidth = 2.dp)
+                            CircularProgressIndicator(Modifier.size(22.dp), color = Navy, strokeWidth = 2.dp)
                             Spacer(Modifier.width(12.dp))
                             Text("Setting up...", fontSize = 18.sp)
                         } else {
@@ -653,17 +682,21 @@ class MainActivity : AppCompatActivity() {
                     fontSize = 14.sp, color = Muted,
                 )
                 if (!withPassword) {
-                    Text(
-                        "No computer nearby? Use my Ferry password instead", color = Muted, fontSize = 14.sp,
-                        modifier = Modifier.clickable { withPassword = true; typed = false }.padding(vertical = 6.dp),
-                    )
+                    Link("No computer nearby? Use my Ferry password instead", Muted, 14) { withPassword = true; typed = false }
                 }
-                Text(
-                    "Stuck? Email $SUPPORT", color = Accent, fontSize = 14.sp,
-                    modifier = Modifier.clickable { getHelp() }.padding(vertical = 6.dp),
-                )
+                Link("Stuck? Email $SUPPORT", Accent, 14) { getHelp() }
             }
         }
+    }
+
+    /** A line of text that acts as a button: 48dp tall to tap, and read out as a button. */
+    @Composable
+    private fun Link(text: String, colour: Color, size: Int, onClick: () -> Unit) {
+        Text(
+            text, color = colour, fontSize = size.sp,
+            modifier = Modifier.clip(RoundedCornerShape(8.dp)).clickable(role = Role.Button, onClick = onClick)
+                .heightIn(min = 48.dp).wrapContentHeight(Alignment.CenterVertically).padding(vertical = 6.dp),
+        )
     }
 
     @Composable
@@ -821,6 +854,7 @@ class MainActivity : AppCompatActivity() {
                                     IconButton(onClick = { menu = true }) { Icon(Icons.Filled.MoreVert, "Menu", tint = Color.White) }
                                     DropdownMenu(menu, { menu = false }) {
                                         DropdownMenuItem({ Text("See how your projects are doing") }, { menu = false; screen = Screen.Dashboard })
+                                        DropdownMenuItem({ Text("Leftover AI allowance") }, { menu = false; screen = Screen.Allowance })
                                         DropdownMenuItem({ Text("Check for a new version") }, { menu = false; updateLater = false; update() })
                                         DropdownMenuItem({ Text("Get help ($SUPPORT)") }, { menu = false; getHelp() })
                                         DropdownMenuItem({ Text("Sign this phone out", color = Bad) }, { menu = false; confirm = true })
@@ -838,7 +872,7 @@ class MainActivity : AppCompatActivity() {
                         }
                     }
                     if (!notifOn) item { Box(side) { NotificationsOff() } }
-                    if (shown.isEmpty() && !busy) item { AllDone() }
+                    if (shown.isEmpty() && !busy && !offline && error == null && updated != null) item { AllDone() }
                     items(shown, key = { it.key }) { Box(side.animateItem()) { ApprovalCard(it) } }
                     // Below the questions: answering comes before updating.
                     if (updateReady && !updateLater) item { Box(side) { UpdateCard() } }
@@ -936,7 +970,8 @@ class MainActivity : AppCompatActivity() {
     private fun PastRow(p: Past) {
         var open by remember { mutableStateOf(false) }
         Row(
-            Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).clickable { open = !open }
+            Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
+                .clickable(onClickLabel = if (open) "Show less" else "Read it again") { open = !open }
                 .padding(horizontal = 4.dp, vertical = 4.dp),
             verticalAlignment = Alignment.Top,
         ) {
@@ -1050,7 +1085,7 @@ class MainActivity : AppCompatActivity() {
                             modifier = Modifier.fillMaxWidth().height(56.dp), shape = RoundedCornerShape(16.dp),
                             // A risky yes looks different from a harmless one.
                             colors = ButtonDefaults.buttonColors(
-                                containerColor = if (item.risk?.strong == true) Color(0xFFB45309) else Color(0xFF16A34A),
+                                containerColor = if (item.risk?.strong == true) Color(0xFFB45309) else Color(0xFF15803D),
                                 contentColor = Color.White,
                             ),
                         ) {
@@ -1080,9 +1115,16 @@ class MainActivity : AppCompatActivity() {
     @Composable
     private fun DashboardScreen() {
         BackHandler { screen = Screen.Home }
+        var loading by remember { mutableStateOf(true) }
+        var failed by remember { mutableStateOf(false) }
+        var web by remember { mutableStateOf<WebView?>(null) }
         Column(Modifier.fillMaxSize().safeDrawingPadding()) {
             Row(Modifier.fillMaxWidth().padding(4.dp), verticalAlignment = Alignment.CenterVertically) {
                 TextButton(onClick = { screen = Screen.Home }) { Text("< Back to questions", fontSize = 16.sp) }
+            }
+            if (loading && !failed) LinearProgressIndicator(Modifier.fillMaxWidth())
+            if (failed) Box(Modifier.padding(16.dp)) {
+                ErrorBox(if (noInternet()) NO_INTERNET else OFFLINE) { failed = false; loading = true; web?.reload() }
             }
             val t = token
             AndroidView(
@@ -1093,7 +1135,12 @@ class MainActivity : AppCompatActivity() {
                         settings.domStorageEnabled = true
                         var injected = false
                         webViewClient = object : WebViewClient() {
+                            override fun onReceivedError(view: WebView, req: android.webkit.WebResourceRequest, err: android.webkit.WebResourceError) {
+                                if (req.isForMainFrame) { failed = true; loading = false }
+                            }
+
                             override fun onPageFinished(view: WebView, url: String) {
+                                if (injected) loading = false
                                 if (!injected && t != null) {
                                     injected = true
                                     view.evaluateJavascript(
@@ -1104,10 +1151,92 @@ class MainActivity : AppCompatActivity() {
                             }
                         }
                         loadUrl(Vault.base(ctx))
+                        web = this
                     }
                 },
-                modifier = Modifier.fillMaxSize(),
+                // Hidden, not removed, while the error shows: Try again reloads the same page.
+                modifier = Modifier.fillMaxSize().then(if (failed) Modifier.height(0.dp) else Modifier),
             )
+        }
+    }
+
+    @Composable
+    private fun AllowanceScreen() {
+        BackHandler { screen = Screen.Home }
+        var data by remember { mutableStateOf<Allowance?>(null) }
+        var state by remember { mutableStateOf("loading") } // loading, ready, none, failed
+        var why by remember { mutableStateOf("") }
+        var tries by remember { mutableIntStateOf(0) }
+        LaunchedEffect(tries) {
+            state = "loading"
+            val t = token ?: return@LaunchedEffect
+            Thread {
+                val (d, s, w) = try {
+                    val a = Api.allowance(Vault.base(this@MainActivity), t)
+                    Triple(a, if (a == null) "none" else "ready", "")
+                } catch (e: Api.Refused) {
+                    Triple(null, "failed", e.message ?: "")
+                } catch (e: Exception) {
+                    Triple(null, "failed", if (noInternet()) NO_INTERNET else OFFLINE)
+                }
+                runOnUiThread { data = d; state = s; why = w }
+            }.start()
+        }
+        Column(Modifier.fillMaxSize().safeDrawingPadding().verticalScroll(rememberScrollState())) {
+            TextButton(onClick = { screen = Screen.Home }, modifier = Modifier.padding(4.dp)) { Text("< Back to questions", fontSize = 16.sp) }
+            Column(Modifier.padding(horizontal = 20.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                Text("Leftover AI allowance", fontSize = 28.sp, fontFamily = Display, fontWeight = FontWeight.Bold, color = Color.White)
+                Text(
+                    "How much of each weekly AI plan is still unused before it resets. Your computer spends what is left on real work.",
+                    fontSize = 15.sp, color = Body, lineHeight = 21.sp,
+                )
+                when (state) {
+                    "loading" -> Row(verticalAlignment = Alignment.CenterVertically) {
+                        CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.dp)
+                        Spacer(Modifier.width(12.dp))
+                        Text("Asking your computer...", color = Body, fontSize = 15.sp)
+                    }
+                    "none" -> Text(
+                        "No reading yet. Your computer takes one every hour; check back soon.",
+                        color = Body, fontSize = 16.sp, lineHeight = 22.sp,
+                    )
+                    "failed" -> ErrorBox(why) { tries++ }
+                    else -> data?.let { a ->
+                        if (a.burning) Text("Using the rest now on real work.", color = Good, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                        if (a.rows.isEmpty()) Text("No AI plans are being watched yet.", color = Body, fontSize = 16.sp)
+                        a.rows.forEach { AllowanceCard(it) }
+                        if (a.updated.isNotBlank()) Text("Reading taken ${Allowance.local(a.updated)}.", fontSize = 13.sp, color = Muted)
+                        OutlinedButton(onClick = { tries++ }, modifier = Modifier.fillMaxWidth().height(48.dp)) { Text("Check again") }
+                    }
+                }
+            }
+        }
+    }
+
+    @Composable
+    private fun AllowanceCard(r: Allowance.Row) {
+        val bad = r.status != "ok"
+        Surface(color = Panel, shape = RoundedCornerShape(16.dp), modifier = Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(r.name, Modifier.weight(1f), fontSize = 17.sp, fontWeight = FontWeight.SemiBold, color = Color.White)
+                    r.left?.let { Text("$it% left", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = Accent) }
+                }
+                r.usedPct?.let { used ->
+                    LinearProgressIndicator(
+                        progress = { (used / 100).toFloat().coerceIn(0f, 1f) },
+                        modifier = Modifier.fillMaxWidth().height(8.dp).clip(RoundedCornerShape(4.dp)),
+                        color = Accent, trackColor = Color(0xFF2C3E57),
+                    )
+                }
+                if (r.resets.isNotBlank()) Text(r.resets, fontSize = 14.sp, color = Body)
+                if (bad || r.note.isNotBlank()) {
+                    Text(
+                        r.note.ifBlank { "Couldn't read this one just now." }, fontSize = 14.sp, lineHeight = 20.sp,
+                        color = if (bad) Bad else Muted,
+                    )
+                }
+            }
         }
     }
 
@@ -1126,10 +1255,17 @@ class MainActivity : AppCompatActivity() {
                     busy = false
                     val cancelled = code == BiometricPrompt.ERROR_USER_CANCELED ||
                         code == BiometricPrompt.ERROR_NEGATIVE_BUTTON || code == BiometricPrompt.ERROR_CANCELED
-                    if (!cancelled) error = msg.toString()
+                    if (!cancelled) error = when (code) {
+                        BiometricPrompt.ERROR_NO_BIOMETRICS, BiometricPrompt.ERROR_NO_DEVICE_CREDENTIAL, BiometricPrompt.ERROR_HW_NOT_PRESENT ->
+                            "This phone has no screen lock yet. Add a fingerprint or PIN in Settings, then try again."
+                        BiometricPrompt.ERROR_LOCKOUT -> "Too many tries. Wait 30 seconds, then try again."
+                        BiometricPrompt.ERROR_LOCKOUT_PERMANENT -> "Too many tries. Unlock your phone with its PIN once, then try again."
+                        else -> msg.toString()
+                    }
                 }
             })
-        val pin = cipher == null || Vault.pinAllowed(this)
+        // A new pairing's key accepts the PIN too (Vault.key), so setting up works on a phone with no fingerprint.
+        val pin = cipher == null || !Vault.paired(this) || Vault.pinAllowed(this)
         val info = BiometricPrompt.PromptInfo.Builder()
             .setTitle(title).apply { subtitle?.let { setSubtitle(it) } }
             .apply {
@@ -1186,7 +1322,9 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         } catch (e: Exception) {
-            runOnUiThread { busy = false; error = e.message ?: "Something went wrong. Try again." }
+            // Our own messages are written for people; a library's (JSON, Keystore) is not.
+            val plain = e is Api.Refused || e.javaClass == RuntimeException::class.java
+            runOnUiThread { busy = false; error = e.message.takeIf { plain } ?: "Something went wrong. Try again." }
         }
     }.start()
 }
