@@ -6296,30 +6296,55 @@ fn starter_app_manifest(dir: &Path, project: &str) -> Value {
                 None => "set \"url\" to the address people open, and the description".to_string(),
             },
         }),
-        Err(err) => json!({ "state": "error", "path": path.display().to_string(), "note": err.to_string() }),
+        Err(err) => {
+            json!({ "state": "error", "path": path.display().to_string(), "note": err.to_string() })
+        }
     }
 }
 
 /// The port and source of the project's web server, when it has one. Heuristic on purpose:
 /// it reads the usual spellings and falls back to "a web server, port unknown".
 fn detect_web_server(dir: &Path) -> Option<(Option<u16>, String)> {
-    for name in ["compose.yaml", "compose.yml", "docker-compose.yml", "docker-compose.yaml"] {
-        let Ok(text) = std::fs::read_to_string(dir.join(name)) else { continue };
+    for name in [
+        "compose.yaml",
+        "compose.yml",
+        "docker-compose.yml",
+        "docker-compose.yaml",
+    ] {
+        let Ok(text) = std::fs::read_to_string(dir.join(name)) else {
+            continue;
+        };
         // A list item "8080:80" or "127.0.0.1:8080:80": the host port is second from last.
         let port = text.lines().find_map(|line| {
-            let item = line.trim().strip_prefix("- ")?.trim().trim_matches(|c| c == '"' || c == '\'');
+            let item = line
+                .trim()
+                .strip_prefix("- ")?
+                .trim()
+                .trim_matches(|c| c == '"' || c == '\'');
             let parts: Vec<&str> = item.split(':').collect();
-            (parts.len() >= 2).then(|| parts[parts.len() - 2].parse::<u16>().ok()).flatten()
+            (parts.len() >= 2)
+                .then(|| parts[parts.len() - 2].parse::<u16>().ok())
+                .flatten()
         });
         if port.is_some() {
             return Some((port, name.to_string()));
         }
     }
     for name in ["Containerfile", "Dockerfile"] {
-        let Ok(text) = std::fs::read_to_string(dir.join(name)) else { continue };
+        let Ok(text) = std::fs::read_to_string(dir.join(name)) else {
+            continue;
+        };
         let port = text.lines().find_map(|line| {
-            let rest = line.trim().strip_prefix("EXPOSE ").or_else(|| line.trim().strip_prefix("expose "))?;
-            rest.split_whitespace().next()?.split('/').next()?.parse::<u16>().ok()
+            let rest = line
+                .trim()
+                .strip_prefix("EXPOSE ")
+                .or_else(|| line.trim().strip_prefix("expose "))?;
+            rest.split_whitespace()
+                .next()?
+                .split('/')
+                .next()?
+                .parse::<u16>()
+                .ok()
         });
         if port.is_some() {
             return Some((port, name.to_string()));
@@ -6335,7 +6360,9 @@ fn detect_web_server(dir: &Path) -> Option<(Option<u16>, String)> {
                     if let Some(p) = w.strip_prefix("PORT=") {
                         return p.parse::<u16>().ok();
                     }
-                    matches!(*w, "--port" | "-p").then(|| words.get(i + 1)?.parse::<u16>().ok()).flatten()
+                    matches!(*w, "--port" | "-p")
+                        .then(|| words.get(i + 1)?.parse::<u16>().ok())
+                        .flatten()
                 });
                 return Some((port, format!("package.json {script} script")));
             }
@@ -16194,12 +16221,20 @@ mod tests {
     fn starter_app_manifest_follows_the_web_server() {
         use super::{Value, detect_web_server, starter_app_manifest};
         let bare = tempfile::tempdir().unwrap();
-        std::fs::write(bare.path().join("compose.yaml"), "services:\n  db:\n    image: postgres:16\n").unwrap();
+        std::fs::write(
+            bare.path().join("compose.yaml"),
+            "services:\n  db:\n    image: postgres:16\n",
+        )
+        .unwrap();
         assert_eq!(starter_app_manifest(bare.path(), "bare")["state"], "none");
         assert!(!bare.path().join("ferryman-app.json").exists());
 
         let web = tempfile::tempdir().unwrap();
-        std::fs::write(web.path().join("compose.yaml"), "services:\n  web:\n    ports:\n      - \"127.0.0.1:8081:80\"\n").unwrap();
+        std::fs::write(
+            web.path().join("compose.yaml"),
+            "services:\n  web:\n    ports:\n      - \"127.0.0.1:8081:80\"\n",
+        )
+        .unwrap();
         let first = starter_app_manifest(web.path(), "Shelf Stable");
         assert_eq!(first["state"], "written");
         assert_eq!(first["port"], 8081);
@@ -16207,11 +16242,21 @@ mod tests {
         let app: Value = serde_json::from_str(&text).unwrap();
         assert_eq!(app["apps"][0]["url"], "TODO");
         assert_eq!(app["apps"][0]["id"], "shelf-stable-web");
-        assert_eq!(starter_app_manifest(web.path(), "Shelf Stable")["state"], "present");
+        assert_eq!(
+            starter_app_manifest(web.path(), "Shelf Stable")["state"],
+            "present"
+        );
 
         let script = tempfile::tempdir().unwrap();
-        std::fs::write(script.path().join("package.json"), r#"{"scripts":{"dev":"vite --port 5173"}}"#).unwrap();
-        assert_eq!(detect_web_server(script.path()), Some((Some(5173), "package.json dev script".to_string())));
+        std::fs::write(
+            script.path().join("package.json"),
+            r#"{"scripts":{"dev":"vite --port 5173"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            detect_web_server(script.path()),
+            Some((Some(5173), "package.json dev script".to_string()))
+        );
     }
 
     /// A seed is created once, used silently after that, and never created unattended.

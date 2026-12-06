@@ -808,32 +808,29 @@ pub fn seat_project(
             (name.clone(), outcome)
         })
         .collect();
-    let focus = match focus {
-        Some((channel, home)) => Some(
-            once(&entry, as_master)
-                .and_then(|master| {
-                    ferryman_channel::focus::set(
-                        channel,
-                        home,
-                        &master,
-                        None,
-                        |pins| {
-                            let now = chrono::Utc::now();
-                            ferryman_channel::focus::pin_project(
-                                pins,
-                                project,
-                                ferryman_channel::focus::Tier::Normal,
-                                None,
-                                now,
-                            )
-                        },
-                        chrono::Utc::now(),
-                    )
-                })
-                .map_err(|e| format!("{e:#}")),
-        ),
-        None => None,
-    };
+    let focus = focus.map(|(channel, home)| {
+        once(&entry, as_master)
+            .and_then(|master| {
+                ferryman_channel::focus::set(
+                    channel,
+                    home,
+                    &master,
+                    None,
+                    |pins| {
+                        let now = chrono::Utc::now();
+                        ferryman_channel::focus::pin_project(
+                            pins,
+                            project,
+                            ferryman_channel::focus::Tier::Normal,
+                            None,
+                            now,
+                        )
+                    },
+                    chrono::Utc::now(),
+                )
+            })
+            .map_err(|e| format!("{e:#}"))
+    });
     Ok(Seated { enrolled, focus })
 }
 

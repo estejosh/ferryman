@@ -441,7 +441,6 @@ pub fn core_tools() -> Vec<Value> {
                 "ref":text("submit: the commit sha or hand-in id of the finished work"),
                 "verdict":{"enum":["accept","changes"],"description":"review: accept, or send back with changes (then notes says what)"},
                 "notes":text("review: what to change"),
-                "reason":text("review changes: quality, incomplete, wrong-task or process (harness failure, not the model)"),
                 "title":text("create: the order in one line"),
                 "task":text("create: what to do and how it is judged done"),
                 "to":text("create: an agent or machine name; leave out for open to anyone"),

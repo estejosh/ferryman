@@ -91,7 +91,10 @@ fn path_commands_and_catchup_line_work() {
 
     // CLI: show, check (open), propose-advance refuses, then criteria hold and it asks once.
     let show = run(cmd(&root, &state, base, &repo).args(["path", "show", "alpha"]));
-    assert!(show.contains("stage prototype") && show.contains("next stage: beta"), "{show}");
+    assert!(
+        show.contains("stage prototype") && show.contains("next stage: beta"),
+        "{show}"
+    );
     let check = run(cmd(&root, &state, base, &repo).args(["path", "check", "alpha"]));
     assert!(check.contains("[open] file: README.md"), "{check}");
     let no = run(cmd(&root, &state, base, &repo).args(["path", "propose-advance", "alpha"]));
@@ -99,7 +102,10 @@ fn path_commands_and_catchup_line_work() {
 
     fs::write(repo.join("README.md"), "hi").unwrap();
     let yes = run(cmd(&root, &state, base, &repo).args(["path", "propose-advance", "alpha"]));
-    assert!(yes.contains("asked the human to move alpha from prototype to beta"), "{yes}");
+    assert!(
+        yes.contains("asked the human to move alpha from prototype to beta"),
+        "{yes}"
+    );
     let again = run(cmd(&root, &state, base, &repo).args(["path", "propose-advance", "alpha"]));
     assert!(again.contains("not asking twice"), "{again}");
 }
