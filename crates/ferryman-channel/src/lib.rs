@@ -9750,9 +9750,11 @@ mod serverless_tests {
                 worktree.to_str().unwrap(),
             ],
         );
+        // Compare resolved paths: /var vs /private/var on macOS, 8.3 names on Windows.
+        let canon = |p: PathBuf| std::fs::canonicalize(p).ok();
         assert_eq!(
-            discover_attachment(&worktree),
-            Some(workspace.join(".ferryman"))
+            discover_attachment(&worktree).and_then(canon),
+            canon(workspace.join(".ferryman"))
         );
     }
 
