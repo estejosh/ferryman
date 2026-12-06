@@ -1,6 +1,7 @@
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
+    id("org.jetbrains.kotlin.plugin.compose")
 }
 
 android {
@@ -10,8 +11,9 @@ android {
         applicationId = "im.ferryman.phone"
         minSdk = 30
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.1"
+        // build.sh passes the build number; the app updates itself when beastly has a higher one.
+        versionCode = (System.getenv("FERRY_PHONE_VERSION") ?: "2").toInt()
+        versionName = "0.$versionCode"
     }
     // Signed with the key build.sh keeps outside the repo, so an update installs over the
     // last one instead of asking Josh to uninstall (which would unpair the phone).
@@ -29,6 +31,10 @@ android {
             signingConfig = signingConfigs.getByName("fleet")
         }
     }
+    buildFeatures {
+        compose = true
+        buildConfig = true
+    }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
@@ -37,6 +43,10 @@ android {
 }
 
 dependencies {
+    implementation(platform("androidx.compose:compose-bom:2024.10.01"))
+    implementation("androidx.compose.material3:material3")
+    implementation("androidx.compose.ui:ui")
+    implementation("androidx.activity:activity-compose:1.9.3")
     implementation("androidx.appcompat:appcompat:1.6.1")
     implementation("androidx.biometric:biometric:1.1.0")
     implementation("androidx.work:work-runtime-ktx:2.9.1")

@@ -22,6 +22,7 @@ object Vault {
     private fun prefs(c: Context) = c.getSharedPreferences("ferry", Context.MODE_PRIVATE)
 
     fun base(c: Context): String = prefs(c).getString("base", DEFAULT_BASE)!!
+    fun setBase(c: Context, base: String) = prefs(c).edit().putString("base", base).apply()
     fun paired(c: Context) = prefs(c).contains("unlock_ct")
     fun name(c: Context) = prefs(c).getString("name", "")!!
     fun id(c: Context) = prefs(c).getString("id", "")!!
@@ -32,7 +33,8 @@ object Vault {
     fun setSeen(c: Context, ids: Set<String>) = prefs(c).edit().putStringSet("seen", ids).apply()
 
     fun forget(c: Context) {
-        prefs(c).edit().clear().apply()
+        val base = base(c)
+        prefs(c).edit().clear().putString("base", base).apply()
         KeyStore.getInstance("AndroidKeyStore").apply { load(null) }.deleteEntry(KEY)
     }
 

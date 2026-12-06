@@ -1,13 +1,20 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.USE_BIOMETRIC" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+    <!-- To offer "Open Tailscale" when the computer cannot be reached. -->
+    <queries>
+        <package android:name="com.tailscale.ipn" />
+    </queries>
     <application
         android:label="Ferry"
         android:icon="@drawable/ic_ferry"
         android:allowBackup="false"
-        android:theme="@style/Theme.AppCompat.DayNight.NoActionBar">
+        android:networkSecurityConfig="@xml/network"
+        android:theme="@style/Theme.AppCompat.NoActionBar">
         <activity
             android:name=".MainActivity"
             android:exported="true"
@@ -17,5 +24,6 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+        <receiver android:name=".InstallResult" android:exported="false" />
     </application>
 </manifest>

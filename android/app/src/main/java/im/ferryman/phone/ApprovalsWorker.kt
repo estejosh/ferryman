@@ -18,15 +18,18 @@ import java.util.concurrent.TimeUnit
 
 /**
  * Every 15 minutes (Android's shortest period), and whenever the app opens: anything new
- * waiting for Josh becomes a notification with its answers as buttons. A button opens the
- * app, which asks for the fingerprint before it answers.
+ * waiting for Josh becomes a notification; tapping it opens the app, where approving asks
+ * for the fingerprint.
  */
 class ApprovalsWorker(ctx: Context, params: WorkerParameters) : Worker(ctx, params) {
     override fun doWork(): Result {
         val c = applicationContext
+        try {
+            Updater.check(c)
+        } catch (e: Exception) { /* next time */ }
         val header = Vault.notifyHeader(c) ?: return Result.success()
         val items = try {
-            Api.approvals(Vault.base(c), header) ?: return Result.success()
+            Api.approvalsForNotify(Vault.base(c), header)
         } catch (e: Exception) {
             return Result.retry()
         }
@@ -47,27 +50,30 @@ class ApprovalsWorker(ctx: Context, params: WorkerParameters) : Worker(ctx, para
                 c, key.hashCode(), Intent(c, MainActivity::class.java),
                 PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
             )
+            val who = project.replaceFirstChar { it.uppercase() }
+            // No answer buttons: approving needs the fingerprint, so a tap opens the card.
+            // On the lock screen only "Ferry needs your answer" shows, never the details.
+            val hidden = NotificationCompat.Builder(c, CHANNEL)
+                .setSmallIcon(R.drawable.ic_notify)
+                .setContentTitle("Ferry needs your answer")
+                .setContentText("Unlock to read it")
+                .build()
             val n = NotificationCompat.Builder(c, CHANNEL)
                 .setSmallIcon(R.drawable.ic_notify)
-                .setContentTitle("$project: ${item.optString("title")}")
-                .setStyle(NotificationCompat.BigTextStyle().bigText(item.optString("why")))
+                .setColor(0xFF3B82F6.toInt())
+                // What is asked stays in the app (behind the fingerprint), not on a screen anyone can see.
+                .setContentTitle("$who needs your answer")
+                .setContentText("Tap to read it in Ferry")
+                .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+                .setPublicVersion(hidden)
                 .setContentIntent(open)
                 .setAutoCancel(true)
-            val options = item.optJSONArray("options")
-            for (o in 0 until minOf(3, options?.length() ?: 0)) {
-                val answer = options!!.getString(o)
-                val intent = Intent(c, MainActivity::class.java)
-                    .putExtra("project", project).putExtra("id", id).putExtra("answer", answer)
-                val pi = PendingIntent.getActivity(
-                    c, (key + answer).hashCode(), intent,
-                    PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
-                )
-                n.addAction(0, answer, pi)
-            }
             try {
                 nm.notify(key.hashCode(), n.build())
             } catch (e: SecurityException) { /* notifications not allowed yet */ }
         }
+        // Answered elsewhere: take its notification away.
+        for (gone in seen - now) nm.cancel(gone.hashCode())
         Vault.setSeen(c, now)
         return Result.success()
     }

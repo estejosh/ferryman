@@ -1,17 +1,23 @@
 package im.ferryman.phone
 
+import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
 
-/** The few dashboard calls the app makes itself. Blocking: call off the main thread. */
+/** The dashboard calls the app makes. Blocking: call off the main thread. */
 object Api {
+    private fun open(url: String, headers: Map<String, String>): HttpURLConnection =
+        (URL(url).openConnection() as HttpURLConnection).apply {
+            connectTimeout = 15_000
+            readTimeout = 60_000
+            headers.forEach { (k, v) -> setRequestProperty(k, v) }
+        }
+
     private fun call(url: String, body: JSONObject?, headers: Map<String, String>): JSONObject {
-        val conn = URL(url).openConnection() as HttpURLConnection
-        conn.connectTimeout = 15_000
-        conn.readTimeout = 30_000
-        headers.forEach { (k, v) -> conn.setRequestProperty(k, v) }
+        val conn = open(url, headers)
         if (body != null) {
             conn.requestMethod = "POST"
             conn.doOutput = true
@@ -21,23 +27,34 @@ object Api {
         val code = conn.responseCode
         val text = (if (code in 200..299) conn.inputStream else conn.errorStream)
             ?.bufferedReader()?.use { it.readText() } ?: ""
+        if (code == 401) throw SignedOut(text.ifBlank { "signed out" })
         if (code !in 200..299) throw RuntimeException(text.ifBlank { "HTTP $code" })
         return if (text.isBlank()) JSONObject() else JSONObject(text)
     }
 
+    class SignedOut(msg: String) : RuntimeException(msg)
+
     private fun session(token: String) = mapOf("x-ferryman-dashboard-token" to token)
+
+    /** Password sign-in, used once, to pair. */
+    fun passwordLogin(base: String, name: String, password: String): String =
+        call("$base/api/auth/login", JSONObject().put("name", name).put("password", password), emptyMap())
+            .getString("token")
 
     /** Pair this phone with the operator signed in as `token`; returns the pairing code. */
     fun pair(base: String, token: String, label: String): String =
         call("$base/api/auth/device/pair", JSONObject().put("label", label), session(token)).getString("code")
 
-    /** Sign in with the unlock secret; returns a dashboard session token. */
+    /** Fingerprint sign-in with the unlock secret; returns a session token. */
     fun login(base: String, name: String, id: String, unlock: String): String =
         call(
             "$base/api/auth/device/login",
             JSONObject().put("name", name).put("id", id).put("unlock", unlock),
             emptyMap(),
         ).getString("token")
+
+    fun approvals(base: String, token: String): JSONArray =
+        call("$base/api/approvals", null, session(token)).optJSONArray("items") ?: JSONArray()
 
     fun answer(base: String, token: String, project: String, id: String, answer: String) {
         val enc = { s: String -> URLEncoder.encode(s, "UTF-8") }
@@ -48,8 +65,22 @@ object Api {
         )
     }
 
-    /** What waits for approval, read with the notify secret. */
-    fun approvals(base: String, notifyHeader: String) =
+    /** What waits for approval, read with the notify secret (background, no fingerprint). */
+    fun approvalsForNotify(base: String, notifyHeader: String): JSONArray =
         call("$base/api/device/approvals", null, mapOf("x-ferry-device" to notifyHeader))
-            .optJSONArray("items")
+            .optJSONArray("items") ?: JSONArray()
+
+    /** The newest app build beastly has: its version code, or 0 when there is none. */
+    fun latestVersion(base: String): Int =
+        try {
+            call("$base/phone/version.json", null, emptyMap()).optInt("versionCode", 0)
+        } catch (e: Exception) {
+            0
+        }
+
+    fun download(base: String, to: File) {
+        val conn = open("$base/phone/ferry.apk", emptyMap())
+        if (conn.responseCode != 200) throw RuntimeException("download: HTTP ${conn.responseCode}")
+        conn.inputStream.use { input -> to.outputStream().use { input.copyTo(it) } }
+    }
 }
