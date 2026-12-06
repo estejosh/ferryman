@@ -409,7 +409,7 @@ class MainActivity : AppCompatActivity() {
             ) {
                 Icon(Icons.Filled.Lock, null)
                 Spacer(Modifier.width(10.dp))
-                Text(if (busy) "Opening..." else "Open with fingerprint", fontSize = 18.sp)
+                Text(if (busy) "Opening..." else if (error != null) "Try again" else "Open with fingerprint", fontSize = 18.sp)
             }
             TextButton(onClick = { confirm = true }, modifier = Modifier.padding(top = 8.dp)) {
                 Text("Not ${Vault.name(this@MainActivity)}? Set this phone up again", color = Muted)
@@ -439,28 +439,13 @@ class MainActivity : AppCompatActivity() {
     private fun HomeScreen() {
         var menu by remember { mutableStateOf(false) }
         var confirm by remember { mutableStateOf(false) }
-        val snack = remember { SnackbarHostState() }
         // Keep the list fresh while it is on screen.
         LaunchedEffect(Unit) { while (true) { delay(30_000); if (held == null) refresh() } }
-        val h = held
-        LaunchedEffect(h) {
-            if (h != null) {
-                val (item, a) = h
-                val text = "${done(a)}: ${item.title}"
-                val r = snack.showSnackbar(text, actionLabel = "Undo", duration = SnackbarDuration.Indefinite)
-                if (r == SnackbarResult.ActionPerformed) undo()
-            } else {
-                snack.currentSnackbarData?.dismiss()
-            }
-        }
         val shown = items.filter { it.key != held?.first?.key }
         Scaffold(
             containerColor = Navy,
-            snackbarHost = {
-                SnackbarHost(snack) {
-                    Snackbar(it, containerColor = Color(0xFF243246), contentColor = Color.White, actionColor = Accent)
-                }
-            },
+            // Below the list, not over it: the answer just given, with a countdown to undo it.
+            bottomBar = { held?.let { (item, a) -> UndoBar(item, a) } },
             topBar = {
                 Row(
                     Modifier.fillMaxWidth().statusBarsPadding().padding(start = 20.dp, end = 8.dp, top = 8.dp, bottom = 4.dp),
@@ -501,8 +486,8 @@ class MainActivity : AppCompatActivity() {
                 ) {
                     if (offline || error != null) item {
                         ErrorBox(
-                            error ?: "Can't reach your Ferry computer. Check it is switched on, and that the " +
-                                "Tailscale app on this phone (it links your phone to your computer) is switched on. This list may be out of date.",
+                            error ?: "Can't reach your Ferry computer, so this list may be out of date.\n1. Is the computer switched on?\n" +
+                                "2. On this phone, open the Tailscale app (it links your phone to your computer) and switch it on.",
                         ) { refresh() }
                     }
                     if (shown.isEmpty() && !busy) item { AllDone() }
@@ -537,6 +522,28 @@ class MainActivity : AppCompatActivity() {
             }
         }
         if (confirm) SignOutDialog { confirm = false }
+    }
+
+    @Composable
+    private fun UndoBar(item: Item, a: String) {
+        var left by remember(item.key, a) { mutableIntStateOf((UNDO_MS / 1000).toInt()) }
+        LaunchedEffect(item.key, a) { while (left > 0) { delay(1000); left-- } }
+        Surface(color = Color(0xFF243246)) {
+            Row(
+                Modifier.fillMaxWidth().navigationBarsPadding().padding(start = 20.dp, end = 12.dp, top = 12.dp, bottom = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text("${done(a)} for ${item.who}", fontSize = 16.sp, fontWeight = FontWeight.SemiBold,
+                        color = if (isApprove(a)) Good else Color.White)
+                    Text(item.title, fontSize = 14.sp, color = Body, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+                Spacer(Modifier.width(8.dp))
+                OutlinedButton(onClick = { undo() }, modifier = Modifier.height(48.dp)) {
+                    Text("Undo ($left)", fontSize = 16.sp)
+                }
+            }
+        }
     }
 
     @Composable
@@ -737,8 +744,8 @@ class MainActivity : AppCompatActivity() {
                 if (screen == Screen.Home) {
                     offline = true
                 } else {
-                    error = "Can't reach your Ferry computer. Check it is switched on, and that the Tailscale app on " +
-                        "this phone (it links your phone to your computer) is switched on. Then try again."
+                    error = "Can't reach your Ferry computer.\n1. Is the computer switched on?\n2. On this phone, open the " +
+                        "Tailscale app (it links your phone to your computer) and switch it on.\nThen tap Try again."
                 }
             }
         } catch (e: Exception) {
