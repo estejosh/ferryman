@@ -3802,10 +3802,9 @@ fn switched_on<T>(items: Vec<T>, route: impl Fn(&T) -> &ferryman_channel::Projec
         .collect()
 }
 
-/// The channels a fleet-wide command reads.
 /// One line of backfill counts, in a fixed order, zeros included, so two runs read alike.
 fn describe_backfill(out: &ferryman_channel::scores::Backfill) -> String {
-    const KEYS: [&str; 9] = [
+    const KEYS: [&str; 10] = [
         "written",
         "accepted",
         "quality",
@@ -3815,6 +3814,7 @@ fn describe_backfill(out: &ferryman_channel::scores::Backfill) -> String {
         "kept-live",
         "unmatched",
         "eval-skipped",
+        "not-judged",
     ];
     KEYS.iter()
         .map(|key| format!("{key} {}", out.count(key)))
@@ -3822,6 +3822,7 @@ fn describe_backfill(out: &ferryman_channel::scores::Backfill) -> String {
         .join(", ")
 }
 
+/// The channels a fleet-wide command reads.
 fn target_routes(at: &Targets) -> Result<Vec<ferryman_channel::ProjectRoute>> {
     if let Some(comms) = &at.comms {
         let mut entries: Vec<PathBuf> = std::fs::read_dir(comms)

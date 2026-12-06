@@ -328,6 +328,24 @@ fn write(route: &ProjectRoute, mut score: Score) -> Result<PathBuf> {
     Ok(path)
 }
 
+/// A send-back that says nothing about the work's quality: it was overtaken (superseded,
+/// a duplicate, already in main, stale) or filed in the wrong place. Scoring it 0 would
+/// punish a tool for the queue's age, so it gets no score.
+#[must_use]
+pub fn not_judged(note: &str) -> bool {
+    let text = note.to_ascii_lowercase();
+    [
+        "superseded",
+        "duplicate",
+        "already in main",
+        "already merged",
+        "stale",
+        "wrong repo",
+    ]
+    .iter()
+    .any(|word| text.contains(word))
+}
+
 /// The score for a review that was just recorded. `reason` is what the reviewer picked, or
 /// the one [`ReviewReason::from_note`] reads from the note when they picked none.
 ///
@@ -343,6 +361,9 @@ pub fn record_review(
     let Some(result) = task.results.iter().find(|r| r.revision == review.revision) else {
         return Ok(None);
     };
+    if !review.accepted && not_judged(review.notes.as_deref().unwrap_or_default()) {
+        return Ok(None);
+    }
     let reason = (!review.accepted).then_some(reason);
     let note = review.notes.clone().unwrap_or_default();
     let verdict = Verdict {
@@ -448,6 +469,10 @@ pub fn backfill(route: &ProjectRoute) -> Result<Backfill> {
             out.bump("unmatched");
             continue;
         };
+        if !review.accepted && not_judged(review.notes.as_deref().unwrap_or_default()) {
+            out.bump("not-judged");
+            continue;
+        }
         if read(route, &review.order_id, review.revision)
             .is_some_and(|earlier| earlier.source != "backfill")
         {
@@ -531,6 +556,13 @@ mod tests {
 
     /// The reason picked decides the score: accept 1; quality, incomplete and wrong-task 0;
     /// process 0.5 for the model and 0 for the wrapper. An automatic refusal is 0.
+    #[test]
+    fn a_send_back_for_queue_age_is_not_judged() {
+        assert!(not_judged("Superseded: covered by bbab165"));
+        assert!(not_judged("Duplicate of x, which is taken"));
+        assert!(!not_judged("the tests fail and the change is incomplete"));
+    }
+
     #[test]
     fn reason_decides_the_score() {
         assert_eq!(values(true, None), (1.0, 1.0));
