@@ -90,7 +90,8 @@ private val FerryColors = darkColorScheme(
     surfaceContainer = Panel, surfaceContainerHigh = Color(0xFF1E2A3A),
 )
 
-private const val UNDO_MS = 6000L
+private const val UNDO_MS = 10000L
+private const val NO_INTERNET = "Your phone has no internet. Check Wi-Fi or mobile data, then try again."
 
 class MainActivity : AppCompatActivity() {
     private var screen by mutableStateOf<Screen>(Screen.Pair)
@@ -428,7 +429,7 @@ class MainActivity : AppCompatActivity() {
                 onClick = { unlock() }, enabled = !busy,
                 modifier = Modifier.fillMaxWidth().height(58.dp), shape = RoundedCornerShape(14.dp),
             ) {
-                Icon(Icons.Filled.Lock, null)
+                if (error == null) Icon(Icons.Filled.Lock, null)
                 Spacer(Modifier.width(10.dp))
                 Text(if (busy) "Opening..." else if (error != null) "Try again" else "Open with fingerprint", fontSize = 18.sp)
             }
@@ -508,7 +509,7 @@ class MainActivity : AppCompatActivity() {
                 ) {
                     if (offline || error != null) item {
                         ErrorBox(
-                            error ?: "Can't reach your Ferry computer, so this list may be out of date.\n1. Is the computer switched on?\n" +
+                            error ?: if (noInternet()) NO_INTERNET else "Can't reach your Ferry computer, so this list may be out of date.\n1. Is the computer switched on?\n" +
                                 "2. On this phone, open the Tailscale app (it links your phone to your computer) and switch it on.",
                         ) { refresh() }
                     }
@@ -526,7 +527,7 @@ class MainActivity : AppCompatActivity() {
                     if (shown.isNotEmpty()) item {
                         Text(
                             "Approve asks for your fingerprint. Send back asks them to change it and try again. " +
-                                "Decline says no. Every answer can be undone for 6 seconds.",
+                                "Decline says no. Every answer can be undone for 10 seconds.",
                             fontSize = 15.sp, color = Body, lineHeight = 21.sp, modifier = Modifier.padding(horizontal = 4.dp),
                         )
                     }
@@ -749,6 +750,13 @@ class MainActivity : AppCompatActivity() {
         getSharedPreferences("ferry", MODE_PRIVATE).edit().putString("history", a.toString()).apply()
     }
 
+    /** True when the phone itself is offline, so the problem is not the computer. */
+    private fun noInternet(): Boolean {
+        val cm = getSystemService(android.net.ConnectivityManager::class.java)
+        val caps = cm.getNetworkCapabilities(cm.activeNetwork)
+        return caps?.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET) != true
+    }
+
     private fun background(work: () -> Unit) = Thread {
         try {
             work()
@@ -769,7 +777,7 @@ class MainActivity : AppCompatActivity() {
                 if (screen == Screen.Home) {
                     offline = true
                 } else {
-                    error = "Can't reach your Ferry computer.\n1. Is the computer switched on?\n2. On this phone, open the " +
+                    error = if (noInternet()) NO_INTERNET else "Can't reach your Ferry computer.\n1. Is the computer switched on?\n2. On this phone, open the " +
                         "Tailscale app (it links your phone to your computer) and switch it on.\nThen tap Try again."
                 }
             }
