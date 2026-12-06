@@ -21,9 +21,9 @@ Install Ferryman on this project and join it to my fleet.
 
    Confirm with: ferry --version
 
-   Ferryman also needs Syncthing installed and running to reach other machines.
-   It does not install Syncthing, and it will tell you so if it cannot find it:
-   https://syncthing.net/downloads/
+   Ferryman works on this one machine as installed. Reaching my other machines is a
+   transport I turn on myself in the ferry root's ferry.toml (iroh or Syncthing); do not
+   turn one on for me.
 
 2. From the project directory, run:
      ferry enable --email <MY_EMAIL> --json
@@ -34,8 +34,8 @@ Install Ferryman on this project and join it to my fleet.
    my code or my work is ever transmitted (PRIVACY.md).
 
    This one command does everything: writes the config, creates the channel, makes a
-   signing key, registers this machine, and registers the channel folder with the local
-   Syncthing, sharing it with the devices Syncthing already trusts. It never prompts and
+   signing key, registers this machine, and, if Syncthing is turned on, shares the channel folder
+   with the devices Syncthing already trusts. It never prompts and
    it is safe to run twice — if you are unsure whether you already ran it, run it again
    and read "already_configured" in the JSON.
 
@@ -45,8 +45,8 @@ Install Ferryman on this project and join it to my fleet.
    name and password there, privately.)
 
 3. Read the JSON it printed and tell me:
-     - syncthing.available — if false, tell me the "note" field verbatim; Syncthing is
-       probably not installed or not running, and I need to fix that, not you.
+     - syncthing — null means no Syncthing is in use (the default). If it is an object
+       and "available" is false, tell me the "note" field verbatim.
      - syncthing.device_id — I need this to pair another machine.
      - license.over_limit — if true, tell me what it says under "exceeded".
 

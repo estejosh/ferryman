@@ -67,8 +67,9 @@ try {
     Say "installed to $BinDir\ferry.exe"
 
     # Add to PATH for future shells, and to this one, so the next line of a script works.
+    # FERRYMAN_NO_MODIFY_PATH=1 skips the permanent change (tests, CI, a throwaway BinDir).
     $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
-    if ($userPath -notlike "*$BinDir*") {
+    if (-not $env:FERRYMAN_NO_MODIFY_PATH -and $userPath -notlike "*$BinDir*") {
         [Environment]::SetEnvironmentVariable('Path', "$userPath;$BinDir", 'User')
         Say 'added to your PATH (new terminals will see it)'
     }
@@ -76,7 +77,7 @@ try {
 
     & (Join-Path $BinDir 'ferry.exe') --version
     Say "next: cd into your project and run  ferry enable --email you@example.com"
-    Say 'ferryman needs Syncthing running to reach other machines: https://syncthing.net/downloads/'
+    Say 'to reach your other machines, turn on iroh or Syncthing in ferry.toml (ferry root show)'
 }
 finally {
     Remove-Item $work -Recurse -Force -ErrorAction SilentlyContinue
