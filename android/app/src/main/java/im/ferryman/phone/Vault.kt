@@ -34,6 +34,10 @@ object Vault {
     fun seen(c: Context): Set<String> = prefs(c).getStringSet("seen", emptySet())!!
     fun setSeen(c: Context, ids: Set<String>) = prefs(c).edit().putStringSet("seen", ids).apply()
 
+    /** When the background check last heard from the computer (0 = never). */
+    fun lastHeard(c: Context) = prefs(c).getLong("heard", 0L)
+    fun setLastHeard(c: Context, at: Long) = prefs(c).edit().putLong("heard", at).apply()
+
     fun forget(c: Context) {
         val base = base(c)
         prefs(c).edit().clear().putString("base", base).apply()

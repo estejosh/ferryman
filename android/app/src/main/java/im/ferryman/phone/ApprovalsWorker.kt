@@ -28,17 +28,21 @@ class ApprovalsWorker(ctx: Context, params: WorkerParameters) : Worker(ctx, para
             Updater.check(c)
         } catch (e: Exception) { /* next time */ }
         val header = Vault.notifyHeader(c) ?: return Result.success()
-        val items = try {
-            Api.approvalsForNotify(Vault.base(c), header)
-        } catch (e: Exception) {
-            return Result.retry()
-        }
-        val seen = Vault.seen(c)
-        val now = mutableSetOf<String>()
         val nm = c.getSystemService(NotificationManager::class.java)
         nm.createNotificationChannel(
             NotificationChannel(CHANNEL, "Waiting for your approval", NotificationManager.IMPORTANCE_HIGH)
         )
+        val items = try {
+            Api.approvalsForNotify(Vault.base(c), header)
+        } catch (e: Exception) {
+            quiet(c, nm)
+            return Result.retry()
+        }
+        // Heard from the computer: any "can't reach" warning is stale.
+        Vault.setLastHeard(c, System.currentTimeMillis())
+        nm.cancel(QUIET_ID)
+        val seen = Vault.seen(c)
+        val now = mutableSetOf<String>()
         for (i in 0 until items.length()) {
             val item = items.getJSONObject(i)
             val project = item.optString("project")
@@ -51,6 +55,8 @@ class ApprovalsWorker(ctx: Context, params: WorkerParameters) : Worker(ctx, para
                 PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
             )
             val who = project.replaceFirstChar { it.uppercase() }
+            // Only the kind of risk shows, never the question itself.
+            val risk = riskOf("${item.optString("title")} ${item.optString("why")}")?.label
             // No answer buttons: approving needs the fingerprint, so a tap opens the card.
             // On the lock screen only "Ferry needs your answer" shows, never the details.
             val hidden = NotificationCompat.Builder(c, CHANNEL)
@@ -63,7 +69,7 @@ class ApprovalsWorker(ctx: Context, params: WorkerParameters) : Worker(ctx, para
                 .setColor(0xFF3B82F6.toInt())
                 // What is asked stays in the app (behind the fingerprint), not on a screen anyone can see.
                 .setContentTitle("$who needs your answer")
-                .setContentText("Tap to read it in Ferry")
+                .setContentText(if (risk != null) "$risk. Tap to read it in Ferry" else "Tap to read it in Ferry")
                 .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
                 .setPublicVersion(hidden)
                 .setContentIntent(open)
@@ -78,8 +84,30 @@ class ApprovalsWorker(ctx: Context, params: WorkerParameters) : Worker(ctx, para
         return Result.success()
     }
 
+    /** The phone has the internet but not the computer: say so once it has lasted, never fail silently. */
+    private fun quiet(c: Context, nm: NotificationManager) {
+        val heard = Vault.lastHeard(c)
+        if (heard == 0L || System.currentTimeMillis() - heard < QUIET_AFTER) return
+        val at = java.text.DateFormat.getTimeInstance(java.text.DateFormat.SHORT).format(java.util.Date(heard))
+        val open = PendingIntent.getActivity(
+            c, QUIET_ID, Intent(c, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        val n = NotificationCompat.Builder(c, CHANNEL)
+            .setSmallIcon(R.drawable.ic_notify)
+            .setColor(0xFFF87171.toInt())
+            .setContentTitle("Ferry can't reach your computer")
+            .setContentText("Last heard at $at. Questions may be waiting. Tap to fix it.")
+            .setOnlyAlertOnce(true)
+            .setContentIntent(open)
+        try {
+            nm.notify(QUIET_ID, n.build())
+        } catch (e: SecurityException) { /* notifications not allowed yet */ }
+    }
+
     companion object {
         const val CHANNEL = "approvals"
+        private const val QUIET_ID = 7001
+        private const val QUIET_AFTER = 30 * 60 * 1000L
         private val online = Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build()
 
         fun schedule(c: Context) {

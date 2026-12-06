@@ -50,6 +50,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -159,7 +160,8 @@ private fun tint(project: String) = Tints[Math.floorMod(project.lowercase().hash
 private fun greeting() = when (Calendar.getInstance().get(Calendar.HOUR_OF_DAY)) {
     in 5..11 -> "Good morning"
     in 12..17 -> "Good afternoon"
-    else -> "Good evening"
+    in 18..22 -> "Good evening"
+    else -> "Up late"
 }
 
 private const val UNDO_MS = 10000L
@@ -757,8 +759,9 @@ class MainActivity : AppCompatActivity() {
                 isRefreshing = busy && held == null, onRefresh = { refresh() },
                 modifier = Modifier.fillMaxSize().padding(pad),
             ) {
+                val list = rememberLazyListState()
                 LazyColumn(
-                    Modifier.fillMaxSize(),
+                    Modifier.fillMaxSize(), state = list,
                     contentPadding = PaddingValues(bottom = 120.dp),
                     verticalArrangement = Arrangement.spacedBy(14.dp),
                 ) {
@@ -815,15 +818,16 @@ class MainActivity : AppCompatActivity() {
                     if (offline || error != null) item {
                         Box(side) {
                             ErrorBox(
-                                error ?: if (noInternet()) NO_INTERNET else "Can't reach your Ferry computer, so this list may be out of date.\n1. Is the computer switched on?\n" +
-                                    "2. On this phone, open the Tailscale app (it links your phone to your computer) and switch it on.",
+                                error ?: if (noInternet()) NO_INTERNET
+                                else "Can't reach your computer. Check it is switched on, and that Tailscale is on in this phone.",
                             ) { refresh() }
                         }
                     }
                     if (!notifOn) item { Box(side) { NotificationsOff() } }
-                    if (updateReady && !updateLater) item { Box(side) { UpdateCard() } }
                     if (shown.isEmpty() && !busy) item { AllDone() }
                     items(shown, key = { it.key }) { Box(side.animateItem()) { ApprovalCard(it) } }
+                    // Below the questions: answering comes before updating.
+                    if (updateReady && !updateLater) item { Box(side) { UpdateCard() } }
                     if (shown.isNotEmpty()) item {
                         Text(
                             "Approve asks for your fingerprint (or your phone PIN). Send back asks them to change it and try again. " +
@@ -858,6 +862,10 @@ class MainActivity : AppCompatActivity() {
                         }
                     }
                 }
+                // Once the header scrolls away, keep the clock and battery off the cards.
+                if (list.firstVisibleItemIndex > 0) {
+                    Box(Modifier.fillMaxWidth().windowInsetsTopHeight(WindowInsets.statusBars).background(Navy))
+                }
             }
         }
         if (confirm) SignOutDialog { confirm = false }
@@ -881,7 +889,8 @@ class MainActivity : AppCompatActivity() {
                 ) {
                     Column(Modifier.weight(1f)) {
                         Text("${done(a)} for ${item.who}", fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = colour)
-                        Text("Sent in a few seconds. Changed your mind? Undo.", fontSize = 14.sp, color = Body, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        val secs = kotlin.math.ceil(left.value * UNDO_MS / 1000f).toInt()
+                        Text("Sends in $secs s. Changed your mind?", fontSize = 14.sp, color = Body, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                     Spacer(Modifier.width(8.dp))
                     Button(
