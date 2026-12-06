@@ -13,4 +13,5 @@ description = "Crypto/algorithm terminology in security docs (not secrets)"
 regexes = [
   'XChaCha20-Poly1305',
   'ephemeral/keychain',
+  'FERRY_PHONE_KEYSTORE_PASSWORD',
 ]
