@@ -324,11 +324,20 @@ class MainActivity : AppCompatActivity() {
             Modifier.fillMaxWidth(), shape = RoundedCornerShape(14.dp),
             colors = CardDefaults.cardColors(containerColor = Color(0xFF3B1D24)),
         ) {
-            Row(Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
-                Icon(Icons.Filled.Warning, null, tint = Bad)
-                Spacer(Modifier.width(12.dp))
-                Text(text, Modifier.weight(1f), color = Color.White, fontSize = 15.sp)
-                retry?.let { TextButton(onClick = it) { Text("Try again") } }
+            Column(Modifier.padding(14.dp)) {
+                Row(verticalAlignment = Alignment.Top) {
+                    Icon(Icons.Filled.Warning, null, tint = Bad)
+                    Spacer(Modifier.width(12.dp))
+                    Text(text, Modifier.weight(1f), color = Color.White, fontSize = 15.sp)
+                }
+                // One tap to the app that links the phone to the computer, when it is installed.
+                val tailscale = if (text.contains("Tailscale")) packageManager.getLaunchIntentForPackage("com.tailscale.ipn") else null
+                if (tailscale != null || retry != null) {
+                    Row(Modifier.fillMaxWidth().padding(top = 8.dp), horizontalArrangement = Arrangement.End) {
+                        tailscale?.let { TextButton(onClick = { startActivity(it) }) { Text("Open Tailscale") } }
+                        retry?.let { Button(onClick = it) { Text("Try again") } }
+                    }
+                }
             }
         }
     }
@@ -422,7 +431,7 @@ class MainActivity : AppCompatActivity() {
                 Text(if (busy) "Opening..." else if (error != null) "Try again" else "Open with fingerprint", fontSize = 18.sp)
             }
             TextButton(onClick = { confirm = true }, modifier = Modifier.padding(top = 8.dp)) {
-                Text("Not ${Vault.name(this@MainActivity).replaceFirstChar { it.uppercase() }}? Set this phone up again", color = Muted)
+                Text("Not ${Vault.name(this@MainActivity).replaceFirstChar { it.uppercase() }}? Sign this phone out", color = Muted)
             }
         }
         if (confirm) SignOutDialog { confirm = false }
@@ -502,6 +511,14 @@ class MainActivity : AppCompatActivity() {
                     }
                     if (updateReady && !updateLater) item { UpdateCard() }
                     if (shown.isEmpty() && !busy) item { AllDone() }
+                    // How the projects are doing lives on the full dashboard; make it findable.
+                    item {
+                        OutlinedButton(
+                            onClick = { screen = Screen.Dashboard }, modifier = Modifier.fillMaxWidth().height(52.dp),
+                            shape = RoundedCornerShape(14.dp),
+                            colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White),
+                        ) { Text("See how your projects are doing", fontSize = 16.sp) }
+                    }
                     items(shown, key = { it.key }) { ApprovalCard(it) }
                     if (shown.isNotEmpty()) item {
                         Text(
@@ -583,7 +600,11 @@ class MainActivity : AppCompatActivity() {
                     "${done(p.answer)} for ${p.who}", fontSize = 14.sp, fontWeight = FontWeight.SemiBold,
                     color = if (isApprove(p.answer)) Good else Body, modifier = Modifier.weight(1f),
                 )
-                Text(DateFormat.getTimeInstance(DateFormat.SHORT).format(Date(p.at)), fontSize = 13.sp, color = Muted)
+                Text(
+                    if (android.text.format.DateUtils.isToday(p.at)) DateFormat.getTimeInstance(DateFormat.SHORT).format(Date(p.at))
+                    else DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(Date(p.at)),
+                    fontSize = 13.sp, color = Muted,
+                )
             }
             Text(p.title, fontSize = 14.sp, color = Muted, maxLines = 2, overflow = TextOverflow.Ellipsis)
         }
