@@ -167,6 +167,7 @@ private fun greeting() = when (Calendar.getInstance().get(Calendar.HOUR_OF_DAY))
 private const val UNDO_MS = 10000L
 private const val TAILSCALE = "com.tailscale.ipn"
 private const val NO_INTERNET = "Your phone has no internet. Check Wi-Fi or mobile data, then try again."
+private const val OFFLINE = "Can't reach your computer. Check it is switched on, and that Tailscale is on in this phone."
 
 class MainActivity : AppCompatActivity() {
     private var screen by mutableStateOf<Screen>(Screen.Pair)
@@ -794,7 +795,7 @@ class MainActivity : AppCompatActivity() {
                                     when {
                                         offline && at != null -> "Offline. Last heard at $at"
                                         offline -> "Offline"
-                                        at != null -> "Connected to your computer · $at"
+                                        at != null -> "Connected at $at"
                                         else -> "Connecting to your computer..."
                                     },
                                     fontSize = 13.sp, color = if (offline) Bad else Color.White.copy(alpha = 0.75f),
@@ -819,7 +820,7 @@ class MainActivity : AppCompatActivity() {
                         Box(side) {
                             ErrorBox(
                                 error ?: if (noInternet()) NO_INTERNET
-                                else "Can't reach your computer. Check it is switched on, and that Tailscale is on in this phone.",
+                                else OFFLINE,
                             ) { refresh() }
                         }
                     }
@@ -863,7 +864,7 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
                 // Once the header scrolls away, keep the clock and battery off the cards.
-                if (list.firstVisibleItemIndex > 0) {
+                if (list.firstVisibleItemIndex > 0 || list.firstVisibleItemScrollOffset > 60) {
                     Box(Modifier.fillMaxWidth().windowInsetsTopHeight(WindowInsets.statusBars).background(Navy))
                 }
             }
@@ -1167,8 +1168,7 @@ class MainActivity : AppCompatActivity() {
                 if (screen == Screen.Home) {
                     offline = true
                 } else {
-                    error = if (noInternet()) NO_INTERNET else "Can't reach your Ferry computer.\n1. Is the computer switched on?\n2. On this phone, open the " +
-                        "Tailscale app (it links your phone to your computer) and switch it on.\nThen tap Try again."
+                    error = if (noInternet()) NO_INTERNET else OFFLINE
                 }
             }
         } catch (e: Exception) {
