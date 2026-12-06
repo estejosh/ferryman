@@ -103,6 +103,11 @@ paths:
       summary: A short pairing code for the phone app, good once for ten minutes
       responses:
         '200': {description: the code and how many seconds it lasts}
+  /phone/pair:
+    get:
+      summary: The page a scanned pairing QR opens; it hands the code to the phone app
+      responses:
+        '200': {description: HTML page}
   /api/auth/device/claim:
     post:
       summary: A phone trades a pairing code for its pairing, without the password

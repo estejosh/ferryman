@@ -16,12 +16,11 @@ import javax.crypto.spec.GCMParameterSpec
  * reads what waits for approval, so it is kept plainly for the background check.
  */
 object Vault {
-    const val DEFAULT_BASE = "https://beastly.tailbdd0ba.ts.net:8443"
     private const val KEY = "ferry-unlock"
 
     private fun prefs(c: Context) = c.getSharedPreferences("ferry", Context.MODE_PRIVATE)
 
-    fun base(c: Context): String = prefs(c).getString("base", DEFAULT_BASE)!!
+    fun base(c: Context): String = prefs(c).getString("base", "")!!
     fun setBase(c: Context, base: String) = prefs(c).edit().putString("base", base).apply()
     fun paired(c: Context) = prefs(c).contains("unlock_ct")
     fun name(c: Context) = prefs(c).getString("name", "")!!

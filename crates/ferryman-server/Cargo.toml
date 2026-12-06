@@ -32,6 +32,7 @@ tracing-subscriber.workspace = true
 uuid.workspace = true
 wait-timeout.workspace = true
 zstd.workspace = true
+qrcode.workspace = true
 
 [dev-dependencies]
 http-body-util.workspace = true

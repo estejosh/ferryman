@@ -95,6 +95,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 uuid = { version = "1.18", features = ["v4", "serde"] }
 wait-timeout = "0.2"
 x25519-dalek = { version = "3", features = ["static_secrets"] }
+qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 zstd = "0.14.3"
 
 [workspace.lints.rust]

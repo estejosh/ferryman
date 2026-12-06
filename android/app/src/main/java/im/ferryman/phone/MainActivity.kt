@@ -183,8 +183,10 @@ class MainActivity : AppCompatActivity() {
         screen = if (Vault.paired(this)) Screen.Locked else Screen.Pair
         // Ask for notifications only once the phone is set up (it means nothing before), and
         // before a fingerprint prompt: the permission dialog would cancel one.
-        if (!askNotifications()) start()
-        background { updateReady = Api.latestVersion(Vault.base(this)) > BuildConfig.VERSION_CODE }
+        if (!opened(intent) && !askNotifications()) start()
+        if (Vault.base(this).isNotBlank()) {
+            Thread { updateReady = try { Api.latestVersion(Vault.base(this)) > BuildConfig.VERSION_CODE } catch (e: Exception) { false } }.start()
+        }
         setContent { MaterialTheme(colorScheme = FerryColors) { App() } }
     }
 
@@ -195,7 +197,24 @@ class MainActivity : AppCompatActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        if (token != null) refresh() else start()
+        if (!opened(intent)) { if (token != null) refresh() else start() }
+    }
+
+    /** A code to pair with, from a scanned QR, shown in the code field. */
+    private var incoming by mutableStateOf<String?>(null)
+
+    /** ferry://pair?base=...&ticket=... from the dashboard's QR: pair straight away. */
+    private fun opened(intent: Intent?): Boolean {
+        val data = intent?.data ?: return false
+        if (data.scheme != "ferry" || data.host != "pair" || Vault.paired(this)) return false
+        val base = data.getQueryParameter("base")?.trimEnd('/') ?: return false
+        val ticket = data.getQueryParameter("ticket") ?: return false
+        if (!base.startsWith("https://") && !base.startsWith("http://10.0.2.2")) return false
+        Vault.setBase(this, base)
+        incoming = ticket
+        screen = Screen.Pair
+        pair(base, "", "", ticket)
+        return true
     }
 
     override fun onStop() {
@@ -460,13 +479,15 @@ class MainActivity : AppCompatActivity() {
     @Composable
     private fun PairScreen() {
         var base by remember { mutableStateOf(Vault.base(this)) }
-        var name by remember { mutableStateOf("josh") }
+        var name by remember { mutableStateOf("") }
         var password by remember { mutableStateOf("") }
         var show by remember { mutableStateOf(false) }
-        var advanced by remember { mutableStateOf(false) }
-        var ticket by remember { mutableStateOf("") }
+        // A new phone knows no computer yet: then the address is asked for up front.
+        var advanced by remember { mutableStateOf(base.isBlank()) }
+        var ticket by remember { mutableStateOf(incoming ?: "") }
         var withPassword by remember { mutableStateOf(false) }
-        val ready = if (withPassword) password.isNotBlank() && name.isNotBlank() else ticket.count { it.isLetterOrDigit() } == 8
+        val ready = base.isNotBlank() &&
+            if (withPassword) password.isNotBlank() && name.isNotBlank() else ticket.count { it.isLetterOrDigit() } == 8
         val go = { pair(base.trim().trimEnd('/'), name, password, if (withPassword) "" else ticket) }
         Column(Modifier.fillMaxSize().imePadding().verticalScroll(rememberScrollState())) {
             Sea(Modifier.fillMaxWidth().height(230.dp))
@@ -481,7 +502,8 @@ class MainActivity : AppCompatActivity() {
                 )
                 if (!withPassword) {
                     Text(
-                        "On your Ferry computer, open Teammates and press \"Pair a phone with a code\". Type the code here.",
+                        "On your Ferry computer, open Teammates and press \"Pair a phone with a code\". " +
+                            "Point this phone's camera at the square it shows, or type the code and address here.",
                         fontSize = 16.sp, color = Body, lineHeight = 23.sp,
                     )
                     OutlinedTextField(
@@ -512,7 +534,9 @@ class MainActivity : AppCompatActivity() {
                 if (advanced) {
                     OutlinedTextField(
                         base, { base = it }, label = { Text("Computer address") }, singleLine = true,
-                        supportingText = { Text("Leave it as it is unless you were given a different one.") },
+                        placeholder = { Text("https://...") },
+                        supportingText = { Text("Shown on your Ferry computer, under the code.") },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
                         modifier = Modifier.fillMaxWidth(),
                     )
                 } else {

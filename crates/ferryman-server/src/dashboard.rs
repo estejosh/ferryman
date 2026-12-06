@@ -361,6 +361,9 @@ const PUBLIC_PATHS: &[&str] = &[
     // installed. The dashboard is tailnet-only, so this is too.
     "/phone/ferry.apk",
     "/phone/version.json",
+    // The page a scanned pairing QR opens: it only hands the code (kept after the #, which
+    // never reaches a server) to the app.
+    "/phone/pair",
 ];
 
 /// Require a live session for every path except [`PUBLIC_PATHS`].
@@ -410,6 +413,7 @@ pub fn router(state: DashboardState) -> Router {
         .route("/api/device/approvals", get(device_approvals))
         .route("/phone/ferry.apk", get(phone_apk))
         .route("/phone/version.json", get(phone_version))
+        .route("/phone/pair", get(phone_pair_page))
         .route("/api/auth/whoami", get(whoami))
         .route("/api/auth/recover", post(recover_operator))
         .route("/api/auth/status", get(auth_status))
@@ -1184,8 +1188,28 @@ async fn pair_ticket(
     let mut tickets = state.tickets.lock().unwrap();
     tickets.retain(|_, (_, at)| at.elapsed() < TICKET_LIFE);
     tickets.insert(code.clone(), (current, Instant::now()));
+    drop(tickets);
+    let ticket = format!("{}-{}", &code[..4], &code[4..]);
+    // The phone's camera opens /phone/pair on this same address, which hands the code to the
+    // app: a first pairing needs no address and no password typed on the phone.
+    let base = headers
+        .get(axum::http::header::HOST)
+        .and_then(|h| h.to_str().ok())
+        .map(|host| format!("https://{host}"))
+        .unwrap_or_default();
+    let link = format!("{base}/phone/pair#{ticket}");
+    let qr = qrcode::QrCode::new(link.as_bytes())
+        .map(|q| {
+            q.render::<qrcode::render::svg::Color>()
+                .min_dimensions(220, 220)
+                .build()
+        })
+        .unwrap_or_default();
     Ok(Json(json!({
-        "ticket": format!("{}-{}", &code[..4], &code[4..]),
+        "ticket": ticket,
+        "base": base,
+        "link": link,
+        "qr_svg": qr,
         "expires_in": TICKET_LIFE.as_secs(),
     })))
 }
@@ -1328,6 +1352,31 @@ async fn phone_version() -> Result<axum::response::Response, DashboardError> {
     let bytes = phone_file("version.json")?;
     Ok(([(axum::http::header::CONTENT_TYPE, "application/json")], bytes).into_response())
 }
+
+/// GET /phone/pair - where a scanned pairing QR lands: one button that opens the app with
+/// the code and this address filled in. Static; the code stays in the URL's fragment.
+async fn phone_pair_page() -> axum::response::Html<&'static str> {
+    axum::response::Html(PHONE_PAIR_PAGE)
+}
+
+const PHONE_PAIR_PAGE: &str = r##"<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Pair your phone with Ferry</title>
+<style>body{margin:0;background:#0B1320;color:#E6EDF5;font:17px/1.5 system-ui,sans-serif;padding:32px 24px}
+h1{font-family:Georgia,serif;font-size:32px;margin:0 0 12px}.code{font:700 30px monospace;letter-spacing:4px;margin:16px 0}
+a.btn{display:block;text-align:center;background:#3B82F6;color:#fff;text-decoration:none;font-weight:600;padding:16px;border-radius:16px;margin:20px 0 12px}
+a.alt{color:#93C5FD}p{color:#C7D2E0}</style></head><body>
+<h1>Pair your phone</h1>
+<p>Tap the button to open Ferry with this code filled in. Then touch the fingerprint sensor.</p>
+<div class="code" id="code"></div>
+<a class="btn" id="open" href="#">Open in Ferry</a>
+<p>No Ferry app yet? <a class="alt" href="/phone/ferry.apk">Get it here</a>, install it, then scan the code again.</p>
+<script>
+const t = decodeURIComponent(location.hash.slice(1)).replace(/[^A-Za-z0-9-]/g, "");
+document.getElementById("code").textContent = t;
+const q = "base=" + encodeURIComponent(location.origin) + "&ticket=" + encodeURIComponent(t);
+document.getElementById("open").href = "intent://pair?" + q +
+  "#Intent;scheme=ferry;package=im.ferryman.phone;S.browser_fallback_url=" + encodeURIComponent(location.origin + "/phone/ferry.apk") + ";end";
+</script></body></html>"##;
 
 /// GET /phone/ferry.apk - the Ferry phone app, from `<ferry root>/fleet/phone/ferry.apk`.
 async fn phone_apk() -> Result<axum::response::Response, DashboardError> {

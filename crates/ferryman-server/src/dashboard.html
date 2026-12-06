@@ -1844,8 +1844,12 @@ async function wireDevices() {
       const out = $("#tm-pair-out");
       try {
         const t = await api("/api/auth/device/ticket", { method: "POST", headers: { "content-type": "application/json" }, body: "{}" });
-        out.innerHTML = `Type this in the Ferry app: <b style="font-size:28px;letter-spacing:4px;font-family:monospace">${esc(t.ticket)}</b>
-          <div style="color:var(--dim)">It works once, for ${Math.round(t.expires_in / 60)} minutes.</div>`;
+        // The QR is drawn by the server from modules only; it carries no text to escape.
+        out.innerHTML = `<div style="display:flex;gap:18px;align-items:center;flex-wrap:wrap">
+          <div style="background:#fff;padding:10px;border-radius:12px;line-height:0">${t.qr_svg || ""}</div>
+          <div>Point your phone's camera at the square, then tap <b>Open in Ferry</b>.<br>
+          Or type this code in the app: <b style="font-size:28px;letter-spacing:4px;font-family:monospace">${esc(t.ticket)}</b><br>
+          <span style="color:var(--dim)">Computer address: ${esc(t.base)}. The code works once, for ${Math.round(t.expires_in / 60)} minutes.</span></div></div>`;
       } catch (err) { out.textContent = String(err.message || err).slice(0, 160); }
     });
   }
