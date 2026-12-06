@@ -426,6 +426,18 @@ fn spawn_detached(binary: &Path, home: &Path) -> Result<()> {
             return Ok(());
         }
     }
+    // On Windows a child inherits every inheritable handle of this process, whatever its
+    // own stdio is set to - including the pipe our caller reads our output from. A
+    // detached Syncthing then holds that pipe open for as long as it runs, so
+    // `ferry enable --json | jq`, `$(ferry enable --json)` and an agent's shell tool
+    // never see end-of-output and hang. Std has no safe way to turn inheritance off, so
+    // ask WMI to create it: a process WMI makes inherits nothing from us and is in no
+    // job. Fall back to a plain spawn where WMI is unavailable.
+    #[cfg(windows)]
+    if let Some(pid) = spawn_via_wmi(binary, home) {
+        let _ = std::fs::write(pidfile(home), pid.to_string());
+        return Ok(());
+    }
     let attempt = |breakaway: bool| -> std::io::Result<std::process::Child> {
         let mut command = ferryman_channel::proc::command(binary);
         serve_args(&mut command, home);
@@ -462,6 +474,35 @@ fn spawn_detached(binary: &Path, home: &Path) -> Result<()> {
         .with_context(|| format!("start {}", binary.display()))?;
     let _ = std::fs::write(pidfile(home), child.id().to_string());
     Ok(())
+}
+
+/// Start `syncthing serve` through WMI (`Win32_Process.Create`) with a hidden window, and
+/// return its pid. `None` when PowerShell or WMI refuses, so the caller can fall back.
+#[cfg(windows)]
+fn spawn_via_wmi(binary: &Path, home: &Path) -> Option<u32> {
+    // The command line travels in an environment variable, so no path needs quoting
+    // for PowerShell; only for the Windows command line itself.
+    let line = format!(
+        "\"{}\" serve --home \"{}\" --no-browser --no-restart",
+        binary.display(),
+        home.display()
+    );
+    let script = "$s = New-CimInstance -ClassName Win32_ProcessStartup -ClientOnly \
+        -Property @{ShowWindow = [uint16]0}; \
+        $r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create \
+        -Arguments @{CommandLine = $env:FERRYMAN_SPAWN_LINE; ProcessStartupInformation = $s}; \
+        if ($r.ReturnValue -ne 0) { exit 1 }; $r.ProcessId";
+    let out = ferryman_channel::proc::command("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .env("FERRYMAN_SPAWN_LINE", line)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&out.stdout).trim().parse().ok()
 }
 
 /// Whether the folder a workspace reads is the folder Syncthing syncs.
