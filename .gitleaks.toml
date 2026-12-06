@@ -13,4 +13,7 @@ description = "Crypto/algorithm terminology in security docs (not secrets)"
 regexes = [
   'XChaCha20-Poly1305',
   'ephemeral/keychain',
+  # Test fixture in crates/ferryman-cli/src/mcp_agent_tests.rs (a fake key that the
+  # secret-redaction test must catch). Not a real credential.
+  'sk-abcdefghijklmnopqrstuvwxyz0123456789',
 ]
