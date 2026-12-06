@@ -352,6 +352,11 @@ pub fn perform(request: Request) -> Result<Outcome> {
     // has one too: comms/<id>-ferryman. Without it the channel landed under the checkout.
     let communications = if let Some(chosen) = &request.channel {
         chosen.clone()
+    } else if bridge_exists && let Ok(route) = ferryman_channel::load_route(&attachment) {
+        // A re-run keeps the channel the first run chose. Assuming `.ferryman/ferryman`
+        // here made a second run beside a root write a stray channel into the checkout
+        // and report `already_configured: false`.
+        route.communications
     } else if !bridge_exists && let Some(root) = ferryman_channel::ferry::find_root() {
         root.comms_home(&project)
     } else {
@@ -1416,6 +1421,15 @@ mod tests {
             "the roster is in projects/demo/comms"
         );
         assert!(dir.join(".ferryman").join("bridge.toml").is_file());
+
+        // Run again: the same channel, nothing new, no stray channel in the checkout.
+        let again = perform(request_in(&dir)).unwrap();
+        assert!(ferryman_channel::ferry::same_place(
+            &again.route.communications,
+            &home
+        ));
+        assert!(again.steps.iter().all(|s| !s.created));
+        assert!(!dir.join(".ferryman").join("ferryman").exists());
     }
 
     /// What Ash hit: on a comms/repos root a plain `ferry enable` put the channel under the
