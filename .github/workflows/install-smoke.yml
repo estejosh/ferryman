@@ -1,0 +1,17 @@
+# Nightly clean-machine install (ROADMAP M12): a stranger installs the latest release the
+# way the README says, enables a fresh project, and opens the dashboard.
+name: install-smoke
+on:
+  schedule:
+    - cron: "17 6 * * *"
+  workflow_dispatch:
+jobs:
+  smoke:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - run: bash scripts/smoke-install.sh
