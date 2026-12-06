@@ -288,11 +288,19 @@ class MainActivity : AppCompatActivity() {
     @Composable
     private fun App() {
         Surface(Modifier.fillMaxSize(), color = Navy) {
-            when (screen) {
-                Screen.Pair -> PairScreen()
-                Screen.Locked -> LockedScreen()
-                Screen.Home -> HomeScreen()
-                Screen.Dashboard -> DashboardScreen()
+            if (screen == Screen.Dashboard) {
+                DashboardScreen()
+            } else {
+                // A column of readable width on a tablet or an unfolded phone, not lines a foot long.
+                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
+                    Box(Modifier.widthIn(max = 600.dp).fillMaxSize()) {
+                        when (screen) {
+                            Screen.Pair -> PairScreen()
+                            Screen.Locked -> LockedScreen()
+                            else -> HomeScreen()
+                        }
+                    }
+                }
             }
         }
     }
