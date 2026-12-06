@@ -9750,9 +9750,11 @@ mod serverless_tests {
                 worktree.to_str().unwrap(),
             ],
         );
+        // Compare resolved paths: macOS /var vs /private/var, Windows 8.3 names.
+        let found = discover_attachment(&worktree).map(|p| p.canonicalize().unwrap());
         assert_eq!(
-            discover_attachment(&worktree),
-            Some(workspace.join(".ferryman"))
+            found,
+            Some(workspace.join(".ferryman").canonicalize().unwrap())
         );
     }
 
