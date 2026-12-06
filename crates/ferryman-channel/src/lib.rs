@@ -9750,9 +9750,12 @@ mod serverless_tests {
                 worktree.to_str().unwrap(),
             ],
         );
+        // Canonicalize both: git reports the main checkout with forward slashes and
+        // Windows 8.3 short names (RUNNER~1) can differ from the temp dir's long form.
+        let found = discover_attachment(&worktree).unwrap();
         assert_eq!(
-            discover_attachment(&worktree),
-            Some(workspace.join(".ferryman"))
+            found.canonicalize().unwrap(),
+            workspace.join(".ferryman").canonicalize().unwrap()
         );
     }
 
