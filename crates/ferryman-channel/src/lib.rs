@@ -9750,9 +9750,12 @@ mod serverless_tests {
                 worktree.to_str().unwrap(),
             ],
         );
+        // Canonicalize both sides: macOS temp dirs sit behind /var -> /private/var and
+        // Windows runners mix short (RUNNER~1) and long names.
+        let canon = |p: Option<PathBuf>| p.map(|p| p.canonicalize().unwrap());
         assert_eq!(
-            discover_attachment(&worktree),
-            Some(workspace.join(".ferryman"))
+            canon(discover_attachment(&worktree)),
+            canon(Some(workspace.join(".ferryman")))
         );
     }
 
