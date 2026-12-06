@@ -743,6 +743,177 @@ pub(crate) fn test_store(attachment: &Path) -> OperatorStore {
     OperatorStore::with_machine_dir(attachment, Some(attachment.join("machine")))
 }
 
+/// A paired device (Josh's phone): it unlocks an operator without the password.
+///
+/// Pairing happens in a signed-in session. The operator's key is sealed a second time,
+/// under a random secret that only the device holds (behind its fingerprint), so the key
+/// itself never leaves this machine and losing the device costs one `unpair`, not the
+/// password or the identity. A second, separate secret lets the device read what waits for
+/// approval, for its notifications, and nothing else.
+#[derive(Serialize, Deserialize)]
+struct DeviceRecord {
+    label: String,
+    paired_at: String,
+    /// SHA-256 of the notify secret: enough to check it, useless to forge it.
+    notify_sha256: String,
+    #[serde(flatten)]
+    sealed: OperatorRecord,
+}
+
+/// What `pair_device` hands back once. The secrets are not stored anywhere readable.
+pub struct Pairing {
+    pub id: String,
+    pub unlock: String,
+    pub notify: String,
+}
+
+/// A device paired with an operator, for listing on the dashboard.
+#[derive(Serialize)]
+pub struct Device {
+    pub id: String,
+    pub label: String,
+    pub paired_at: String,
+}
+
+/// The device secrets are 256 random bits, so a light stretch is enough.
+const DEVICE_ITERATIONS: u32 = 10_000;
+
+fn random_hex<const N: usize>() -> String {
+    let mut bytes = [0u8; N];
+    rand::Rng::fill_bytes(&mut rand::rng(), &mut bytes);
+    hex::encode(bytes)
+}
+
+fn sha256_hex(text: &str) -> String {
+    use sha2::Digest;
+    hex::encode(Sha256::digest(text.as_bytes()))
+}
+
+impl OperatorStore {
+    fn devices_dir(&self) -> PathBuf {
+        self.write_dir().join("devices")
+    }
+
+    fn device_path(&self, name: &str, id: &str) -> Option<PathBuf> {
+        let name = ferryman_channel::canonical_agent_name(name);
+        (is_safe_component(&name) && is_safe_component(id))
+            .then(|| self.devices_dir().join(format!("{name}.{id}.json")))
+    }
+
+    fn read_device(&self, name: &str, id: &str) -> Result<DeviceRecord> {
+        let path = self
+            .device_path(name, id)
+            .ok_or_else(|| anyhow::anyhow!("unknown device"))?;
+        let file = std::fs::File::open(path).map_err(|_| anyhow::anyhow!("unknown device"))?;
+        serde_json::from_reader(file).map_err(|_| anyhow::anyhow!("unknown device"))
+    }
+
+    /// Pair a device with the operator signed in as `identity`.
+    pub fn pair_device(&self, identity: &AgentIdentity, label: &str) -> Result<Pairing> {
+        let id = random_hex::<6>();
+        let unlock = random_hex::<32>();
+        let notify = random_hex::<32>();
+        let mut salt = [0u8; 16];
+        let mut nonce = [0u8; 24];
+        rand::Rng::fill_bytes(&mut rand::rng(), &mut salt);
+        rand::Rng::fill_bytes(&mut rand::rng(), &mut nonce);
+        let cipher =
+            XChaCha20Poly1305::new_from_slice(&derive_key(&unlock, &salt, DEVICE_ITERATIONS))?;
+        let sealed = cipher
+            .encrypt(&XNonce::from(nonce), identity.seed_bytes().as_ref())
+            .map_err(|_| anyhow::anyhow!("could not seal the operator key"))?;
+        let record = DeviceRecord {
+            label: label.chars().filter(|c| !c.is_control()).take(60).collect(),
+            paired_at: chrono::Utc::now().to_rfc3339(),
+            notify_sha256: sha256_hex(&notify),
+            sealed: OperatorRecord {
+                format: FORMAT.into(),
+                name: identity.name().to_string(),
+                salt_hex: hex::encode(salt),
+                nonce_hex: hex::encode(nonce),
+                iterations: DEVICE_ITERATIONS,
+                sealed_seed_hex: hex::encode(sealed),
+                public_key_hex: identity.public_key_hex(),
+            },
+        };
+        let dir = self.devices_dir();
+        std::fs::create_dir_all(&dir)?;
+        restrict_dir_to_owner(&dir)?;
+        let path = self
+            .device_path(identity.name(), &id)
+            .ok_or_else(|| anyhow::anyhow!("operator name is not path-safe"))?;
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)?;
+        serde_json::to_writer_pretty(file, &record)?;
+        ferryman_channel::restrict_to_owner(&path)?;
+        Ok(Pairing { id, unlock, notify })
+    }
+
+    /// Sign in from a paired device. Fails the same way for every wrong input.
+    pub fn login_device(&self, name: &str, id: &str, unlock: &str) -> Result<AgentIdentity> {
+        let wrong = || anyhow::anyhow!("this device is not paired, or was unpaired");
+        let record = self.read_device(name, id).map_err(|_| wrong())?;
+        let r = &record.sealed;
+        let salt = hex::decode(&r.salt_hex)?;
+        let nonce = hex::decode(&r.nonce_hex)?;
+        let nonce = XNonce::try_from(nonce.as_slice()).map_err(|_| wrong())?;
+        let cipher = XChaCha20Poly1305::new_from_slice(&derive_key(unlock, &salt, r.iterations))?;
+        let seed: [u8; 32] = cipher
+            .decrypt(&nonce, hex::decode(&r.sealed_seed_hex)?.as_ref())
+            .map_err(|_| wrong())?
+            .try_into()
+            .map_err(|_| wrong())?;
+        let identity = AgentIdentity::from_seed(&r.name, seed);
+        if identity.public_key_hex() != r.public_key_hex {
+            bail!("device record is inconsistent");
+        }
+        Ok(identity)
+    }
+
+    /// Whether `notify` is the device's read-only secret.
+    #[must_use]
+    pub fn device_may_notify(&self, name: &str, id: &str, notify: &str) -> bool {
+        self.read_device(name, id)
+            .is_ok_and(|record| record.notify_sha256 == sha256_hex(notify))
+    }
+
+    /// The devices paired with `name`.
+    #[must_use]
+    pub fn devices(&self, name: &str) -> Vec<Device> {
+        let prefix = format!("{}.", ferryman_channel::canonical_agent_name(name));
+        let mut out: Vec<Device> = std::fs::read_dir(self.devices_dir())
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|entry| {
+                let file = entry.file_name().to_string_lossy().into_owned();
+                let id = file
+                    .strip_prefix(&prefix)?
+                    .strip_suffix(".json")?
+                    .to_string();
+                let record = self.read_device(name, &id).ok()?;
+                Some(Device {
+                    id,
+                    label: record.label,
+                    paired_at: record.paired_at,
+                })
+            })
+            .collect();
+        out.sort_by(|a, b| a.paired_at.cmp(&b.paired_at));
+        out
+    }
+
+    /// Unpair a device: its secrets open nothing from now on.
+    pub fn unpair_device(&self, name: &str, id: &str) -> Result<()> {
+        let path = self
+            .device_path(name, id)
+            .ok_or_else(|| anyhow::anyhow!("unknown device"))?;
+        std::fs::remove_file(path).map_err(|_| anyhow::anyhow!("unknown device"))
+    }
+}
+
 fn derive_key(password: &str, salt: &[u8], iterations: u32) -> [u8; 32] {
     let mut key = [0u8; 32];
     pbkdf2_hmac::<Sha256>(password.as_bytes(), salt, iterations, &mut key);
@@ -752,6 +923,38 @@ fn derive_key(password: &str, salt: &[u8], iterations: u32) -> [u8; 32] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A paired phone signs in as the operator without the password, reads approvals with
+    /// its notify secret only, and opens nothing once unpaired.
+    #[test]
+    fn a_paired_device_signs_in_until_it_is_unpaired() {
+        let machine = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_on(&machine, &dir);
+        let josh = store.create("josh", "correct horse battery").unwrap();
+        let paired = store.pair_device(&josh, "Pixel").unwrap();
+        let back = store
+            .login_device("josh", &paired.id, &paired.unlock)
+            .unwrap();
+        assert_eq!(back.public_key_hex(), josh.public_key_hex());
+        assert!(
+            store
+                .login_device("josh", &paired.id, &paired.notify)
+                .is_err()
+        );
+        assert!(store.device_may_notify("josh", &paired.id, &paired.notify));
+        assert!(!store.device_may_notify("josh", &paired.id, &paired.unlock));
+        assert!(store.login_device("josh", "../x", &paired.unlock).is_err());
+        assert_eq!(store.devices("josh").len(), 1);
+        assert_eq!(store.names().unwrap(), vec!["josh".to_string()]);
+        store.unpair_device("josh", &paired.id).unwrap();
+        assert!(
+            store
+                .login_device("josh", &paired.id, &paired.unlock)
+                .is_err()
+        );
+        assert!(!store.device_may_notify("josh", &paired.id, &paired.notify));
+    }
 
     /// One person, one identity, however they capitalise their own name.
     ///

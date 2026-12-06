@@ -1,0 +1,80 @@
+package im.ferryman.phone
+
+import android.content.Context
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
+import android.util.Base64
+import java.security.KeyStore
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
+
+/**
+ * What the phone keeps. The unlock secret (it opens Josh's operator key on beastly) is
+ * encrypted by a Keystore key that only a fresh fingerprint can use; the notify secret only
+ * reads what waits for approval, so it is kept plainly for the background check.
+ */
+object Vault {
+    const val DEFAULT_BASE = "https://beastly.tailbdd0ba.ts.net:8443"
+    private const val KEY = "ferry-unlock"
+
+    private fun prefs(c: Context) = c.getSharedPreferences("ferry", Context.MODE_PRIVATE)
+
+    fun base(c: Context): String = prefs(c).getString("base", DEFAULT_BASE)!!
+    fun paired(c: Context) = prefs(c).contains("unlock_ct")
+    fun name(c: Context) = prefs(c).getString("name", "")!!
+    fun id(c: Context) = prefs(c).getString("id", "")!!
+    fun notifyHeader(c: Context): String? =
+        if (paired(c)) "${name(c)}:${id(c)}:${prefs(c).getString("notify", "")}" else null
+
+    fun seen(c: Context): Set<String> = prefs(c).getStringSet("seen", emptySet())!!
+    fun setSeen(c: Context, ids: Set<String>) = prefs(c).edit().putStringSet("seen", ids).apply()
+
+    fun forget(c: Context) {
+        prefs(c).edit().clear().apply()
+        KeyStore.getInstance("AndroidKeyStore").apply { load(null) }.deleteEntry(KEY)
+    }
+
+    private fun key(): SecretKey {
+        val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+        (ks.getKey(KEY, null) as? SecretKey)?.let { return it }
+        val gen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
+        gen.init(
+            KeyGenParameterSpec.Builder(KEY, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                .setUserAuthenticationRequired(true)
+                .setUserAuthenticationParameters(0, KeyProperties.AUTH_BIOMETRIC_STRONG)
+                .setInvalidatedByBiometricEnrollment(true)
+                .build()
+        )
+        return gen.generateKey()
+    }
+
+    /** A cipher for sealing a new pairing; the fingerprint prompt unlocks it. */
+    fun sealCipher(): Cipher = Cipher.getInstance("AES/GCM/NoPadding").apply { init(Cipher.ENCRYPT_MODE, key()) }
+
+    /** A cipher for opening the stored unlock secret; the fingerprint prompt unlocks it. */
+    fun openCipher(c: Context): Cipher {
+        val iv = Base64.decode(prefs(c).getString("unlock_iv", ""), Base64.NO_WRAP)
+        return Cipher.getInstance("AES/GCM/NoPadding").apply {
+            init(Cipher.DECRYPT_MODE, key(), GCMParameterSpec(128, iv))
+        }
+    }
+
+    /** Keep a pairing code (`ferry1:name:id:unlock:notify`) with an authenticated cipher. */
+    fun store(c: Context, code: String, cipher: Cipher) {
+        val p = code.split(":")
+        require(p.size == 5 && p[0] == "ferry1") { "not a Ferry pairing code" }
+        val ct = cipher.doFinal(p[3].toByteArray())
+        prefs(c).edit()
+            .putString("name", p[1]).putString("id", p[2]).putString("notify", p[4])
+            .putString("unlock_ct", Base64.encodeToString(ct, Base64.NO_WRAP))
+            .putString("unlock_iv", Base64.encodeToString(cipher.iv, Base64.NO_WRAP))
+            .apply()
+    }
+
+    fun unlock(c: Context, cipher: Cipher): String =
+        String(cipher.doFinal(Base64.decode(prefs(c).getString("unlock_ct", ""), Base64.NO_WRAP)))
+}

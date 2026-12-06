@@ -342,6 +342,13 @@ const PUBLIC_PATHS: &[&str] = &[
     // Ending a session must work even after it has expired, or a stale tab can never
     // clear itself. Revoking an unknown token is already a no-op.
     "/api/auth/logout",
+    // A paired phone's fingerprint sign-in and its notifications. Each carries its own
+    // gate: the device's unlock secret, or its read-only notify secret.
+    "/api/auth/device/login",
+    "/api/device/approvals",
+    // The phone app itself: it holds no secret, and a phone has no session until it is
+    // installed. The dashboard is tailnet-only, so this is too.
+    "/phone/ferry.apk",
 ];
 
 /// Require a live session for every path except [`PUBLIC_PATHS`].
@@ -382,6 +389,12 @@ pub fn router(state: DashboardState) -> Router {
         .route("/api/auth/create", post(create_operator))
         .route("/api/auth/login", post(login))
         .route("/api/auth/logout", post(logout))
+        .route("/api/auth/device/pair", post(pair_device))
+        .route("/api/auth/device/login", post(login_device))
+        .route("/api/auth/device/unpair", post(unpair_device))
+        .route("/api/auth/devices", get(list_devices))
+        .route("/api/device/approvals", get(device_approvals))
+        .route("/phone/ferry.apk", get(phone_apk))
         .route("/api/auth/whoami", get(whoami))
         .route("/api/auth/recover", post(recover_operator))
         .route("/api/auth/status", get(auth_status))
@@ -1119,6 +1132,131 @@ async fn login(
     Ok(Json(
         json!({ "token": token, "name": name, "public_key": public_key }),
     ))
+}
+
+/// POST /api/auth/device/pair - pair a phone with the signed-in operator. Returns the one
+/// pairing code the phone app takes; nothing can show it again.
+async fn pair_device(
+    State(state): State<DashboardState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, DashboardError> {
+    let current = session_identity(&state, &headers)?;
+    let label = body["label"].as_str().unwrap_or("phone");
+    let paired = state
+        .operators
+        .pair_device(&current, label)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
+    Ok(Json(json!({
+        "id": paired.id,
+        "code": format!("ferry1:{}:{}:{}:{}", current.name(), paired.id, paired.unlock, paired.notify),
+    })))
+}
+
+/// GET /api/auth/devices - the phones paired with the signed-in operator.
+async fn list_devices(
+    State(state): State<DashboardState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, DashboardError> {
+    let current = session_identity(&state, &headers)?;
+    Ok(Json(
+        json!({ "devices": state.operators.devices(current.name()) }),
+    ))
+}
+
+/// POST /api/auth/device/unpair - its fingerprint sign-in and notifications stop at once.
+async fn unpair_device(
+    State(state): State<DashboardState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, DashboardError> {
+    let current = session_identity(&state, &headers)?;
+    let id = body["id"].as_str().unwrap_or_default();
+    state
+        .operators
+        .unpair_device(current.name(), id)
+        .map_err(|e| (StatusCode::NOT_FOUND, e.to_string()))?;
+    Ok(Json(json!({ "unpaired": id })))
+}
+
+/// POST /api/auth/device/login - a paired phone signs in after its fingerprint.
+async fn login_device(
+    State(state): State<DashboardState>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, DashboardError> {
+    let name = body["name"].as_str().unwrap_or_default();
+    // Its own bucket, so a phone retrying never locks the password sign-in out.
+    if !state.login_rate.allow(&format!("device:{name}")) {
+        return Err((
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many sign-in attempts; wait a minute".to_string(),
+        ));
+    }
+    let identity = state
+        .operators
+        .login_device(
+            name,
+            body["id"].as_str().unwrap_or_default(),
+            body["unlock"].as_str().unwrap_or_default(),
+        )
+        .map_err(|e| (StatusCode::UNAUTHORIZED, e.to_string()))?;
+    let name = identity.name().to_string();
+    let token = state.sessions.insert(identity);
+    Ok(Json(json!({ "token": token, "name": name })))
+}
+
+/// GET /api/device/approvals - what waits for approval, for a paired phone's notifications.
+/// Its notify secret (header `x-ferry-device: name:id:secret`) reads this and nothing else.
+async fn device_approvals(
+    State(state): State<DashboardState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, DashboardError> {
+    let given = headers
+        .get("x-ferry-device")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    let mut parts = given.splitn(3, ':');
+    let (name, id, secret) = (
+        parts.next().unwrap_or_default(),
+        parts.next().unwrap_or_default(),
+        parts.next().unwrap_or_default(),
+    );
+    // No rate limit: the secret is 256 random bits, and a phone polls on a timer.
+    if !state.operators.device_may_notify(name, id, secret) {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            "this device is not paired".to_string(),
+        ));
+    }
+    Ok(approvals(State(state)).await)
+}
+
+/// GET /phone/ferry.apk - the Ferry phone app, from `<ferry root>/fleet/phone/ferry.apk`.
+async fn phone_apk() -> Result<axum::response::Response, DashboardError> {
+    use axum::response::IntoResponse;
+    let path = ferryman_channel::ferry::find_root()
+        .map(|root| root.path.join("fleet").join("phone").join("ferry.apk"))
+        .ok_or((StatusCode::NOT_FOUND, "no ferry root".to_string()))?;
+    let bytes = std::fs::read(&path).map_err(|_| {
+        (
+            StatusCode::NOT_FOUND,
+            "the phone app is not built yet".to_string(),
+        )
+    })?;
+    Ok((
+        [
+            (
+                axum::http::header::CONTENT_TYPE,
+                "application/vnd.android.package-archive",
+            ),
+            (
+                axum::http::header::CONTENT_DISPOSITION,
+                "attachment; filename=\"ferry.apk\"",
+            ),
+        ],
+        bytes,
+    )
+        .into_response())
 }
 
 /// POST /api/auth/logout — end this session now, regardless of its deadline.
@@ -3189,11 +3327,7 @@ async fn focus_set(
 
 /// Charon's card: spend against limits, the switch and the last wake. `may_act` is the
 /// master only, like the focus; the same files the Telegram buttons move.
-async fn charon_card(
-    state: &DashboardState,
-    headers: &HeaderMap,
-    root: &std::path::Path,
-) -> Value {
+async fn charon_card(state: &DashboardState, headers: &HeaderMap, root: &std::path::Path) -> Value {
     let status: Option<Value> = async {
         reqwest::Client::new()
             .get(ferryman_channel::charon::STATUS_URL)
@@ -3228,10 +3362,15 @@ async fn charon_get(
     headers: HeaderMap,
 ) -> Result<Json<Value>, DashboardError> {
     if state.sessions.resolve(session_token(&headers)).is_none() {
-        return Err((StatusCode::UNAUTHORIZED, "no active session; sign in again".into()));
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            "no active session; sign in again".into(),
+        ));
     }
-    let root = ferryman_channel::ferry::find_root()
-        .ok_or((StatusCode::NOT_FOUND, "no ferry root on this machine".to_string()))?;
+    let root = ferryman_channel::ferry::find_root().ok_or((
+        StatusCode::NOT_FOUND,
+        "no ferry root on this machine".to_string(),
+    ))?;
     Ok(Json(charon_card(&state, &headers, &root.path).await))
 }
 
@@ -3250,10 +3389,15 @@ async fn charon_act(
     use ferryman_channel::charon as c;
     session_identity(&state, &headers)?;
     if !charon_may_act(&state, &headers) {
-        return Err((StatusCode::FORBIDDEN, "only the master drives Charon".into()));
+        return Err((
+            StatusCode::FORBIDDEN,
+            "only the master drives Charon".into(),
+        ));
     }
-    let root = ferryman_channel::ferry::find_root()
-        .ok_or((StatusCode::NOT_FOUND, "no ferry root on this machine".to_string()))?;
+    let root = ferryman_channel::ferry::find_root().ok_or((
+        StatusCode::NOT_FOUND,
+        "no ferry root on this machine".to_string(),
+    ))?;
     let done = match body.action.as_str() {
         "stop" => c::set_stopped(&root.path, true).map(|_| ()),
         "start" => c::set_stopped(&root.path, false).map(|_| ()),
@@ -9524,6 +9668,92 @@ mod tests {
         assert!(said.contains("kit, you're head agent for"), "{said}");
         let view = get_json(&team.app, "/api/approvals", Some(&team.token)).await;
         assert!(!view.to_string().contains("head-kit"), "{view}");
+    }
+
+    /// The phone app's whole path: pair from a session, read approvals with the notify
+    /// secret, sign in with the unlock secret and answer; nothing works once unpaired.
+    #[tokio::test]
+    async fn a_paired_phone_reads_approvals_and_answers_until_unpaired() {
+        let dir = tempfile::tempdir().unwrap();
+        let team = team_with_master(dir.path()).await;
+        let live = route_with_live_roster(&team.route);
+        ferryman_channel::questions::ask(
+            &live,
+            &team.alice,
+            "phone-ask",
+            "ask",
+            "Ship it?",
+            &["Approve".to_string(), "Decline".to_string()],
+            None,
+        )
+        .unwrap();
+        let paired = post(
+            &team.app,
+            "/api/auth/device/pair",
+            r#"{"label":"Pixel"}"#,
+            Some(&team.token),
+        )
+        .await;
+        assert_eq!(paired.status(), StatusCode::OK);
+        let paired: Value =
+            serde_json::from_slice(&paired.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        let code = paired["code"].as_str().unwrap().to_string();
+        let parts: Vec<&str> = code.split(':').collect();
+        assert_eq!(parts.len(), 5, "{code}");
+        let notify = format!("{}:{}:{}", parts[1], parts[2], parts[4]);
+        let read = |header: String| {
+            let app = team.app.clone();
+            async move {
+                app.oneshot(
+                    Request::builder()
+                        .uri("/api/device/approvals")
+                        .header("x-ferry-device", header)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+            }
+        };
+        let listed = read(notify.clone()).await;
+        assert_eq!(listed.status(), StatusCode::OK);
+        let listed = listed.into_body().collect().await.unwrap().to_bytes();
+        assert!(String::from_utf8_lossy(&listed).contains("phone-ask"));
+        // The unlock secret is not a notify secret, and the notify secret opens no session.
+        let wrong = format!("{}:{}:{}", parts[1], parts[2], parts[3]);
+        assert_eq!(read(wrong).await.status(), StatusCode::UNAUTHORIZED);
+        let body = json!({ "name": parts[1], "id": parts[2], "unlock": parts[4] }).to_string();
+        let refused = post(&team.app, "/api/auth/device/login", &body, None).await;
+        assert_eq!(refused.status(), StatusCode::UNAUTHORIZED);
+
+        let body = json!({ "name": parts[1], "id": parts[2], "unlock": parts[3] }).to_string();
+        let login = post(&team.app, "/api/auth/device/login", &body, None).await;
+        assert_eq!(login.status(), StatusCode::OK);
+        let login: Value =
+            serde_json::from_slice(&login.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        let token = login["token"].as_str().unwrap();
+        let done = post(
+            &team.app,
+            "/api/questions/phone-ask/answer",
+            r#"{"answer":"Approve"}"#,
+            Some(token),
+        )
+        .await;
+        assert_eq!(done.status(), StatusCode::OK);
+
+        let unpair = json!({ "id": parts[2] }).to_string();
+        let gone = post(
+            &team.app,
+            "/api/auth/device/unpair",
+            &unpair,
+            Some(&team.token),
+        )
+        .await;
+        assert_eq!(gone.status(), StatusCode::OK);
+        assert_eq!(read(notify).await.status(), StatusCode::UNAUTHORIZED);
+        let again = post(&team.app, "/api/auth/device/login", &body, None).await;
+        assert_eq!(again.status(), StatusCode::UNAUTHORIZED);
     }
 
     #[tokio::test]

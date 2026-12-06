@@ -1822,8 +1822,31 @@ function phonePanel(dl) {
           `<button class="btn primary" data-delegate="${esc(name)}">Let ${esc(name)} act for me in every project</button>`).join("")}
           ${offered.length ? "" : `<span class="s" style="color:var(--dim)">No bridge has published its key yet; start <code>ferry telegram</code> once.</span>`}
           <span class="s" id="tm-delegate-msg" style="color:var(--dim)"></span></div>` : ""}
+        <div style="margin-top:12px"><a class="btn" href="/phone/ferry.apk">Get the Ferry phone app</a>
+          <span class="s" style="color:var(--dim)">Android. Sign in once with your password in it, then your fingerprint signs you in and approvals arrive as notifications.</span></div>
+        <div id="tm-devices" class="s" style="margin-top:8px"></div>
       </div>
     </div>`;
+}
+
+/* Phones paired through the Ferry app, each with Unpair. */
+async function wireDevices() {
+  const box = $("#tm-devices");
+  if (!box) return;
+  let list = [];
+  try { list = (await api("/api/auth/devices")).devices || []; } catch (_) { return; }
+  box.innerHTML = list.length ? `Paired phones: ${list.map((d) =>
+    `${esc(d.label)} (${esc(String(d.paired_at).slice(0, 10))}) <button class="btn" data-unpair="${esc(d.id)}">Unpair</button>`).join(" ")}` : "";
+  for (const btn of box.querySelectorAll("[data-unpair]")) {
+    btn.addEventListener("click", async () => {
+      btn.disabled = true;
+      try {
+        await api("/api/auth/device/unpair", { method: "POST", headers: { "content-type": "application/json" },
+          body: JSON.stringify({ id: btn.dataset.unpair }) });
+        await wireDevices();
+      } catch (err) { btn.textContent = String(err.message || err).slice(0, 120); }
+    });
+  }
 }
 
 pages.teammates = async () => {
@@ -2119,6 +2142,7 @@ function wireTeammates() {
       }
     });
   }
+  wireDevices();
   for (const btn of document.querySelectorAll("[data-delegate]")) {
     btn.addEventListener("click", async () => {
       btn.disabled = true;
