@@ -28,6 +28,7 @@ use crate::operators::OperatorStore;
 
 mod allowance;
 mod apps;
+mod licence;
 
 const DASHBOARD_HTML: &str = include_str!("dashboard.html");
 
@@ -446,6 +447,8 @@ pub fn router(state: DashboardState) -> Router {
         .route("/api/allowance/check", post(allowance::allowance_check))
         .route("/api/allowance/burn", post(allowance::allowance_burn))
         .route("/api/allowance/auto", post(allowance::allowance_auto))
+        .route("/api/licence", get(licence::licence_get))
+        .route("/api/licence/activate", post(licence::licence_activate))
         .route("/api/roster", get(roster))
         .route("/api/fleet", get(fleet))
         .route("/api/release", get(release))
@@ -7621,6 +7624,68 @@ mod tests {
             task.reviews[0].signature.is_some(),
             "the verdict must be signed"
         );
+    }
+
+    /// The Licence page end to end: free until a licence is activated from the form, a
+    /// bad paste is refused with words a buyer can act on, and a good one (signed by a
+    /// throwaway test licensor) shows its plan and how long updates are covered.
+    #[tokio::test]
+    async fn a_licence_is_activated_from_the_dashboard_and_shown() {
+        use ferryman_channel::entitlement::{Entitlement, use_licensor_key};
+        let dir = tempfile::tempdir().unwrap();
+        ferryman_channel::licensing::use_machine_state_dir_per_thread(dir.path().join("state"));
+        let test_licensor = ed25519_dalek::SigningKey::from_bytes(&[21u8; 32]);
+        use_licensor_key(test_licensor.verifying_key());
+        let route = Arc::new(test_route(dir.path()));
+        let dashboard_state = state(&route, false);
+        let app = router(dashboard_state.clone());
+        let token = signed_in(&app, &dashboard_state).await;
+
+        let before = get_json(&app, "/api/licence", Some(&token)).await;
+        assert_eq!(before["state"], "free", "{before}");
+        assert_eq!(before["may_activate"], true);
+
+        let refused = post(
+            &app,
+            "/api/licence/activate",
+            r#"{"licence":"nonsense"}"#,
+            Some(&token),
+        )
+        .await;
+        assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+        let text = refused.into_body().collect().await.unwrap().to_bytes();
+        assert!(String::from_utf8_lossy(&text).contains("not a Ferryman licence"));
+
+        let mut licence = Entitlement {
+            id: "dash-1".to_string(),
+            subject: "cd".repeat(32),
+            seats: Some(5),
+            computers: None,
+            mobile_devices: None,
+            issued: chrono::Utc::now(),
+            covers_builds_before: Some(chrono::Utc::now() + chrono::Duration::days(3650)),
+            note: String::new(),
+            referred_by: None,
+            signed_by: None,
+            signature: None,
+        };
+        licence.sign(&test_licensor);
+        let body =
+            serde_json::json!({ "licence": serde_json::to_string_pretty(&licence).unwrap() });
+        let done = post(
+            &app,
+            "/api/licence/activate",
+            &body.to_string(),
+            Some(&token),
+        )
+        .await;
+        assert_eq!(done.status(), StatusCode::OK);
+
+        let after = get_json(&app, "/api/licence", Some(&token)).await;
+        assert_eq!(after["state"], "licensed", "{after}");
+        assert_eq!(after["plan"], "5 seats");
+        assert_eq!(after["licence"]["computers"], "unlimited");
+        assert!(after["licence"]["updates_until"].is_string());
     }
 
     /// The engine policy from the browser: auto until the master signs one, what auto

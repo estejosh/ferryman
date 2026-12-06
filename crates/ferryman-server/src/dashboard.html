@@ -420,6 +420,7 @@ textarea.notes:focus{border-color:var(--accent-dim)}
       <button data-page="vault">Vault</button>
       <button data-page="connect">Connect an AI app <span class="pill">beta</span></button>
       <button data-page="identity">Identity</button>
+      <button data-page="licence">Licence</button>
     </div>
   </nav>
 
@@ -2645,6 +2646,78 @@ function wireApps() {
   }));
 }
 
+// Licence: what this machine is licensed for, and the Activate form (docs/BUYING.md).
+// The licence is checked here, offline; nothing is sent anywhere.
+pages.licence = async () => {
+  const d = await api("/api/licence");
+  const l = d.licence;
+  const word = { free: "Free", licensed: "Active", lapsed: "Newer build than the licence", unverified: "Not usable" };
+  const tone = { free: "", licensed: "good", lapsed: "warn", unverified: "bad" };
+  const row = (k, v) => `<div class="row"><div><div class="t">${esc(k)}</div></div><div class="r">${esc(v)}</div></div>`;
+  const c = d.counted;
+  const over = c && c.over && c.over.length
+    ? `<div class="row"><div><div class="t">Over the allowance</div><div class="m">${c.over.map(esc).join("<br>")}</div>
+       <div class="m">Nothing stops working. Buy or widen a licence when you are ready.</div></div></div>` : "";
+  const plan = l ? [
+      row("Plan", d.plan),
+      row("People (seats)", l.seats),
+      row("Computers", l.computers),
+      row("Phones and tablets", l.mobile_devices),
+      row("Updates covered", l.updates_until ? `builds released before ${l.updates_until}` : "every build, for good"),
+      row("Issued", l.issued),
+      row("Licence number", l.id),
+    ].join("") : [
+      row("Plan", "Free"),
+      row("Allows", `${d.free_tier.seats} people, ${d.free_tier.computers} computers, ${d.free_tier.mobile_devices} phones or tablets. Agents are never counted.`),
+    ].join("");
+  const renew = l && l.renew_soon
+    ? `<div class="panel"><div class="row"><div><div class="t">Renew soon</div><div class="m">Updates released after ${esc(l.updates_until)} are not covered. The builds you have keep working; renew to keep getting updates.</div></div></div></div>` : "";
+  return `
+    <div class="head"><div><h1>Licence <span class="badge ${tone[d.state] || ""}">${esc(word[d.state] || d.state)}</span></h1>
+      <p>${esc(d.describe)}.</p></div></div>
+    ${d.warning ? `<div class="panel"><div class="row"><div><div class="t">Check this</div><div class="m">${esc(d.warning)}</div></div></div></div>` : ""}
+    ${renew}
+    <div class="panel">${plan}
+      ${c ? row("Counted now", `${c.seats} people, ${c.computers} computers, ${c.mobile_devices} phones or tablets`) : ""}
+      ${over}
+      ${row("This build", d.build_date || "no date stamped")}
+    </div>
+    <h2>Your licence ID</h2>
+    <div class="panel"><div class="row"><div style="flex:1">
+      <div class="m">Give this to the seller when you buy. Your licence is issued to it.</div>
+      <div class="mono" style="word-break:break-all">${d.licence_id ? esc(d.licence_id) : "No identity on this machine yet. Create one on the Identity page first."}</div>
+    </div></div></div>
+    ${d.may_activate ? `<h2>Activate a licence</h2>
+    <div class="panel"><div class="row"><div style="flex:1">
+      <div class="m">Choose the licence file you were sent, or paste its contents. It is checked on this machine; nothing is sent anywhere.</div>
+      <input type="file" id="lic-file" accept=".ferryman-licence,.json,application/json" style="margin-top:6px">
+      <textarea id="lic-text" rows="8" placeholder='{ "id": ... }' style="width:100%;margin-top:6px" class="mono"></textarea>
+      <div class="m" id="lic-msg" role="status"></div>
+    </div><div class="r"><button class="btn primary" id="lic-activate">Activate</button></div></div></div>` : ""}`;
+};
+
+function wireLicence() {
+  const file = $("#lic-file");
+  if (file) file.addEventListener("change", async () => {
+    if (file.files[0]) $("#lic-text").value = await file.files[0].text();
+  });
+  const go = $("#lic-activate");
+  if (go) go.addEventListener("click", async () => {
+    const say = (t) => { $("#lic-msg").textContent = t; };
+    go.disabled = true;
+    try {
+      const r = await api("/api/licence/activate", { method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ licence: $("#lic-text").value }) });
+      await render();
+      const m = $("#lic-msg");
+      if (m) m.textContent = `Activated: ${r.describe}.${r.warning ? " " + r.warning : ""}`;
+    } catch (err) {
+      say(`Not activated: ${err.message}`);
+      go.disabled = false;
+    }
+  });
+}
+
 pages.engines = async () => {
   const d = await api("/api/stats");
   const rows = d.engines || d.rows || (Array.isArray(d) ? d : []);
@@ -3740,6 +3813,7 @@ async function render() {
   wireApprovals();
   wireApps();
   wireAllowance();
+  wireLicence();
 }
 
 // Approve or Decline on the home page: answers the question as the signed-in master.
