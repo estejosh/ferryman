@@ -9750,9 +9750,13 @@ mod serverless_tests {
                 worktree.to_str().unwrap(),
             ],
         );
+        // git reports the real path: /private/var for /var on macOS, the long name for an 8.3
+        // short name on Windows. Compare the workspace both ways, not the spelling.
+        let found = discover_attachment(&worktree).expect("a linked worktree finds its channel");
+        assert_eq!(found.file_name(), Some(".ferryman".as_ref()));
         assert_eq!(
-            discover_attachment(&worktree),
-            Some(workspace.join(".ferryman"))
+            found.parent().unwrap().canonicalize().unwrap(),
+            workspace.canonicalize().unwrap()
         );
     }
 
