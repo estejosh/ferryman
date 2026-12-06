@@ -1253,6 +1253,39 @@ pub fn proof_of(spec: &EngineSpec, state: &EngineState) -> Proof {
     if failed_since { Proof::Reachable } else { base }
 }
 
+/// The share of a budget or balance under which an engine moves behind its fallbacks
+/// (SYSTEMDIRECTIVES 5: an engine under 20 percent moves to its fallback, and Josh hears once).
+pub const LOW_CREDIT_SHARE: f64 = 0.2;
+
+/// Why an engine is low on credit, when it is: under 20 percent left of its daily or weekly
+/// budget, or a balance under 20 percent of what it held as the week began (top-ups count).
+#[must_use]
+pub fn low_credit(spec: &EngineSpec, state: &EngineState, now: DateTime<Utc>) -> Option<String> {
+    let low = |left: f64, of: f64| of > 0.0 && left < of * LOW_CREDIT_SHARE;
+    if let Some(cap) = spec.daily_usd
+        && low(cap - state.spent_today(now), cap)
+    {
+        return Some(format!(
+            "under 20% of its ${cap:.2} daily budget left (${:.2} spent today)",
+            state.spent_today(now)
+        ));
+    }
+    if let Some(cap) = spec.weekly_usd
+        && low(cap - state.spent_week(now), cap)
+    {
+        return Some(format!("under 20% of its ${cap:.2} weekly budget left"));
+    }
+    if state.balance_week == iso_week(now)
+        && let (Some(balance), Some(start)) = (state.balance_usd, state.week_start_balance_usd)
+        && low(balance, start)
+    {
+        return Some(format!(
+            "balance ${balance:.2} is under 20% of the ${start:.2} it held this week"
+        ));
+    }
+    None
+}
+
 /// What the ledger and the caps say about one engine at `now`.
 #[must_use]
 pub fn availability(spec: &EngineSpec, state: &EngineState, now: DateTime<Utc>) -> Availability {
@@ -1305,6 +1338,11 @@ pub fn availability(spec: &EngineSpec, state: &EngineState, now: DateTime<Utc>) 
     }
     if let Some(why) = &state.down {
         return Availability::Down(why.clone());
+    }
+    // Low on credit: still usable, but behind every engine that is fine, so the work
+    // moves to the fallback before this one runs dry.
+    if let Some(why) = low_credit(spec, state, now) {
+        return Availability::Down(format!("low on credit: {why}"));
     }
     if proved_by_cli(spec)
         && let Some(probe) = state.cli_probe.as_ref().filter(|probe| !probe.ok)
@@ -3248,6 +3286,46 @@ engine.local.tier = "chore"
         assert_eq!(
             pick(&specs, &ledger, later, Tier::Build, &[]).unwrap().name,
             "deepseek"
+        );
+    }
+
+    #[test]
+    fn an_engine_low_on_credit_goes_behind_its_fallbacks() {
+        let morning = Utc.with_ymd_and_hms(2026, 10, 30, 8, 0, 0).unwrap();
+        let mut spec = http("deepseek-flash", Tier::Judge, "https://api.deepseek.com");
+        let mut ledger = Ledger::default();
+        let read = |ledger: &mut Ledger, usd: f64, at: DateTime<Utc>| {
+            let probe = Probe {
+                funded: Some(usd > 0.0),
+                balance_usd: Some(usd),
+                ..Probe::default()
+            };
+            apply_probe(ledger, "deepseek-flash", &probe, at);
+        };
+        read(&mut ledger, 10.0, morning);
+        assert_eq!(
+            low_credit(&spec, &ledger.state("deepseek-flash"), morning),
+            None
+        );
+        // The balance falls under 20 percent of what the week began with.
+        let later = morning + chrono::Duration::hours(1);
+        read(&mut ledger, 1.5, later);
+        let state = ledger.state("deepseek-flash");
+        assert!(
+            low_credit(&spec, &state, later)
+                .unwrap()
+                .contains("balance $1.50")
+        );
+        match availability(&spec, &state, later) {
+            Availability::Down(why) => assert!(why.contains("low on credit"), "{why}"),
+            other => panic!("low on credit, got {other:?}"),
+        }
+        // A daily budget nearly spent is low too.
+        spec.daily_usd = Some(10.0);
+        assert!(
+            low_credit(&spec, &state, later)
+                .unwrap()
+                .contains("daily budget")
         );
     }
 

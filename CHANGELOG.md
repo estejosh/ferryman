@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+Engines are checked before they run dry. An engine with under 20 percent left of its daily or weekly budget, or a balance under 20 percent of what it held as the week began (top-ups count), moves behind every engine that is fine, so work goes to its fallback first; the operator gets one notice per engine (`engines::low_credit`).
+
+Disk guard: each order run gets its own scratch folder (TMPDIR, TMP and TEMP point there), deleted when the run ends. A disk holding the temp folder or the project at 85 percent sends the operator one notice; at 95 percent the worker starts nothing new and says why in its presence. Whole-disk use only: a per-user quota does not show.
+
 Hardware actions are tier 2 (q190). A worker never starts an order that flashes a board, switches USB or smart-plug power, or runs as root (keyword list in `ferryman_channel::hardware`) on an agent's word: it holds the order and puts it to the master as one tap on Needs your approval, with a dry-run line naming the order, the machine and the words that made it hardware. Approve and it runs; reject or send back and it stays held. The master's own orders are not held.
 
 An unclaimed order is looked at after 15 minutes (`stuck_after_secs` default 900, was 7200). An order addressed to a machine with no live worker is re-offered to a live worker that serves the project elsewhere, unless it is hardware; otherwise the issuer is told "No one can do this now" with the reasons. Agent configs written before this keep their `stuck_after_secs = "7200"` until edited.

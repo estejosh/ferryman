@@ -591,8 +591,20 @@ mod tests {
     #[test]
     fn an_order_for_a_dead_machine_is_reoffered_unless_it_is_hardware() {
         let (_t, route, _fang, nebra, operator) = channel();
-        issue_task(&route, &operator, "build-3", "thinkspeakeasy", "build the report");
-        issue_task(&route, &operator, "flash-1", "thinkspeakeasy", "Reflash the Heltec boards");
+        issue_task(
+            &route,
+            &operator,
+            "build-3",
+            "thinkspeakeasy",
+            "build the report",
+        );
+        issue_task(
+            &route,
+            &operator,
+            "flash-1",
+            "thinkspeakeasy",
+            "Reflash the Heltec boards",
+        );
         receipts::refresh_presence(&route, &nebra, "grouchly", "0.6.4", None, false, Utc::now())
             .unwrap();
         let tasks = list_tasks(&route).unwrap();

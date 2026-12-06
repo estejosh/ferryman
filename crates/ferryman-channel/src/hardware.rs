@@ -15,8 +15,8 @@ use crate::{AgentIdentity, Order, ProjectRoute, questions};
 
 /// Words that, as whole words, make an order hardware.
 const WORDS: &[&str] = &[
-    "flashing", "reflash", "esptool", "avrdude", "picotool", "uhubctl", "sudo", "pkexec",
-    "tuya", "heltec",
+    "flashing", "reflash", "esptool", "avrdude", "picotool", "uhubctl", "sudo", "pkexec", "tuya",
+    "heltec",
 ];
 
 /// Phrases that do.
@@ -91,7 +91,10 @@ pub fn dry_run(order: &Order) -> String {
     format!(
         "Dry run: order {} would run on {} and touch hardware ({}). Nothing runs until you approve.",
         order.id,
-        order.assigned_to.as_deref().unwrap_or("whichever worker claims it"),
+        order
+            .assigned_to
+            .as_deref()
+            .unwrap_or("whichever worker claims it"),
         matched(order).join(", ")
     )
 }
@@ -233,8 +236,15 @@ mod tests {
         assert!(ask(&route, &crane, &flash).unwrap(), "asked once");
         assert!(!ask(&route, &crane, &flash).unwrap(), "and only once");
         let question = questions::read(&route, "hw-o-1").unwrap();
-        assert!(question.text.contains("Dry run: order o-1 would run on thinkspeakeasy"));
-        assert!(hold_reason(&route, &flash).is_some(), "still held before the answer");
+        assert!(
+            question
+                .text
+                .contains("Dry run: order o-1 would run on thinkspeakeasy")
+        );
+        assert!(
+            hold_reason(&route, &flash).is_some(),
+            "still held before the answer"
+        );
 
         questions::answer(&route, "hw-o-1", "approve", "josh", &josh).unwrap();
         assert_eq!(hold_reason(&route, &flash), None, "approved, so it runs");

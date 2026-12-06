@@ -227,6 +227,48 @@ impl Decision {
 /// Memory the operating system says is available, in megabytes.
 ///
 /// `None` means it could not be determined, which is deliberately **not** treated as a
+/// Disk use, in percent, at which the operator hears once, and at which nothing new starts.
+pub const DISK_WARN_PERCENT: u8 = 85;
+pub const DISK_STOP_PERCENT: u8 = 95;
+
+/// The fullest disk among `folders`, with how full it is in percent. A folder whose disk
+/// cannot be read is skipped, for the reason memory is: no reading is no reason to wait.
+// ponytail: whole-disk use only; a per-user quota (grouchly's /tmp on 3 Dec) does not show.
+#[must_use]
+pub fn fullest_disk(folders: &[std::path::PathBuf]) -> Option<(std::path::PathBuf, u8)> {
+    folders
+        .iter()
+        .filter_map(|folder| {
+            let total = fs2::total_space(folder).ok().filter(|total| *total > 0)?;
+            let free = fs2::available_space(folder).ok()?;
+            let used = 100 - u8::try_from(free.saturating_mul(100) / total).unwrap_or(100);
+            Some((folder.clone(), used))
+        })
+        .max_by_key(|(_, used)| *used)
+}
+
+/// What a disk this full means: a warning for the operator (85 percent and up), and a
+/// reason to start nothing new (95 percent and up). Pure.
+#[must_use]
+pub fn judge_disk(folder: &std::path::Path, used: u8) -> (Option<String>, Option<String>) {
+    let where_ = folder.display();
+    if used >= DISK_STOP_PERCENT {
+        let why = format!(
+            "the disk holding {where_} is {used}% full; no new work starts until it is under {DISK_STOP_PERCENT}%"
+        );
+        (Some(why.clone()), Some(why))
+    } else if used >= DISK_WARN_PERCENT {
+        (
+            Some(format!(
+                "the disk holding {where_} is {used}% full; work stops at {DISK_STOP_PERCENT}%"
+            )),
+            None,
+        )
+    } else {
+        (None, None)
+    }
+}
+
 /// reason to wait: a machine whose memory cannot be read must still be able to work.
 /// Refusing on missing information would turn a diagnostic gap into an outage.
 #[must_use]
@@ -395,6 +437,20 @@ fn judge(min_free_mb: u64, available_mb: Option<u64>) -> Decision {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_full_disk_warns_at_85_and_stops_at_95() {
+        let tmp = std::path::Path::new("/tmp");
+        assert_eq!(super::judge_disk(tmp, 84), (None, None));
+        let (warn, stop) = super::judge_disk(tmp, 85);
+        assert!(warn.unwrap().contains("85% full"));
+        assert_eq!(stop, None);
+        let (warn, stop) = super::judge_disk(tmp, 96);
+        assert!(stop.unwrap().contains("no new work starts"));
+        assert!(warn.is_some());
+        let here = super::fullest_disk(&[std::env::temp_dir()]).expect("temp dir has a disk");
+        assert!(here.1 <= 100);
+    }
+
     use super::*;
 
     fn at(hour: u32, minute: u32) -> NaiveTime {
