@@ -13,4 +13,8 @@ description = "Crypto/algorithm terminology in security docs (not secrets)"
 regexes = [
   'XChaCha20-Poly1305',
   'ephemeral/keychain',
+  # Test fixtures that look like secrets to the generic rules; they are not secrets.
+  'sk-live-do-not-log-me',
+  'sk-super-secret-value',
+  'ghp\\u\{5f\}abcdefghijklmnopqrstuvwxyz0123456789',
 ]

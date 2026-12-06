@@ -9750,9 +9750,12 @@ mod serverless_tests {
                 worktree.to_str().unwrap(),
             ],
         );
+        // git reports the main checkout's real path, which on macOS is /private/var/... for a
+        // temp dir spelled /var/...; compare the same directory by its canonical form.
+        let found = discover_attachment(&worktree).expect("the main checkout's channel");
         assert_eq!(
-            discover_attachment(&worktree),
-            Some(workspace.join(".ferryman"))
+            found.canonicalize().unwrap(),
+            workspace.join(".ferryman").canonicalize().unwrap()
         );
     }
 
