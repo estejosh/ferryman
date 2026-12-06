@@ -16,5 +16,10 @@ regexes = [
   # Test fixtures that look like secrets to the generic rules; they are not secrets.
   'sk-live-do-not-log-me',
   'sk-super-secret-value',
+  'sk-abcdefghijklmnopqrstuvwxyz0123456789',
+  'sk-live-abcdef123',
+  'demo-token-12345',
+  'bobs-secret-pass',
+  'ghp_supersecret',
   'ghp\\u\{5f\}abcdefghijklmnopqrstuvwxyz0123456789',
 ]
