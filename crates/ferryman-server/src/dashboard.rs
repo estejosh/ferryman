@@ -26,6 +26,7 @@ use tokio::net::TcpListener;
 
 use crate::operators::OperatorStore;
 
+mod allowance;
 mod apps;
 
 const DASHBOARD_HTML: &str = include_str!("dashboard.html");
@@ -364,6 +365,10 @@ const PUBLIC_PATHS: &[&str] = &[
     // The page a scanned pairing QR opens: it only hands the code (kept after the #, which
     // never reaches a server) to the app.
     "/phone/pair",
+    // n8n's hourly leftover-allowance call (ssh forced command, curl on loopback). The
+    // script only burns when its rule says so; a request carrying Origin (any browser)
+    // still needs a session, so no web page can fire it.
+    "/api/allowance/auto",
 ];
 
 /// Require a live session for every path except [`PUBLIC_PATHS`].
@@ -434,6 +439,10 @@ pub fn router(state: DashboardState) -> Router {
         .route("/api/apps", get(apps::apps_get))
         .route("/api/apps/add", post(apps::apps_add))
         .route("/api/apps/remove", post(apps::apps_remove))
+        .route("/api/allowance", get(allowance::allowance_get))
+        .route("/api/allowance/check", post(allowance::allowance_check))
+        .route("/api/allowance/burn", post(allowance::allowance_burn))
+        .route("/api/allowance/auto", post(allowance::allowance_auto))
         .route("/api/roster", get(roster))
         .route("/api/fleet", get(fleet))
         .route("/api/release", get(release))
@@ -1350,7 +1359,11 @@ fn phone_file(name: &str) -> Result<Vec<u8>, DashboardError> {
 async fn phone_version() -> Result<axum::response::Response, DashboardError> {
     use axum::response::IntoResponse;
     let bytes = phone_file("version.json")?;
-    Ok(([(axum::http::header::CONTENT_TYPE, "application/json")], bytes).into_response())
+    Ok((
+        [(axum::http::header::CONTENT_TYPE, "application/json")],
+        bytes,
+    )
+        .into_response())
 }
 
 /// GET /phone/pair - where a scanned pairing QR lands: one button that opens the app with
@@ -9818,14 +9831,26 @@ mod tests {
         // Only a signed-in person can make a code.
         let anon = post(&team.app, "/api/auth/device/ticket", "{}", None).await;
         assert_eq!(anon.status(), StatusCode::UNAUTHORIZED);
-        let made = post(&team.app, "/api/auth/device/ticket", "{}", Some(&team.token)).await;
+        let made = post(
+            &team.app,
+            "/api/auth/device/ticket",
+            "{}",
+            Some(&team.token),
+        )
+        .await;
         assert_eq!(made.status(), StatusCode::OK);
         let made: Value =
             serde_json::from_slice(&made.into_body().collect().await.unwrap().to_bytes()).unwrap();
         let ticket = made["ticket"].as_str().unwrap().to_string();
         assert_eq!(ticket.len(), 9, "{ticket}");
 
-        let wrong = post(&team.app, "/api/auth/device/claim", r#"{"ticket":"AAAA-AAAA"}"#, None).await;
+        let wrong = post(
+            &team.app,
+            "/api/auth/device/claim",
+            r#"{"ticket":"AAAA-AAAA"}"#,
+            None,
+        )
+        .await;
         assert_eq!(wrong.status(), StatusCode::UNAUTHORIZED);
         // Typed loosely on a phone: lower case, no dash.
         let typed = ticket.replace('-', " ").to_lowercase();
@@ -9833,7 +9858,8 @@ mod tests {
         let claimed = post(&team.app, "/api/auth/device/claim", &body, None).await;
         assert_eq!(claimed.status(), StatusCode::OK);
         let claimed: Value =
-            serde_json::from_slice(&claimed.into_body().collect().await.unwrap().to_bytes()).unwrap();
+            serde_json::from_slice(&claimed.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
         let code = claimed["code"].as_str().unwrap().to_string();
         let parts: Vec<&str> = code.split(':').collect();
         assert_eq!(parts.len(), 5, "{code}");
