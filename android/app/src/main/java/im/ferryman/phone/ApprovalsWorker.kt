@@ -51,7 +51,6 @@ class ApprovalsWorker(ctx: Context, params: WorkerParameters) : Worker(ctx, para
                 PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
             )
             val who = project.replaceFirstChar { it.uppercase() }
-            val title = item.optString("title")
             // No answer buttons: approving needs the fingerprint, so a tap opens the card.
             // On the lock screen only "Ferry needs your answer" shows, never the details.
             val hidden = NotificationCompat.Builder(c, CHANNEL)
@@ -62,9 +61,9 @@ class ApprovalsWorker(ctx: Context, params: WorkerParameters) : Worker(ctx, para
             val n = NotificationCompat.Builder(c, CHANNEL)
                 .setSmallIcon(R.drawable.ic_notify)
                 .setColor(0xFF3B82F6.toInt())
+                // What is asked stays in the app (behind the fingerprint), not on a screen anyone can see.
                 .setContentTitle("$who needs your answer")
-                .setContentText(title)
-                .setStyle(NotificationCompat.BigTextStyle().bigText(title + "\n\n" + item.optString("why")))
+                .setContentText("Tap to read it in Ferry")
                 .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
                 .setPublicVersion(hidden)
                 .setContentIntent(open)
