@@ -3012,7 +3012,9 @@ pub fn start_hold(
     agent: &str,
     order: &ferryman_channel::Order,
 ) -> Option<String> {
-    ferryman_channel::interface::hold_reason(route, order)
+    // A hardware action (flashing, power, root) waits for the master's tap (q190).
+    ferryman_channel::hardware::hold_reason(route, order)
+        .or_else(|| ferryman_channel::interface::hold_reason(route, order))
         .or_else(|| {
             ferryman_channel::overlap::claim_hold(route, order)
                 .ok()
@@ -3199,6 +3201,12 @@ pub async fn work_once(
                 // or another agent already working on the same files. Declined, not
                 // claimed - holding a claim on work nobody is doing would be the lie.
                 if let Some(reason) = start_hold(route, &config.agent, &task.order) {
+                    // A hardware hold is put to the master as one tap with its dry-run line.
+                    if let Err(error) =
+                        ferryman_channel::hardware::ask(route, &identity, &task.order)
+                    {
+                        report.warn(&format!("  {id}: could not ask for the tap: {error:#}"));
+                    }
                     match ferryman_channel::hold::record(route, &identity, &id, &reason) {
                         Ok(true) => report.info(&format!("  {id}: holding off, {reason}")),
                         Ok(false) => {}
