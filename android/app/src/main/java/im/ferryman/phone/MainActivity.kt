@@ -611,7 +611,7 @@ class MainActivity : AppCompatActivity() {
                     OutlinedTextField(
                         base, { base = it.trim() }, label = { Text("Computer address") }, singleLine = true,
                         placeholder = { Text("https://...") },
-                        supportingText = { Text("Shown on your computer under the code. It starts with https://") },
+                        supportingText = { Text("Shown on your computer, under the code.") },
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, imeAction = ImeAction.Go),
                         keyboardActions = KeyboardActions(onGo = { if (!busy && ready) go() }),
                         modifier = Modifier.fillMaxWidth(),
@@ -832,7 +832,8 @@ class MainActivity : AppCompatActivity() {
                     if (shown.isNotEmpty()) item {
                         Text(
                             "Approve asks for your fingerprint (or your phone PIN). Send back asks them to change it and try again. " +
-                                "Decline says no. Every answer can be undone for 10 seconds.",
+                                "Decline says no. Every answer can be undone for 10 seconds. An orange Approve means take care: " +
+                                "it shares a secret, spends money, deletes something or reaches outside.",
                             fontSize = 15.sp, color = Body, lineHeight = 21.sp, modifier = side.padding(horizontal = 4.dp),
                         )
                     }
@@ -891,7 +892,7 @@ class MainActivity : AppCompatActivity() {
                     Column(Modifier.weight(1f)) {
                         Text("${done(a)} for ${item.who}", fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = colour)
                         val secs = kotlin.math.ceil(left.value * UNDO_MS / 1000f).toInt()
-                        Text("Sends in $secs s. Changed your mind?", fontSize = 14.sp, color = Body, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text("Sends in $secs s", fontSize = 14.sp, color = Body, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                     Spacer(Modifier.width(8.dp))
                     Button(

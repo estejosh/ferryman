@@ -68,8 +68,9 @@ class ApprovalsWorker(ctx: Context, params: WorkerParameters) : Worker(ctx, para
                 .setSmallIcon(R.drawable.ic_notify)
                 .setColor(0xFF3B82F6.toInt())
                 // What is asked stays in the app (behind the fingerprint), not on a screen anyone can see.
-                .setContentTitle("$who needs your answer")
-                .setContentText(if (risk != null) "$risk. Tap to read it in Ferry" else "Tap to read it in Ferry")
+                // Short enough for a lock screen: who, and what kind of risk, in the title.
+                .setContentTitle(if (risk != null) "$who: ${risk.lowercase()}" else "$who needs your answer")
+                .setContentText("Tap to read and answer")
                 .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
                 .setPublicVersion(hidden)
                 .setContentIntent(open)
