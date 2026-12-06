@@ -9750,9 +9750,12 @@ mod serverless_tests {
                 worktree.to_str().unwrap(),
             ],
         );
+        // Compare canonical paths: temp dirs are symlinked (/var -> /private/var on macOS)
+        // or 8.3-shortened (RUNNER~1 on Windows), and git reports the resolved form.
+        let found = discover_attachment(&worktree).map(|p| p.canonicalize().unwrap());
         assert_eq!(
-            discover_attachment(&worktree),
-            Some(workspace.join(".ferryman"))
+            found,
+            Some(workspace.join(".ferryman").canonicalize().unwrap())
         );
     }
 
