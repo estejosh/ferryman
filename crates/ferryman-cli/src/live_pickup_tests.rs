@@ -77,12 +77,13 @@ async fn a_project_another_machine_made_is_served_by_the_running_worker_on_the_n
     let beastly_worker = AgentIdentity::from_seed("beastly-worker", [12u8; 32]);
     let worker = AgentIdentity::from_seed("grouchly-worker", [22u8; 32]);
 
-    // beastly: the fleet's master made the fleet folder, admitted beastly, and a project
-    // was made there.
+    // The advertising machine is "elsewhere", not a host name: a machine never takes in its own
+    // advertisement, so a host named like the advertiser would drop the project. The fleet's
+    // master made the fleet folder, admitted that machine, and a project was made there.
     let b = Root::create(&dir.path().join("beastly").join("ferry")).unwrap();
     home::init(&b, &josh).unwrap();
     home::enrol(&b, &beastly_machine).unwrap();
-    home::admit(&b, &josh, "beastly-ferry", "beastly").unwrap();
+    home::admit(&b, &josh, "beastly-ferry", "elsewhere").unwrap();
     let channel = b.comms_home("snifrig");
     fs::create_dir_all(&channel).unwrap();
     let workspace = dir.path().join("beastly").join("snifrig");
@@ -122,10 +123,10 @@ async fn a_project_another_machine_made_is_served_by_the_running_worker_on_the_n
             master: Some("josh".into()),
         },
     )]);
-    home::publish_directory_with(&b, "beastly", &beastly_machine, &adverts).unwrap();
+    home::publish_directory_with(&b, "elsewhere", &beastly_machine, &adverts).unwrap();
     home::publish_machine(
         &b,
-        "beastly",
+        "elsewhere",
         &beastly_machine,
         &Facts {
             version: "0.6.2".into(),
@@ -177,7 +178,7 @@ async fn a_project_another_machine_made_is_served_by_the_running_worker_on_the_n
         .collect();
     assert_eq!(served, vec!["snifrig"], "said: {:?}", said.0.borrow());
     assert_eq!(locks.len(), 1);
-    assert!(said.has("snifrig arrived from beastly: filed, cloning"));
+    assert!(said.has("snifrig arrived from elsewhere: filed, cloning"));
     assert!(said.has("now serving snifrig"));
     let entry = g.read().projects.into_iter().next().unwrap();
     assert_eq!(entry.repo, Some(g.managed_clone_of("snifrig")));
