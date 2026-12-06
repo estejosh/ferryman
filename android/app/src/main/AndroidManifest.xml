@@ -8,6 +8,7 @@
         android:label="Ferry"
         android:icon="@drawable/ic_ferry"
         android:allowBackup="false"
+        android:networkSecurityConfig="@xml/network"
         android:theme="@style/Theme.AppCompat.NoActionBar">
         <activity
             android:name=".MainActivity"
