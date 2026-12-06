@@ -9433,10 +9433,10 @@ fn reconcile_manifest(
         if let Some(lane) = lane {
             lane.follow(route, false, report);
         }
-        if let Some(mut lock) = locks.remove(&route.project_id) {
-            if let Some(attachment) = entry.and_then(|entry| entry.attachment()) {
-                lock.follow_moved_checkout(&attachment, &config.agent);
-            }
+        if let Some(mut lock) = locks.remove(&route.project_id)
+            && let Some(attachment) = entry.and_then(|entry| entry.attachment())
+        {
+            lock.follow_moved_checkout(&attachment, &config.agent);
         }
         if moved {
             report.info(&format!(

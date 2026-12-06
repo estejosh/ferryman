@@ -141,7 +141,6 @@ fn running_worker_picks_up_added_and_moved_projects_on_one_pass() {
     fs::write(root.manifest_path(), b"invalid").unwrap();
     reconcile_manifest(&reevaluate, &mut fleet, &mut locks, None, &said);
     assert_eq!(fleet.served.len(), 2);
-    let mut manifest = manifest;
     manifest.projects.clear();
     fs::write(root.manifest_path(), serde_json::to_vec(&manifest).unwrap()).unwrap();
     reconcile_manifest(&reevaluate, &mut fleet, &mut locks, None, &said);
