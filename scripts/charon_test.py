@@ -37,7 +37,8 @@ def fake_ferry(*args, ch=None):
 
 ANSWERS = {}
 charon.ferry = fake_ferry
-charon.notify = lambda *a, **k: None
+notes_sent = []
+charon.notify = lambda text, *a, **k: notes_sent.append(text)
 
 
 def request(tid, text, created="2026-12-04T13:00:00Z", files=()):
@@ -56,33 +57,81 @@ assert charon.held(["claim.a.json", "release.b.json"])
 request("r1", "ask: [hone] build the thing", files=["claim.ichabod-beastly-swarm.json", "release.ichabod-beastly-swarm.json"])
 assert [i[2] for i in charon.waiting()] == ["r1"], "a released claim must not hide a request"
 d = {"kind": "ask", "order": "ask: [hone] build the thing", "code": False}
-out = charon.act({"id": "r1", "project": CH, "verdict": "route", "to": "Crane", "note": "grouchly work"}, d, [], [])
+out = charon.act({"id": "r1", "project": CH, "verdict": "route", "to": "Crane", "note": "grouchly work"}, d, [])
 assert "routed to Crane (r1-r, #1)" in out, out
 result = next(c for c in calls if c[:2] == ("channel", "submit"))
 assert "number 1 in its line" in result[result.index("--result") + 1]
 assert charon.ended(CH, "r1") and not any(i[2] == "r1" for i in charon.waiting())
 assert not any(i[2] == "r1-r" for i in charon.waiting()), "a routed order is not a request again"
 
-# A route to an agent with no queue is refused and left for the deadline, never "left" quietly.
-request("r2", "ask: [hone] deploy via Cerberus")
-out = charon.act({"id": "r2", "project": CH, "verdict": "route", "to": "Cerberus", "note": "vps"}, d, [], [])
-assert "no queue" in out and not charon.ended(CH, "r2")
+def routed(out):
+    return "routed to Ichabod" in out or "routed to Crane" in out
+
+
+# A route to Cerberus (no queue) is never a dead end: a routine deploy goes to Ichabod instead.
+request("r6", "ask: [hone] deploy via Cerberus")
+d6 = {"kind": "ask", "order": "ask: [hone] deploy via Cerberus", "code": False}
+out = charon.act({"id": "r6", "project": CH, "verdict": "route", "to": "Cerberus", "note": "vps"}, d6, [])
+assert routed(out) and charon.ended(CH, "r6"), out
 
 # Reject ends it with the reason and the fix.
 request("r3", "ask: [x] a b c")
-out = charon.act({"id": "r3", "project": CH, "verdict": "reject", "note": "too vague", "fix": "say what"}, d, [], [])
+out = charon.act({"id": "r3", "project": CH, "verdict": "reject", "note": "too vague", "fix": "say what"}, d, [])
 assert out.endswith("rejected") and charon.ended(CH, "r3")
 
 # Tap: one question for Josh; his approve routes it, with no one typing.
 request("r4", "ask: [hone] flash tester Heltec")
-out = charon.act({"id": "r4", "project": CH, "verdict": "tap", "to": "Crane", "note": "hardware"}, d, [], [])
+out = charon.act({"id": "r4", "project": CH, "verdict": "tap", "to": "Crane", "note": "hardware"}, d, [])
 assert "one tap" in out and charon.ended(CH, "r4")
 assert charon.check_taps() == []                       # pending: nothing happens
 ANSWERS["tap-r4"] = "approve"
 assert "routed to Crane" in charon.check_taps()[0]
 assert charon.taps() == {}
 
+# Replay of the four Hone items of 4 Dec as they were filed. Their recorded rejects said "Cerberus only",
+# "Ash's job only" or "superseded": a routine request is routed to Ichabod instead, the superseded one closes.
+HONE = {
+    "h1": ("ask: [hone] for Cerberus only: deploy outsider installer, join page and package to honemesh.net",
+           "Deploy to honemesh.net is Cerberus/ferryvps steward work, not Crane or Ichabod's; outside Crane and Ichabod's charter."),
+    "h2": ("ask: [hone] merge ash/outsider-join-fix-1204 into hone main",
+           "Merging into hone main is Ash's job only ('Only Ash commits to main')."),
+    "h3": ("ask: [hone] Cerberus: deploy hone main e4e28b7c to honemesh.net node and site (Josh q9, q10)",
+           "Deploy to honemesh.net node/site is Cerberus/ferryvps steward work; outside Crane and Ichabod's charter."),
+    "h4": ("ask: [hone] route site deploy to Cerberus (hone main e4e28b7c)",
+           "Superseded: h3 already addresses Cerberus directly for this exact deploy."),
+}
+for tid, (text, note) in HONE.items():
+    request(tid, text)
+    hd = {"kind": "ask", "order": text, "code": False}
+    out = charon.act({"id": tid, "project": CH, "verdict": "reject", "note": note, "fix": "file it to Cerberus"}, hd, [])
+    if tid == "h4":
+        assert out.endswith("rejected") and charon.ended(CH, tid), out
+    else:
+        assert routed(out) and charon.ended(CH, tid), out
+# The same four with the model giving no decision: none is left; each is routed or put to Josh.
+for tid, (text, note) in HONE.items():
+    request("l" + tid, text)
+    out = charon.act({"id": "l" + tid, "project": CH, "verdict": "leave", "note": "unsure"},
+                     {"kind": "ask", "order": text, "code": False}, [])
+    assert "left" not in out and (routed(out) or "one tap" in out), out
+
+# A hand-in Charon cannot decide goes to Josh as one tap and a notice, is kept in left.json, is re-raised
+# once it is 30 minutes old, and leaves the list when the item is handed in or closed.
+request("rv1", "docs: fix a link")
+out =charon.act({"id": "rv1", "project": CH, "verdict": "leave", "note": "unsure"},
+                 {"kind": "review", "order": "docs: fix a link", "code": False}, [])
+assert "put to Josh" in out and f"{CH}/rv1" in charon.left_items(), out
+left = charon.left_items()
+left[f"{CH}/rv1"]["at"] = (charon.now() - charon.dt.timedelta(minutes=31)).isoformat()
+(charon.STATE / "left.json").write_text(json.dumps(left))
+before = len(notes_sent)
+assert charon.reraise() == ["rv1: re-raised to Josh"] and len(notes_sent) == before + 1
+(TASKS / "rv1" / "review.001.json").write_text("{}")
+charon.reraise()
+assert f"{CH}/rv1" not in charon.left_items(), "a handed-in item leaves the list"
+
 # Deadlines: the clock starts at the watchdog's first run, then lead, general, and the model-free end.
+request("r2", "ask: [hone] write the board summary")
 judged = []
 charon.judge = lambda items, *a, **k: judged.append((k.get("reason") or a[4], [i[2] for i in items])) or {"done": []}
 start = charon.now()

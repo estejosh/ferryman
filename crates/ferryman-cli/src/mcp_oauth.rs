@@ -16,6 +16,9 @@ use sha2::{Digest, Sha256};
 
 /// The hosted claude.ai callback. Anything else must be a loopback address.
 pub const CLAUDE_CALLBACK: &str = "https://claude.ai/api/mcp/auth_callback";
+/// ChatGPT's fixed callback (OpenAI "Apps SDK: Authentication"), used when the server
+/// returns `iss` (RFC 9207). Its per-connection `/connector/oauth/<id>` form is not allowed.
+pub const CHATGPT_CALLBACK: &str = "https://chatgpt.com/connector_platform_oauth_redirect";
 /// Registrations kept at once (placeholder per ADR 0031).
 pub const MAX_CLIENTS: usize = 50;
 /// A registration nobody used expires after this long.
@@ -99,11 +102,11 @@ fn valid_verifier(verifier: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~'))
 }
 
-/// A redirect URI this server will ever send a code to: the hosted claude.ai callback, or
+/// A redirect URI this server will ever send a code to: the hosted claude.ai or ChatGPT callback, or
 /// a loopback address over http (Claude Code picks any port). No fragments, no userinfo.
 #[must_use]
 pub fn allowed_redirect(uri: &str) -> bool {
-    if uri == CLAUDE_CALLBACK {
+    if uri == CLAUDE_CALLBACK || uri == CHATGPT_CALLBACK {
         return true;
     }
     let Ok(url) = url::Url::parse(uri) else {
@@ -331,7 +334,7 @@ impl Store {
             return Err(oauth_error(
                 "invalid_redirect_uri",
                 format!(
-                    "{} is not allowed: only {CLAUDE_CALLBACK} and loopback addresses are",
+                    "{} is not allowed: only {CLAUDE_CALLBACK}, {CHATGPT_CALLBACK} and loopback addresses are",
                     bad.chars().take(80).collect::<String>()
                 ),
             ));
@@ -649,6 +652,11 @@ mod tests {
     #[test]
     fn redirects_are_allow_listed() {
         assert!(allowed_redirect(CLAUDE_CALLBACK));
+        assert!(allowed_redirect(CHATGPT_CALLBACK));
+        assert!(!allowed_redirect("https://chatgpt.com/connector/oauth/abc"));
+        assert!(!allowed_redirect(
+            "https://chatgpt.com/connector_platform_oauth_redirect/x"
+        ));
         assert!(allowed_redirect("http://127.0.0.1:53211/callback"));
         assert!(allowed_redirect("http://localhost:8080/cb"));
         assert!(allowed_redirect("http://[::1]:9/cb"));
@@ -816,6 +824,19 @@ mod tests {
         assert!(!consume_pairing_code(dir.path(), &code, 2));
         let late = mint_pairing_code(dir.path(), 0).unwrap();
         assert!(!consume_pairing_code(dir.path(), &late, PAIRING_SECS + 1));
+    }
+
+    #[test]
+    fn stores_in_different_dirs_share_nothing() {
+        let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let mut sa = Store::open(a.path()).unwrap();
+        let c = client(&mut sa, 0);
+        let t = tokens(&mut sa, &c, 0);
+        let code = mint_pairing_code(a.path(), 0).unwrap();
+        let sb = Store::open(b.path()).unwrap();
+        assert!(!sb.verify_access(t["access_token"].as_str().unwrap(), AUD, "claude-ai", 1));
+        assert!(!consume_pairing_code(b.path(), &code, 1));
+        assert!(consume_pairing_code(a.path(), &code, 1));
     }
 
     #[test]
