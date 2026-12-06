@@ -114,6 +114,12 @@ paths:
       responses:
         '200': {description: same shape as /api/approvals}
         '401': {description: not paired}
+  /phone/ferry.apk:
+    get:
+      summary: Download the Ferry phone app (tailnet only, holds no secret)
+      responses:
+        '200': {description: the APK}
+        '404': {description: not built yet}
   /api/auth/whoami:
     get:
       summary: Report the session's operator, or 401 when there is no live session
