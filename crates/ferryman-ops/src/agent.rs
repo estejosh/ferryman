@@ -3151,7 +3151,14 @@ pub async fn work_once(
     // orders would have to share a checkout.
     let (width, memory_cut) = crate::governor::parallel_width(
         effective_parallel(route, config),
-        crate::governor::available_memory_mb(),
+        // The swarm tests count orders that run together, so a small CI runner's free
+        // memory would cut the width underneath them and fail four of them on macOS
+        // while passing everywhere else. Tests do not read the machine's memory.
+        if cfg!(test) {
+            None
+        } else {
+            crate::governor::available_memory_mb()
+        },
     );
     if let Some(why) = memory_cut {
         report.info(&format!("  {why}"));
@@ -9370,7 +9377,7 @@ engine.coder.model = "big-coder"
     fn swarm_config(key: &str, parallel: Option<usize>, worktree: bool) -> String {
         format!(
             "{SWARM_BASE}{}{}engines = [\"slow\"]\n\
-             engine.slow.base_url = \"fake://slow:{key}:400:no changes made, nothing to change\"\n\
+             engine.slow.base_url = \"fake://slow:{key}:1500:no changes made, nothing to change\"\n\
              engine.slow.model = \"m\"\n\
              engine.slow.supports_effort = \"true\"\n",
             parallel.map_or(String::new(), |n| format!("max_parallel = \"{n}\"\n")),
@@ -9665,8 +9672,8 @@ engine.coder.model = "big-coder"
         let comms = tempfile::tempdir().unwrap();
         let config_text = format!(
             "{SWARM_BASE}max_parallel = \"3\"\nworktree = \"true\"\nengines = [\"flaky\", \"backup\"]\n\
-             engine.flaky.base_url = \"fake://slow:swarm4f:150:quota\"\nengine.flaky.model = \"m\"\n\
-             engine.backup.base_url = \"fake://slow:swarm4b:400:done\"\nengine.backup.model = \"m\"\n"
+             engine.flaky.base_url = \"fake://slow:swarm4f:500:quota\"\nengine.flaky.model = \"m\"\n\
+             engine.backup.base_url = \"fake://slow:swarm4b:1500:done\"\nengine.backup.model = \"m\"\n"
         );
         let (route, config) = swarm_channel(comms.path(), "sw4-a", &[], &config_text);
         swarm_order(&route, "sw4-b", &[]);
