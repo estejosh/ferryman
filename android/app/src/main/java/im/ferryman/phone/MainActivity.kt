@@ -765,10 +765,10 @@ class MainActivity : AppCompatActivity() {
                     item {
                         // Questions waiting: a slim band, so the first Approve is within reach.
                         val slim = shown.isNotEmpty() || offline
-                        Box(Modifier.fillMaxWidth().height(if (slim) 228.dp else 290.dp)) {
+                        Box(Modifier.fillMaxWidth().heightIn(min = if (slim) 228.dp else 290.dp)) {
                             // Sea low and ferry small, so the words sit in clear sky above them.
-                            Sea(Modifier.fillMaxSize(), horizon = if (slim) 0.76f else 0.68f, boatSize = if (slim) 0.16f else 0.2f)
-                            Column(Modifier.statusBarsPadding().padding(start = 20.dp, end = 64.dp, top = if (slim) 16.dp else 40.dp)) {
+                            Sea(Modifier.matchParentSize(), horizon = if (slim) 0.76f else 0.68f, boatSize = if (slim) 0.16f else 0.2f)
+                            Column(Modifier.statusBarsPadding().padding(start = 20.dp, end = 64.dp, top = if (slim) 16.dp else 40.dp, bottom = if (slim) 72.dp else 110.dp)) {
                                 Text(
                                     "${greeting()}, ${Vault.name(this@MainActivity).replaceFirstChar { it.uppercase() }}",
                                     fontSize = 16.sp, color = Color.White.copy(alpha = 0.85f),
@@ -780,10 +780,10 @@ class MainActivity : AppCompatActivity() {
                                         shown.size == 1 -> "1 question for you"
                                         else -> "${shown.size} questions for you"
                                     },
-                                    // One line even on a small phone, so it never runs into the ferry.
+                                    // Smaller on a narrow phone; with large text it wraps and the header grows, clear of the ferry.
                                     fontSize = if (LocalConfiguration.current.screenWidthDp < 400) 26.sp else 32.sp,
                                     fontFamily = Display, fontWeight = FontWeight.Bold, color = Color.White,
-                                    lineHeight = 36.sp, maxLines = 1, softWrap = false,
+                                    lineHeight = 36.sp,
                                 )
                                 // Always say whether the computer is actually being heard from.
                                 val at = updated?.let { DateFormat.getTimeInstance(DateFormat.SHORT).format(Date(it)) }
