@@ -36,6 +36,7 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontFamily
@@ -779,16 +780,18 @@ class MainActivity : AppCompatActivity() {
                                         shown.size == 1 -> "1 question for you"
                                         else -> "${shown.size} questions for you"
                                     },
-                                    fontSize = 32.sp, fontFamily = Display, fontWeight = FontWeight.Bold, color = Color.White,
-                                    lineHeight = 36.sp,
+                                    // One line even on a small phone, so it never runs into the ferry.
+                                    fontSize = if (LocalConfiguration.current.screenWidthDp < 400) 26.sp else 32.sp,
+                                    fontFamily = Display, fontWeight = FontWeight.Bold, color = Color.White,
+                                    lineHeight = 36.sp, maxLines = 1, softWrap = false,
                                 )
                                 // Always say whether the computer is actually being heard from.
                                 val at = updated?.let { DateFormat.getTimeInstance(DateFormat.SHORT).format(Date(it)) }
                                 Text(
                                     when {
-                                        offline && at != null -> "Offline. Last heard from your computer at $at"
+                                        offline && at != null -> "Offline. Last heard at $at"
                                         offline -> "Offline"
-                                        at != null -> "Connected to your computer, checked at $at"
+                                        at != null -> "Connected to your computer · $at"
                                         else -> "Connecting to your computer..."
                                     },
                                     fontSize = 13.sp, color = if (offline) Bad else Color.White.copy(alpha = 0.75f),
