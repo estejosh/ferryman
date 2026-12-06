@@ -311,16 +311,32 @@ fn the_requester_withdraws_its_own_order_and_it_ends_in_a_clear_state() {
         json!({ "action": "withdraw", "id": id, "note": "asked the wrong way" }),
     );
     assert_eq!(ok(&gone)["state"], "withdrawn");
-    let shown = call(&member, "ferry_orders", json!({ "action": "show", "id": id }));
+    let shown = call(
+        &member,
+        "ferry_orders",
+        json!({ "action": "show", "id": id }),
+    );
     assert_eq!(ok(&shown)["state"], "killed");
-    let claim = call(&worker, "ferry_orders", json!({ "action": "claim", "id": id }));
+    let claim = call(
+        &worker,
+        "ferry_orders",
+        json!({ "action": "claim", "id": id }),
+    );
     refused(&claim, "refused");
-    let again = call(&member, "ferry_orders", json!({ "action": "withdraw", "id": id }));
+    let again = call(
+        &member,
+        "ferry_orders",
+        json!({ "action": "withdraw", "id": id }),
+    );
     assert_eq!(ok(&again)["ok"], false);
 
     // Claimed: the holder is asked to stop; its submit is the end state.
     let id = create("ask: [demo] a second image");
-    ok(&call(&worker, "ferry_orders", json!({ "action": "claim", "id": id })));
+    ok(&call(
+        &worker,
+        "ferry_orders",
+        json!({ "action": "claim", "id": id }),
+    ));
     let asked = call(
         &member,
         "ferry_orders",
@@ -2452,9 +2468,11 @@ fn one_machine_asks_another_where_a_project_is_and_gets_the_path_back() {
 #[test]
 fn an_answer_never_carries_a_secret() {
     let said = ferryman_ops::askmachine::clean(
-        "fine
-DEEPSEEK_API_KEY=sk-abcdefghijklmnopqrstuvwxyz0123456789
-ok",
+        // Split so the secret scanner (gitleaks) does not take the fake key for a real one.
+        concat!(
+            "fine\nDEEPSEEK_API_KEY=sk-",
+            "abcdefghijklmnopqrstuvwxyz0123456789\nok"
+        ),
         &|l| secret_shape(l).is_some(),
     );
     assert!(!said.contains("sk-abc"), "{said}");

@@ -2355,7 +2355,11 @@ impl Agent {
         };
         let mut interrupt = Interrupt {
             order_id: id.to_string(),
-            action: if holder.is_none() { InterruptAction::Kill } else { InterruptAction::Steer },
+            action: if holder.is_none() {
+                InterruptAction::Kill
+            } else {
+                InterruptAction::Steer
+            },
             note: short(&note, 500),
             issued_by: self.me.clone(),
             created_at: chrono::Utc::now(),
@@ -2381,7 +2385,9 @@ impl Agent {
                 // Best effort: the steer is the record; the message only makes it prompt.
                 let _ = self.send(route, &identity, &by, &short(&note, 1500));
                 Ok(Reply::new(
-                    format!("{by} holds {id}; asked them to stop. Their submit ends it (ferry_orders show {id})"),
+                    format!(
+                        "{by} holds {id}; asked them to stop. Their submit ends it (ferry_orders show {id})"
+                    ),
                     json!({ "id": id, "state": "withdraw_requested", "holder": by, "ok": true }),
                 ))
             }
