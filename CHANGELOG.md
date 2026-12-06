@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+Engines are checked before they run dry. An engine with under 20 percent left of its daily or weekly budget, or a balance under 20 percent of what it held as the week began (top-ups count), moves behind every engine that is fine, so work goes to its fallback first; the operator gets one notice per engine (`engines::low_credit`).
+
+Disk guard: each order run gets its own scratch folder (TMPDIR, TMP and TEMP point there), deleted when the run ends. A disk holding the temp folder or the project at 85 percent sends the operator one notice; at 95 percent the worker starts nothing new and says why in its presence. Whole-disk use only: a per-user quota does not show.
+
+Hardware actions are tier 2 (q190). A worker never starts an order that flashes a board, switches USB or smart-plug power, or runs as root (keyword list in `ferryman_channel::hardware`) on an agent's word: it holds the order and puts it to the master as one tap on Needs your approval, with a dry-run line naming the order, the machine and the words that made it hardware. Approve and it runs; reject or send back and it stays held. The master's own orders are not held.
+
+An unclaimed order is looked at after 15 minutes (`stuck_after_secs` default 900, was 7200). An order addressed to a machine with no live worker is re-offered to a live worker that serves the project elsewhere, unless it is hardware; otherwise the issuer is told "No one can do this now" with the reasons. Agent configs written before this keep their `stuck_after_secs = "7200"` until edited.
+
 Every request a project files ends promptly in one state, and nobody carries it by hand. A pause stops this machine taking on new work (`claim`) and nothing else: over the MCP connector a request, a message, a progress note, a review or a question filed while paused goes into the channel and waits there (before, a paused grouchly refused every connector write, so a project's request had to be relayed by a person once the pause lifted). `ferry channel head tap --id <id> --text-file <f>` puts one action to the master as a single tap; agents' `ferry_ask_human` questions (kind `ask`) now show on the dashboard's Needs your approval with approve, reject and send back, and `ferry channel head tap --id <id>` prints the verified answer. Charon (`scripts/charon.py`, now in this repo) ends every `ask:` and `refused:` request as answered, routed to an agent with a queue (with its place in that line), rejected with the reason and the fix, or one tap for tier 2 and 3; `charon.py deadlines` (n8n, every 5 minutes) escalates a request still open after 15 minutes to the lead, after 30 to the general, and after 45 ends it without a model.
 
 A chat seat becomes a Member with one tap: `ferry seat request <alias> --project <p>` puts it on the dashboard's Needs your approval, and Approve signs the master's grant there, so the master never needs a terminal or a password prompt for it.

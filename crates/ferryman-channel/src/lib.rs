@@ -38,6 +38,7 @@ pub mod focus_suggest;
 pub mod gate;
 pub mod grades;
 pub mod handin;
+pub mod hardware;
 pub mod head;
 pub mod hold;
 pub mod interface;

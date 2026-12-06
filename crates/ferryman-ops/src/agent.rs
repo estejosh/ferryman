@@ -788,13 +788,14 @@ pause_while_active = "true"
 busy_cpu_percent = "50"
 idle_after_secs = "300"
 
-# An order nobody claims for stuck_after_secs (default 7200, two hours; urgent
+# An order nobody claims for stuck_after_secs (default 900, fifteen minutes; urgent
 # orders after a quarter of that) is diagnosed: which checks fail (addressee
 # retired or unknown, nothing serving the project on its machine, no transport
 # there, no repository, no engine), in that order. The issuer gets one message in
 # the channel, and the operator one notice. Nothing repeats until the failing
-# checks change.
-stuck_after_secs = "7200"
+# checks change. An order whose machine has no live worker is re-offered to one
+# that serves the project, unless it is a hardware action.
+stuck_after_secs = "900"
 
 # The weekly improve loop's own orders wait while you are at this machine (touched
 # within idle_after_secs), so they run while you are away. Orders you give directly
@@ -1594,6 +1595,29 @@ impl Drop for PromptFile {
     }
 }
 
+/// An order run's own scratch folder: the engine's TMPDIR, TMP and TEMP point here, and it
+/// is deleted when the run ends, so agent scratch never piles up in /tmp (3 Dec: grouchly's
+/// /tmp filled and apps stopped opening).
+struct ScratchDir(PathBuf);
+
+impl ScratchDir {
+    fn for_order(order_id: &str) -> Result<Self> {
+        let path = std::env::temp_dir().join(format!(
+            "ferryman-order-{order_id}-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_millis()
+        ));
+        std::fs::create_dir_all(&path).with_context(|| format!("create {}", path.display()))?;
+        Ok(Self(path))
+    }
+}
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 /// stdout is the result. stderr is kept because a failed run's only explanation is
 /// usually there, and discarding it turns a diagnosable problem into a silent retry.
 async fn run_agent(
@@ -1640,6 +1664,15 @@ async fn run_agent(
     // Run in the workspace (or its per-task worktree) so the agent's files land
     // in the right checkout, not wherever the loop happened to be started.
     command.current_dir(workspace);
+    // An order's scratch goes to its own folder, removed when the run ends.
+    let _scratch = heartbeat
+        .as_ref()
+        .and_then(|beat| ScratchDir::for_order(&beat.order_id).ok());
+    if let Some(scratch) = &_scratch {
+        for name in ["TMPDIR", "TMP", "TEMP"] {
+            command.env(name, &scratch.0);
+        }
+    }
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -3012,7 +3045,9 @@ pub fn start_hold(
     agent: &str,
     order: &ferryman_channel::Order,
 ) -> Option<String> {
-    ferryman_channel::interface::hold_reason(route, order)
+    // A hardware action (flashing, power, root) waits for the master's tap (q190).
+    ferryman_channel::hardware::hold_reason(route, order)
+        .or_else(|| ferryman_channel::interface::hold_reason(route, order))
         .or_else(|| {
             ferryman_channel::overlap::claim_hold(route, order)
                 .ok()
@@ -3199,6 +3234,12 @@ pub async fn work_once(
                 // or another agent already working on the same files. Declined, not
                 // claimed - holding a claim on work nobody is doing would be the lie.
                 if let Some(reason) = start_hold(route, &config.agent, &task.order) {
+                    // A hardware hold is put to the master as one tap with its dry-run line.
+                    if let Err(error) =
+                        ferryman_channel::hardware::ask(route, &identity, &task.order)
+                    {
+                        report.warn(&format!("  {id}: could not ask for the tap: {error:#}"));
+                    }
                     match ferryman_channel::hold::record(route, &identity, &id, &reason) {
                         Ok(true) => report.info(&format!("  {id}: holding off, {reason}")),
                         Ok(false) => {}
@@ -3558,6 +3599,27 @@ fn hold_off(
     if let crate::governor::Decision::Wait(reason) = crate::governor::may_claim(config) {
         return Ok(Some(reason));
     }
+    // A disk past 85 percent is said once; past 95 percent nothing new starts, and why.
+    let folders = [std::env::temp_dir(), route.workspace.clone()];
+    if let Some((folder, used)) = crate::governor::fullest_disk(&folders) {
+        let (warning, stop) = crate::governor::judge_disk(&folder, used);
+        if let (Some(text), Some(dir)) = (&warning, ferryman_channel::notices::dir()) {
+            let _ = ferryman_channel::notices::submit(
+                &dir,
+                &ferryman_channel::notices::Notice {
+                    source: "ferryman-disk".into(),
+                    subject: folder.display().to_string(),
+                    state: if stop.is_some() { "full" } else { "warn" }.into(),
+                    level: ferryman_channel::notices::Level::Act,
+                    text: text.clone(),
+                    at: chrono::Utc::now(),
+                },
+            );
+        }
+        if stop.is_some() {
+            return Ok(stop);
+        }
+    }
     // Claiming work no engine here can do would only hold it away from a machine that
     // can. Said in the presence file, so the fleet can see why.
     if let Some(why) = crate::engines::all_exhausted(
@@ -3685,6 +3747,28 @@ async fn note_engines(
         run_due_canaries(route, config, report).await;
     }
     let ledger = crate::engines::Ledger::load(&config.agent);
+    // An engine low on credit is said before it fails: one notice per engine, which the
+    // notice ledger sends once.
+    if let Some(dir) = ferryman_channel::notices::dir() {
+        for spec in crate::engines::effective_specs(&config.engines, &ledger) {
+            if let Some(why) = crate::engines::low_credit(&spec, &ledger.state(&spec.name), now) {
+                let _ = ferryman_channel::notices::submit(
+                    &dir,
+                    &ferryman_channel::notices::Notice {
+                        source: "ferryman-engines".into(),
+                        subject: format!("{} on {}", spec.name, config.agent),
+                        state: "low".into(),
+                        level: ferryman_channel::notices::Level::Act,
+                        text: format!(
+                            "Engine {} on {} is low on credit: {why}. Work moves to its fallback.",
+                            spec.name, config.agent
+                        ),
+                        at: now,
+                    },
+                );
+            }
+        }
+    }
     if let Err(error) = ferryman_channel::receipts::refresh_engines(
         route,
         identity,

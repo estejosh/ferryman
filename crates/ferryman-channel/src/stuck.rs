@@ -13,9 +13,11 @@
 //! failing checks changes: the first worker to write the record for a cause says it, and
 //! later passes (on any machine, the record is in the channel) stay quiet.
 //!
-//! One mechanical fix: an order addressed to a retired identity is re-offered to the live
-//! worker that serves the project on the same machine, when the watching identity may do that
-//! (the order's issuer or the project's master). Anything else is left with the head.
+//! One mechanical fix: an order addressed to a retired identity, or to a machine with no live
+//! worker, is re-offered to a live worker that serves the project (on the same machine when
+//! there is one), when the watching identity may do that (the order's issuer or the project's
+//! master). A hardware action stays with its machine. Anything else is answered "no one can
+//! do this" with the reasons, and left with the head.
 //!
 //! What cannot be seen from here is not counted as a failure. A repository and an engine are
 //! checked only on the machine doing the watching; for another machine they are unknown.
@@ -34,7 +36,7 @@ use crate::{
 
 /// How long an unclaimed order may wait before it is diagnosed. Overridden by the config key
 /// `stuck_after_secs`.
-pub const DEFAULT_STUCK_AFTER_SECS: i64 = 2 * 60 * 60;
+pub const DEFAULT_STUCK_AFTER_SECS: i64 = 15 * 60;
 
 /// One check, in the order they are made. Each is a fact about the channel or this machine,
 /// not a guess about why.
@@ -107,6 +109,8 @@ pub struct Facts {
     /// A live, verified worker on the addressed machine that is not revoked, preferring the
     /// addressee itself.
     pub serving_agent: Option<String>,
+    /// A live, verified worker on any machine that serves this project and is not revoked.
+    pub any_worker: Option<String>,
     /// Some verified, live presence from the addressed machine.
     pub machine_seen: bool,
     /// `None` when the machine is not this one.
@@ -176,6 +180,7 @@ pub fn facts(
         return Ok(Facts {
             known: true,
             serving_agent: workers.first().map(|p| p.agent.clone()),
+            any_worker: workers.first().map(|p| p.agent.clone()),
             machine_seen: !workers.is_empty(),
             repository: Some(here.repository),
             engine_up: here.engine_up,
@@ -216,6 +221,7 @@ pub fn facts(
         retired,
         known,
         serving_agent,
+        any_worker: workers.first().map(|p| p.agent.clone()),
         machine_seen,
         repository: here_machine.then_some(here.repository),
         engine_up: if here_machine { here.engine_up } else { None },
@@ -316,18 +322,34 @@ pub fn watch(
             _ => continue,
         }
         // The one mechanical fix: a retired addressee's order goes to the live worker serving
-        // the project on that machine, when this identity may hand it over.
+        // the project on that machine; an order for a machine nobody serves goes to any live
+        // worker that serves the project, unless it is hardware, which only its machine does.
+        // Only when this identity may hand it over.
         let mut reoffered_to = None;
-        if found.retired
-            && let Some(serving) = found.serving_agent.as_deref()
+        let target = if found.retired {
+            found.serving_agent.as_deref()
+        } else if addressee.is_some()
+            && found.serving_agent.is_none()
+            && crate::hardware::matched(&task.order).is_empty()
+        {
+            found.any_worker.as_deref()
+        } else {
+            None
+        };
+        if let Some(serving) = target
             && offer::may_offer(route, &task.order.issued_by, identity.name())
             && offer::reoffer(
                 route,
                 &order_id,
                 Some(serving),
                 &format!(
-                    "{} is retired; {serving} serves this project",
-                    addressee.clone().unwrap_or_default()
+                    "{} {}; {serving} serves this project",
+                    addressee.clone().unwrap_or_default(),
+                    if found.retired {
+                        "is retired"
+                    } else {
+                        "has no live worker"
+                    }
                 ),
                 identity,
             )
@@ -341,13 +363,13 @@ pub fn watch(
             .map(|cause| format!("- {}. {}.", cause.reason(), capitalise(cause.fix())))
             .collect();
         let text = format!(
-            "Order {order_id} has not been claimed after {} hours. Ferryman checked and found:\n{}{}",
-            age.num_hours(),
+            "Order {order_id} has not been claimed after {} minutes. Ferryman checked and found:\n{}\n{}",
+            age.num_minutes(),
             lines.join("\n"),
-            reoffered_to
-                .as_deref()
-                .map(|to| format!("\nRe-offered to {to}, which serves this project there."))
-                .unwrap_or_default()
+            reoffered_to.as_deref().map_or_else(
+                || "No one can do this now; it waits until the above is fixed.".to_string(),
+                |to| format!("Re-offered to {to}, which serves this project.")
+            )
         );
         let told_issuer = tell(route, identity, &task.order.issued_by, &text);
         reports.push(Report {
@@ -365,8 +387,8 @@ pub fn watch(
                     notices::Level::Act
                 },
                 text: format!(
-                    "Order {order_id} unclaimed {}h: {}",
-                    age.num_hours(),
+                    "Order {order_id} unclaimed {}m: {}",
+                    age.num_minutes(),
                     causes
                         .iter()
                         .map(|c| c.reason())
@@ -462,13 +484,17 @@ mod tests {
     }
 
     fn issue_three_hours_ago(route: &ProjectRoute, by: &AgentIdentity, id: &str, to: &str) {
+        issue_task(route, by, id, to, "build the report");
+    }
+
+    fn issue_task(route: &ProjectRoute, by: &AgentIdentity, id: &str, to: &str, task: &str) {
         let mut order = Order {
             id: id.into(),
             project_id: "demo".into(),
             issued_by: by.name().into(),
             assigned_to: Some(to.into()),
             created_at: Utc::now() - Duration::hours(3),
-            payload: json!({"task": "build the report"}),
+            payload: json!({ "task": task }),
             requires_review: false,
             requires_approval: false,
             depends_on: Vec::new(),
@@ -558,6 +584,46 @@ mod tests {
         assert_eq!(reports[0].reoffered_to.as_deref(), Some("nebra"));
         let after = crate::read_task(&route, "build-2").unwrap();
         assert_eq!(after.assignee(), Some("nebra"));
+    }
+
+    /// An order for a machine with no live worker goes to a live worker that serves the
+    /// project elsewhere; a hardware order stays with its machine and is answered instead.
+    #[test]
+    fn an_order_for_a_dead_machine_is_reoffered_unless_it_is_hardware() {
+        let (_t, route, _fang, nebra, operator) = channel();
+        issue_task(
+            &route,
+            &operator,
+            "build-3",
+            "thinkspeakeasy",
+            "build the report",
+        );
+        issue_task(
+            &route,
+            &operator,
+            "flash-1",
+            "thinkspeakeasy",
+            "Reflash the Heltec boards",
+        );
+        receipts::refresh_presence(&route, &nebra, "grouchly", "0.6.4", None, false, Utc::now())
+            .unwrap();
+        let tasks = list_tasks(&route).unwrap();
+        let here = Here {
+            machine: "beastly",
+            repository: true,
+            engine_up: None,
+        };
+
+        let reports = watch(&route, &operator, &here, 900, &tasks, Utc::now());
+
+        let by_id = |id: &str| reports.iter().find(|r| r.order_id == id).unwrap();
+        assert_eq!(by_id("build-3").reoffered_to.as_deref(), Some("nebra"));
+        assert_eq!(
+            crate::read_task(&route, "build-3").unwrap().assignee(),
+            Some("nebra")
+        );
+        assert_eq!(by_id("flash-1").reoffered_to, None, "hardware stays put");
+        assert!(by_id("flash-1").causes.contains(&Check::NoServingAgent));
     }
 
     #[test]
