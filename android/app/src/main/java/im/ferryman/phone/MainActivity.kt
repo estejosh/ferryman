@@ -107,6 +107,7 @@ class MainActivity : AppCompatActivity() {
     /** An answer shown as sent but held back for UNDO_MS, so a slip can be taken back. */
     private var held by mutableStateOf<Pair<Item, String>?>(null)
     private val main = Handler(Looper.getMainLooper())
+    private var lastFingerprint = 0L
     private val send = Runnable { held?.let { (item, answer) -> held = null; deliver(item, answer) } }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -229,7 +230,8 @@ class MainActivity : AppCompatActivity() {
             held = item to answer
             main.postDelayed(send, UNDO_MS)
         }
-        if (isApprove(answer)) {
+        // A fingerprint from the last 30 seconds (opening the app) counts: one touch, not two.
+        if (isApprove(answer) && System.currentTimeMillis() - lastFingerprint > 30_000) {
             fingerprint("Approve for ${item.who}?", item.title, null) { go() }
         } else {
             go()
@@ -496,7 +498,7 @@ class MainActivity : AppCompatActivity() {
                         Text(
                             "Approve asks for your fingerprint. Send back asks them to change it and try again. " +
                                 "Decline says no. Every answer can be undone for a few seconds.",
-                            fontSize = 13.sp, color = Muted, lineHeight = 18.sp, modifier = Modifier.padding(horizontal = 4.dp),
+                            fontSize = 15.sp, color = Body, lineHeight = 21.sp, modifier = Modifier.padding(horizontal = 4.dp),
                         )
                     }
                     // Below the questions: an update never pushes an answer off the screen.
@@ -700,6 +702,7 @@ class MainActivity : AppCompatActivity() {
         val prompt = BiometricPrompt(this, ContextCompat.getMainExecutor(this),
             object : BiometricPrompt.AuthenticationCallback() {
                 override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                    lastFingerprint = System.currentTimeMillis()
                     if (cipher == null) then(null) else result.cryptoObject?.cipher?.let(then)
                 }
 
