@@ -9364,13 +9364,13 @@ engine.coder.model = "big-coder"
          pause_while_active = \"false\"\nmin_free_ram_mb = \"0\"\n\
          defer_improvements_while_active = \"false\"\n";
 
-    /// One slow endpoint engine that takes 400 ms and logs every request under `key`. It
+    /// One slow endpoint engine that takes 3 s (a macOS runner takes up to a second to start each order, so 400 ms let early orders finish before later ones began) and logs every request under `key`. It
     /// owns up to changing nothing, as an endpoint engine that cannot edit files must: a
     /// confident success with no diff would be refuted and cost it its tier.
     fn swarm_config(key: &str, parallel: Option<usize>, worktree: bool) -> String {
         format!(
             "{SWARM_BASE}{}{}engines = [\"slow\"]\n\
-             engine.slow.base_url = \"fake://slow:{key}:400:no changes made, nothing to change\"\n\
+             engine.slow.base_url = \"fake://slow:{key}:3000:no changes made, nothing to change\"\n\
              engine.slow.model = \"m\"\n\
              engine.slow.supports_effort = \"true\"\n",
             parallel.map_or(String::new(), |n| format!("max_parallel = \"{n}\"\n")),
@@ -9666,7 +9666,7 @@ engine.coder.model = "big-coder"
         let config_text = format!(
             "{SWARM_BASE}max_parallel = \"3\"\nworktree = \"true\"\nengines = [\"flaky\", \"backup\"]\n\
              engine.flaky.base_url = \"fake://slow:swarm4f:150:quota\"\nengine.flaky.model = \"m\"\n\
-             engine.backup.base_url = \"fake://slow:swarm4b:400:done\"\nengine.backup.model = \"m\"\n"
+             engine.backup.base_url = \"fake://slow:swarm4b:3000:done\"\nengine.backup.model = \"m\"\n"
         );
         let (route, config) = swarm_channel(comms.path(), "sw4-a", &[], &config_text);
         swarm_order(&route, "sw4-b", &[]);
