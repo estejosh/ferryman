@@ -10,6 +10,7 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
+import androidx.activity.SystemBarStyle
 import androidx.activity.enableEdgeToEdge
 import androidx.appcompat.app.AppCompatActivity
 import androidx.biometric.BiometricManager.Authenticators.BIOMETRIC_STRONG
@@ -67,14 +68,29 @@ class MainActivity : AppCompatActivity() {
     private var pending: Triple<String, String, String>? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
-        enableEdgeToEdge()
+        // Dark app: light status and navigation icons, whatever the phone's theme.
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
+            navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
+        )
         super.onCreate(savedInstanceState)
-        if (Build.VERSION.SDK_INT >= 33) requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
         ApprovalsWorker.schedule(this)
         screen = if (Vault.paired(this)) Screen.Locked else Screen.Pair
-        handle(intent)
+        // The permission dialog would cancel a fingerprint prompt, so ask first and unlock after.
+        if (Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED
+        ) {
+            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
+        } else {
+            handle(intent)
+        }
         background { updateReady = Api.latestVersion(Vault.base(this)) > BuildConfig.VERSION_CODE }
         setContent { MaterialTheme(colorScheme = FerryColors) { App() } }
+    }
+
+    override fun onRequestPermissionsResult(code: Int, perms: Array<out String>, results: IntArray) {
+        super.onRequestPermissionsResult(code, perms, results)
+        handle(intent)
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -396,7 +412,9 @@ class MainActivity : AppCompatActivity() {
 
                 override fun onAuthenticationError(code: Int, msg: CharSequence) {
                     busy = false
-                    message = msg.toString()
+                    val cancelled = code == BiometricPrompt.ERROR_USER_CANCELED ||
+                        code == BiometricPrompt.ERROR_NEGATIVE_BUTTON || code == BiometricPrompt.ERROR_CANCELED
+                    message = if (cancelled) null else msg.toString()
                 }
             })
         prompt.authenticate(
@@ -422,6 +440,11 @@ class MainActivity : AppCompatActivity() {
                 } else {
                     message = e.message
                 }
+            }
+        } catch (e: java.io.IOException) {
+            runOnUiThread {
+                busy = false
+                message = "Can't reach your dashboard. Check this phone is connected to Tailscale, then try again."
             }
         } catch (e: Exception) {
             runOnUiThread { busy = false; message = e.message ?: e.toString() }
