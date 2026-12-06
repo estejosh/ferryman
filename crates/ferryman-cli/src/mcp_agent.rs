@@ -363,12 +363,12 @@ pub fn core_tools() -> Vec<Value> {
     let mut tools = vec![
         tool(
             "ferry_ask_human",
-            "Ask the human to decide something. You can ask, never approve. raise needs title, recommendation and reasoning; status shows one ask (id) or your recent ones.",
+            "Ask the human to decide something. You can ask, never approve. They read it on a phone and are not technical: plain words, no jargon, file names, commands or machine names. raise needs title, recommendation and reasoning; status shows one ask (id) or your recent ones.",
             &json!({"type":"object","properties":{
                 "action":{"enum":["raise","status"]},
-                "title":text("the question in one line, at most 120 characters"),
+                "title":text("the question in one plain line a non-programmer understands, at most 120 characters"),
                 "recommendation":text("what you suggest they decide, at most 300 characters"),
-                "reasoning":text("why, at most 1200 characters"),
+                "reasoning":text("plain words: what happens if they approve, and what if they say no; at most 1200 characters"),
                 "id":text("an ask id from raise, for status")},"required":["action"]}),
             &["id", "state", "note", "asks"],
         ),
