@@ -1,0 +1,4 @@
+[advisories]
+# libsqlite3-sys 0.38.2 (bundled C SQLite CVE-2026-119375). Fix is >=0.39.0, but rusqlite 0.40/0.41
+# still pin 0.38.x. Drop this entry when rusqlite ships a release on libsqlite3-sys >=0.39.
+ignore = ["RUSTSEC-2026-0459"]
