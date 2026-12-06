@@ -26,6 +26,8 @@ import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
@@ -533,6 +535,9 @@ class MainActivity : AppCompatActivity() {
         // Scanning is the way; typing the code, or the password, are the fallbacks.
         var typed by remember { mutableStateOf(incoming != null) }
         var withPassword by remember { mutableStateOf(false) }
+        // On a small phone the boxes open below the fold: focus the first so it scrolls into view.
+        val first = remember { FocusRequester() }
+        LaunchedEffect(typed, withPassword) { if (typed || withPassword) runCatching { first.requestFocus() } }
         val ready = base.isNotBlank() &&
             if (withPassword) password.isNotBlank() && name.isNotBlank() else ticket.count { it.isLetterOrDigit() } == 8
         val go = { pair(base.trim().trimEnd('/'), name, password, if (withPassword) "" else ticket) }
@@ -583,11 +588,11 @@ class MainActivity : AppCompatActivity() {
                         keyboardOptions = KeyboardOptions(
                             keyboardType = KeyboardType.Ascii, capitalization = KeyboardCapitalization.Characters, imeAction = ImeAction.Next,
                         ),
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier.fillMaxWidth().focusRequester(first),
                     )
                 }
                 if (withPassword) {
-                    OutlinedTextField(name, { name = it }, label = { Text("Your name on Ferry") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(name, { name = it }, label = { Text("Your name on Ferry") }, singleLine = true, modifier = Modifier.fillMaxWidth().focusRequester(first))
                     OutlinedTextField(
                         password, { password = it }, label = { Text("Your Ferry password") }, singleLine = true,
                         visualTransformation = if (show) VisualTransformation.None else PasswordVisualTransformation(),
