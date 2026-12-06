@@ -9750,9 +9750,11 @@ mod serverless_tests {
                 worktree.to_str().unwrap(),
             ],
         );
+        // Compare real paths: git resolves symlinks (/var -> /private/var) and 8.3 names.
+        let real = |p: PathBuf| std::fs::canonicalize(p).unwrap();
         assert_eq!(
-            discover_attachment(&worktree),
-            Some(workspace.join(".ferryman"))
+            discover_attachment(&worktree).map(real),
+            Some(real(workspace.join(".ferryman")))
         );
     }
 
