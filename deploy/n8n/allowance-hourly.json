@@ -1,0 +1,116 @@
+{
+ "name": "Ferryman: use leftover allowance (hourly)",
+ "nodes": [
+  {
+   "parameters": {
+    "rule": {
+     "interval": [
+      {
+       "field": "hours",
+       "hoursInterval": 1
+      }
+     ]
+    }
+   },
+   "id": "allowanceAuto-t",
+   "name": "Every hour",
+   "type": "n8n-nodes-base.scheduleTrigger",
+   "typeVersion": 1.2,
+   "position": [
+    0,
+    0
+   ]
+  },
+  {
+   "parameters": {
+    "command": "ssh -i /home/node/.n8n/ssh/allowance_auto -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=/home/node/.n8n/ssh/known_hosts -o ConnectTimeout=15 oshha@beastly allowance"
+   },
+   "id": "allowanceAuto-0",
+   "name": "POST /api/allowance/auto on beastly",
+   "type": "n8n-nodes-base.executeCommand",
+   "typeVersion": 1,
+   "position": [
+    260,
+    0
+   ],
+   "continueOnFail": true
+  },
+  {
+   "parameters": {
+    "jsCode": "// beastly's forced command for this key: curl -s -m 120 -X POST -w \"\\nHTTP %{http_code}\" http://127.0.0.1:7878/api/allowance/auto\nconst r = $input.first().json;\nconst out = String(r.stdout || '');\nconst err = String(r.error || r.stderr || '');\nconst m = out.match(/\\nHTTP (\\d{3})\\s*$/);\nconst code = m ? Number(m[1]) : 0;\nconst body = m ? out.slice(0, m.index) : out;\nlet j = {};\ntry { j = JSON.parse(body); } catch (e) {}\nif (code >= 200 && code < 300) {\n  const started = j.started === true || j.burner_started === true || (Array.isArray(j.started) && j.started.length > 0);\n  if (!started) return [];\n  return [{ json: { text: String(j.message || j.summary || 'Leftover allowance: started the burner.') } }];\n}\nconsole.log('allowance auto failed', code, (body || err).slice(0, 300));\n// Not set up yet (route not deployed, key not authorized on beastly): log only.\nif (code === 404 || /Permission denied \\(publickey/.test(err)) return [];\nconst s = $getWorkflowStaticData('global');\nif (Date.now() - (s.lastAlert || 0) < 6 * 3600e3) return [];\ns.lastAlert = Date.now();\nreturn [{ json: { text: 'Leftover-allowance check on beastly failed (' + (code ? 'HTTP ' + code : 'no answer') + '). Next alert in 6h at most.' } }];\n"
+   },
+   "id": "allowanceAuto-1",
+   "name": "Started or failed?",
+   "type": "n8n-nodes-base.code",
+   "typeVersion": 2,
+   "position": [
+    520,
+    0
+   ]
+  },
+  {
+   "parameters": {
+    "resource": "message",
+    "operation": "sendMessage",
+    "chatId": "1661574179",
+    "text": "={{ $json.text }}",
+    "additionalFields": {
+     "appendAttribution": false
+    }
+   },
+   "id": "allowanceAuto-2",
+   "name": "Tell Josh (Iris)",
+   "type": "n8n-nodes-base.telegram",
+   "typeVersion": 1.2,
+   "position": [
+    780,
+    0
+   ],
+   "credentials": {
+    "telegramApi": {
+     "id": "irisTelegram01",
+     "name": "Iris Telegram Bot"
+    }
+   }
+  }
+ ],
+ "connections": {
+  "Every hour": {
+   "main": [
+    [
+     {
+      "node": "POST /api/allowance/auto on beastly",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  },
+  "POST /api/allowance/auto on beastly": {
+   "main": [
+    [
+     {
+      "node": "Started or failed?",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  },
+  "Started or failed?": {
+   "main": [
+    [
+     {
+      "node": "Tell Josh (Iris)",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  }
+ },
+ "settings": {
+  "executionOrder": "v1",
+  "saveDataSuccessExecution": "none"
+ }
+}
