@@ -788,13 +788,14 @@ pause_while_active = "true"
 busy_cpu_percent = "50"
 idle_after_secs = "300"
 
-# An order nobody claims for stuck_after_secs (default 7200, two hours; urgent
+# An order nobody claims for stuck_after_secs (default 900, fifteen minutes; urgent
 # orders after a quarter of that) is diagnosed: which checks fail (addressee
 # retired or unknown, nothing serving the project on its machine, no transport
 # there, no repository, no engine), in that order. The issuer gets one message in
 # the channel, and the operator one notice. Nothing repeats until the failing
-# checks change.
-stuck_after_secs = "7200"
+# checks change. An order whose machine has no live worker is re-offered to one
+# that serves the project, unless it is a hardware action.
+stuck_after_secs = "900"
 
 # The weekly improve loop's own orders wait while you are at this machine (touched
 # within idle_after_secs), so they run while you are away. Orders you give directly
