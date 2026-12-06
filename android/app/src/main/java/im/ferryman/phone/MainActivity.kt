@@ -17,6 +17,7 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.appcompat.app.AppCompatActivity
 import androidx.biometric.BiometricManager.Authenticators.BIOMETRIC_STRONG
+import androidx.biometric.BiometricManager.Authenticators.DEVICE_CREDENTIAL
 import androidx.biometric.BiometricPrompt
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.LinearEasing
@@ -87,10 +88,33 @@ import javax.crypto.Cipher
 data class Item(val project: String, val id: String, val title: String, val why: String, val options: List<String>) {
     val key get() = "$project/$id"
     val who get() = project.replaceFirstChar { it.uppercase() }
+
+    /** Helpers write "Recommendation: ... Why: ..."; split it so each part gets its own label. */
+    private val parts get() = Regex("""^Recommendation:\s*(.*?)\s*Why:\s*(.*)$""", RegexOption.DOT_MATCHES_ALL).find(why.trim())
+    val suggest get() = parts?.groupValues?.get(1)
+    val reason get() = parts?.groupValues?.get(2) ?: why
+    val risk get() = riskOf("$title $why")
+}
+
+/** What approving could cost, in plain words, so a risky question never looks like a harmless one. */
+data class Risk(val label: String, val colour: Color)
+
+// ponytail: keyword guess from the question's words; a risk field on ferry_ask_human when helpers set it reliably.
+fun riskOf(text: String): Risk? {
+    val t = text.lowercase()
+    fun has(vararg w: String) = w.any { Regex("""\b$it""").containsMatchIn(t) }
+    return when {
+        has("delete", "remove", "wipe", "erase", "drop") -> Risk("Deletes something", Color(0xFFF87171))
+        has("token", "password", "secret", "api key", "credential", "private key") -> Risk("Shares a secret", Color(0xFFFBBF24))
+        has("pay", "spend", "cost", "purchase", "subscription", "buy") || t.contains("$") -> Risk("Costs money", Color(0xFFFBBF24))
+        has("email", "post", "publish", "tweet", "public") -> Risk("Reaches outside", Color(0xFFFBBF24))
+        has("merge", "deploy", "release", "production", "restart") -> Risk("Changes what is running", Color(0xFF60A5FA))
+        else -> null
+    }
 }
 
 /** An answer Josh gave on this phone, kept for "Recent answers". */
-data class Past(val who: String, val title: String, val answer: String, val at: Long)
+data class Past(val who: String, val title: String, val answer: String, val at: Long, val why: String = "")
 
 sealed interface Screen {
     data object Pair : Screen
@@ -268,7 +292,7 @@ class MainActivity : AppCompatActivity() {
         }
         // A fingerprint from the last 30 seconds (opening the app) counts: one touch, not two.
         if (isApprove(answer) && System.currentTimeMillis() - lastFingerprint > 30_000) {
-            fingerprint("Approve for ${item.who}?", item.title, null) { go() }
+            fingerprint("Approve for ${item.who}?", item.risk?.let { "${it.label}: ${item.title}" } ?: item.title, null) { go() }
         } else {
             go()
         }
@@ -284,7 +308,7 @@ class MainActivity : AppCompatActivity() {
         background {
             Api.answer(Vault.base(this), t, item.project, item.id, answer)
             runOnUiThread {
-                history = (listOf(Past(item.who, item.title, answer, System.currentTimeMillis())) + history).take(20)
+                history = (listOf(Past(item.who, item.title, answer, System.currentTimeMillis(), item.why)) + history).take(20)
                 saveHistory(history)
                 items = items.filter { it.key != item.key }
                 refresh()
@@ -501,7 +525,7 @@ class MainActivity : AppCompatActivity() {
                     color = Color.White, textAlign = TextAlign.Center,
                 )
                 Spacer(Modifier.height(8.dp))
-                Text("Touch the fingerprint sensor to come aboard.", color = Body, fontSize = 16.sp, textAlign = TextAlign.Center)
+                Text(if (Vault.pinAllowed(this@MainActivity)) "Touch the fingerprint sensor to come aboard. Your phone PIN works too." else "Touch the fingerprint sensor to come aboard.", color = Body, fontSize = 16.sp, textAlign = TextAlign.Center)
                 Spacer(Modifier.height(4.dp))
                 Text("Nothing shows until your fingerprint opens it.", color = Muted, fontSize = 14.sp, textAlign = TextAlign.Center)
                 Spacer(Modifier.height(28.dp))
@@ -612,7 +636,7 @@ class MainActivity : AppCompatActivity() {
                     items(shown, key = { it.key }) { Box(side.animateItem()) { ApprovalCard(it) } }
                     if (shown.isNotEmpty()) item {
                         Text(
-                            "Approve asks for your fingerprint. Send back asks them to change it and try again. " +
+                            "Approve asks for your fingerprint (or your phone PIN). Send back asks them to change it and try again. " +
                                 "Decline says no. Every answer can be undone for 10 seconds.",
                             fontSize = 15.sp, color = Body, lineHeight = 21.sp, modifier = side.padding(horizontal = 4.dp),
                         )
@@ -693,7 +717,12 @@ class MainActivity : AppCompatActivity() {
 
     @Composable
     private fun PastRow(p: Past) {
-        Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 2.dp), verticalAlignment = Alignment.Top) {
+        var open by remember { mutableStateOf(false) }
+        Row(
+            Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).clickable { open = !open }
+                .padding(horizontal = 4.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.Top,
+        ) {
             Box(Modifier.padding(top = 6.dp).size(8.dp).clip(CircleShape).background(tint(p.who)))
             Spacer(Modifier.width(12.dp))
             Column(Modifier.weight(1f)) {
@@ -708,8 +737,37 @@ class MainActivity : AppCompatActivity() {
                         fontSize = 13.sp, color = Muted,
                     )
                 }
-                Text(p.title, fontSize = 14.sp, color = Muted, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                Text(
+                    p.title, fontSize = 14.sp, color = if (open) Color.White else Muted,
+                    maxLines = if (open) Int.MAX_VALUE else 2, overflow = TextOverflow.Ellipsis,
+                )
+                if (open) {
+                    if (p.why.isNotBlank()) Text(p.why, fontSize = 14.sp, color = Body, lineHeight = 20.sp, modifier = Modifier.padding(top = 4.dp))
+                    Text(
+                        "Answered ${DateFormat.getDateTimeInstance(DateFormat.LONG, DateFormat.SHORT).format(Date(p.at))} on this phone.",
+                        fontSize = 13.sp, color = Muted, modifier = Modifier.padding(top = 4.dp),
+                    )
+                }
             }
+        }
+    }
+
+    @Composable
+    private fun RiskChip(risk: Risk) {
+        Surface(color = risk.colour.copy(alpha = 0.16f), shape = RoundedCornerShape(50)) {
+            Row(Modifier.padding(horizontal = 12.dp, vertical = 5.dp), verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Filled.Warning, null, tint = risk.colour, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(6.dp))
+                Text(risk.label, color = risk.colour, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+            }
+        }
+    }
+
+    @Composable
+    private fun Labelled(label: String?, text: String, colour: Color) {
+        Column {
+            label?.let { Text(it.uppercase(), fontSize = 12.sp, letterSpacing = 1.sp, fontWeight = FontWeight.Bold, color = Muted) }
+            Text(text, fontSize = 16.sp, color = colour, lineHeight = 23.sp)
         }
     }
 
@@ -748,10 +806,10 @@ class MainActivity : AppCompatActivity() {
                         Text("${item.who} asks", fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = colour)
                     }
                     Text(item.title, fontSize = 21.sp, fontFamily = Display, fontWeight = FontWeight.Bold, color = Color.White, lineHeight = 27.sp)
-                    if (item.why.isNotBlank()) {
-                        // Always whole: nobody should approve a sentence that stops half-way.
-                        Text(item.why, fontSize = 16.sp, color = Body, lineHeight = 23.sp)
-                    }
+                    item.risk?.let { RiskChip(it) }
+                    // Always whole: nobody should approve a sentence that stops half-way.
+                    item.suggest?.let { Labelled("They suggest", it, Color.White) }
+                    if (item.reason.isNotBlank()) Labelled(if (item.suggest != null) "Why" else null, item.reason, Body)
                     val (yes, rest) = item.options.partition { isApprove(it) }
                     Spacer(Modifier.height(4.dp))
                     yes.forEach {
@@ -833,10 +891,14 @@ class MainActivity : AppCompatActivity() {
                     if (!cancelled) error = msg.toString()
                 }
             })
+        val pin = cipher == null || Vault.pinAllowed(this)
         val info = BiometricPrompt.PromptInfo.Builder()
             .setTitle(title).apply { subtitle?.let { setSubtitle(it) } }
-            .setAllowedAuthenticators(BIOMETRIC_STRONG)
-            .setNegativeButtonText("Cancel")
+            .apply {
+                // The phone's own PIN works when a finger isn't read.
+                if (pin) setAllowedAuthenticators(BIOMETRIC_STRONG or DEVICE_CREDENTIAL)
+                else setAllowedAuthenticators(BIOMETRIC_STRONG).setNegativeButtonText("Cancel")
+            }
             .build()
         if (cipher == null) prompt.authenticate(info) else prompt.authenticate(info, BiometricPrompt.CryptoObject(cipher))
     }
@@ -844,14 +906,14 @@ class MainActivity : AppCompatActivity() {
     private fun loadHistory(): List<Past> = try {
         val a = JSONArray(getSharedPreferences("ferry", MODE_PRIVATE).getString("history", "[]"))
         (0 until a.length()).map { a.getJSONObject(it) }
-            .map { Past(it.getString("who"), it.getString("title"), it.getString("answer"), it.getLong("at")) }
+            .map { Past(it.getString("who"), it.getString("title"), it.getString("answer"), it.getLong("at"), it.optString("why")) }
     } catch (e: Exception) {
         emptyList()
     }
 
     private fun saveHistory(h: List<Past>) {
         val a = JSONArray()
-        h.forEach { a.put(JSONObject().put("who", it.who).put("title", it.title).put("answer", it.answer).put("at", it.at)) }
+        h.forEach { a.put(JSONObject().put("who", it.who).put("title", it.title).put("answer", it.answer).put("at", it.at).put("why", it.why)) }
         getSharedPreferences("ferry", MODE_PRIVATE).edit().putString("history", a.toString()).apply()
     }
 

@@ -29,6 +29,9 @@ object Vault {
     fun notifyHeader(c: Context): String? =
         if (paired(c)) "${name(c)}:${id(c)}:${prefs(c).getString("notify", "")}" else null
 
+    /** Pairings made since the PIN fallback have a key the phone's PIN also opens. */
+    fun pinAllowed(c: Context) = prefs(c).getBoolean("pin_ok", false)
+
     fun seen(c: Context): Set<String> = prefs(c).getStringSet("seen", emptySet())!!
     fun setSeen(c: Context, ids: Set<String>) = prefs(c).edit().putStringSet("seen", ids).apply()
 
@@ -47,7 +50,7 @@ object Vault {
                 .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
                 .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
                 .setUserAuthenticationRequired(true)
-                .setUserAuthenticationParameters(0, KeyProperties.AUTH_BIOMETRIC_STRONG)
+                .setUserAuthenticationParameters(0, KeyProperties.AUTH_BIOMETRIC_STRONG or KeyProperties.AUTH_DEVICE_CREDENTIAL)
                 .setInvalidatedByBiometricEnrollment(true)
                 .build()
         )
@@ -74,6 +77,7 @@ object Vault {
             .putString("name", p[1]).putString("id", p[2]).putString("notify", p[4])
             .putString("unlock_ct", Base64.encodeToString(ct, Base64.NO_WRAP))
             .putString("unlock_iv", Base64.encodeToString(cipher.iv, Base64.NO_WRAP))
+            .putBoolean("pin_ok", true)
             .apply()
     }
 
