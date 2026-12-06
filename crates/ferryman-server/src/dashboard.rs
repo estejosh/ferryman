@@ -49,7 +49,14 @@ pub struct DashboardState {
     /// consumed by the first successful creation. See [`create_operator`] for why this
     /// exists rather than nothing, and why it is a token rather than a flag.
     bootstrap: Arc<Mutex<Option<String>>>,
+    /// Short pairing codes shown on this computer, each good once for [`TICKET_LIFE`], so a
+    /// phone pairs without the password ever being typed on it.
+    tickets: Arc<Mutex<HashMap<String, (Arc<AgentIdentity>, Instant)>>>,
 }
+
+const TICKET_LIFE: Duration = Duration::from_secs(600);
+/// No 0/O, 1/I/L: a code read off a screen and typed on a phone.
+const TICKET_ALPHABET: &[u8] = b"ABCDEFGHJKMNPQRSTUVWXYZ23456789";
 
 impl DashboardState {
     pub fn new(
@@ -74,6 +81,7 @@ impl DashboardState {
             login_rate: RateLimiter::new(5, Duration::from_secs(60)),
             create_rate: RateLimiter::new(10, Duration::from_secs(3600)),
             bootstrap: Arc::new(Mutex::new(bootstrap)),
+            tickets: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -346,6 +354,9 @@ const PUBLIC_PATHS: &[&str] = &[
     // gate: the device's unlock secret, or its read-only notify secret.
     "/api/auth/device/login",
     "/api/device/approvals",
+    // A phone trading a pairing code from this computer: the code is its gate, good once
+    // and for ten minutes, and the attempts share one rate limit.
+    "/api/auth/device/claim",
     // The phone app itself: it holds no secret, and a phone has no session until it is
     // installed. The dashboard is tailnet-only, so this is too.
     "/phone/ferry.apk",
@@ -392,6 +403,8 @@ pub fn router(state: DashboardState) -> Router {
         .route("/api/auth/logout", post(logout))
         .route("/api/auth/device/pair", post(pair_device))
         .route("/api/auth/device/login", post(login_device))
+        .route("/api/auth/device/ticket", post(pair_ticket))
+        .route("/api/auth/device/claim", post(claim_ticket))
         .route("/api/auth/device/unpair", post(unpair_device))
         .route("/api/auth/devices", get(list_devices))
         .route("/api/device/approvals", get(device_approvals))
@@ -1152,6 +1165,70 @@ async fn pair_device(
     Ok(Json(json!({
         "id": paired.id,
         "code": format!("ferry1:{}:{}:{}:{}", current.name(), paired.id, paired.unlock, paired.notify),
+    })))
+}
+
+/// POST /api/auth/device/ticket - a short code to type into the phone app instead of the
+/// password. Good once, for ten minutes.
+async fn pair_ticket(
+    State(state): State<DashboardState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, DashboardError> {
+    let current = session_identity(&state, &headers)?;
+    let mut bytes = [0u8; 8];
+    rand::Rng::fill_bytes(&mut rand::rng(), &mut bytes);
+    let code: String = bytes
+        .iter()
+        .map(|b| TICKET_ALPHABET[usize::from(*b) % TICKET_ALPHABET.len()] as char)
+        .collect();
+    let mut tickets = state.tickets.lock().unwrap();
+    tickets.retain(|_, (_, at)| at.elapsed() < TICKET_LIFE);
+    tickets.insert(code.clone(), (current, Instant::now()));
+    Ok(Json(json!({
+        "ticket": format!("{}-{}", &code[..4], &code[4..]),
+        "expires_in": TICKET_LIFE.as_secs(),
+    })))
+}
+
+/// POST /api/auth/device/claim - the phone trades a code from [`pair_ticket`] for its
+/// pairing, exactly as if it had signed in with the password and paired.
+async fn claim_ticket(
+    State(state): State<DashboardState>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, DashboardError> {
+    // One bucket for every claim: guessing codes is slow whoever asks.
+    if !state.login_rate.allow("device-claim") {
+        return Err((
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many tries; wait a minute".to_string(),
+        ));
+    }
+    let code: String = body["ticket"]
+        .as_str()
+        .unwrap_or_default()
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|c| c.to_ascii_uppercase())
+        .collect();
+    let found = {
+        let mut tickets = state.tickets.lock().unwrap();
+        tickets.retain(|_, (_, at)| at.elapsed() < TICKET_LIFE);
+        tickets.remove(&code)
+    };
+    let Some((identity, _)) = found else {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            "that code didn't work; make a new one on your computer".to_string(),
+        ));
+    };
+    let label = body["label"].as_str().unwrap_or("phone");
+    let paired = state
+        .operators
+        .pair_device(&identity, label)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
+    Ok(Json(json!({
+        "id": paired.id,
+        "code": format!("ferry1:{}:{}:{}:{}", identity.name(), paired.id, paired.unlock, paired.notify),
     })))
 }
 
@@ -9685,6 +9762,40 @@ mod tests {
 
     /// The phone app's whole path: pair from a session, read approvals with the notify
     /// secret, sign in with the unlock secret and answer; nothing works once unpaired.
+    #[tokio::test]
+    async fn a_pairing_code_pairs_a_phone_once_without_the_password() {
+        let dir = tempfile::tempdir().unwrap();
+        let team = team_with_master(dir.path()).await;
+        // Only a signed-in person can make a code.
+        let anon = post(&team.app, "/api/auth/device/ticket", "{}", None).await;
+        assert_eq!(anon.status(), StatusCode::UNAUTHORIZED);
+        let made = post(&team.app, "/api/auth/device/ticket", "{}", Some(&team.token)).await;
+        assert_eq!(made.status(), StatusCode::OK);
+        let made: Value =
+            serde_json::from_slice(&made.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        let ticket = made["ticket"].as_str().unwrap().to_string();
+        assert_eq!(ticket.len(), 9, "{ticket}");
+
+        let wrong = post(&team.app, "/api/auth/device/claim", r#"{"ticket":"AAAA-AAAA"}"#, None).await;
+        assert_eq!(wrong.status(), StatusCode::UNAUTHORIZED);
+        // Typed loosely on a phone: lower case, no dash.
+        let typed = ticket.replace('-', " ").to_lowercase();
+        let body = json!({ "ticket": typed, "label": "Pixel" }).to_string();
+        let claimed = post(&team.app, "/api/auth/device/claim", &body, None).await;
+        assert_eq!(claimed.status(), StatusCode::OK);
+        let claimed: Value =
+            serde_json::from_slice(&claimed.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        let code = claimed["code"].as_str().unwrap().to_string();
+        let parts: Vec<&str> = code.split(':').collect();
+        assert_eq!(parts.len(), 5, "{code}");
+        let login = json!({ "name": parts[1], "id": parts[2], "unlock": parts[3] }).to_string();
+        let login = post(&team.app, "/api/auth/device/login", &login, None).await;
+        assert_eq!(login.status(), StatusCode::OK);
+        // Good once.
+        let again = post(&team.app, "/api/auth/device/claim", &body, None).await;
+        assert_eq!(again.status(), StatusCode::UNAUTHORIZED);
+    }
+
     #[tokio::test]
     async fn a_paired_phone_reads_approvals_and_answers_until_unpaired() {
         let dir = tempfile::tempdir().unwrap();

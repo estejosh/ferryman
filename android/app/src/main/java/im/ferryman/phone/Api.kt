@@ -45,6 +45,10 @@ object Api {
     fun pair(base: String, token: String, label: String): String =
         call("$base/api/auth/device/pair", JSONObject().put("label", label), session(token)).getString("code")
 
+    /** Trade a pairing code shown on the computer for this phone's pairing code. */
+    fun claim(base: String, ticket: String, label: String): String =
+        call("$base/api/auth/device/claim", JSONObject().put("ticket", ticket).put("label", label), emptyMap()).getString("code")
+
     /** Fingerprint sign-in with the unlock secret; returns a session token. */
     fun login(base: String, name: String, id: String, unlock: String): String =
         call(

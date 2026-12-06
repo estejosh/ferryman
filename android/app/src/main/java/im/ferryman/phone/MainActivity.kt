@@ -69,6 +69,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
@@ -218,16 +219,28 @@ class MainActivity : AppCompatActivity() {
 
     // ---------- actions ----------
 
-    private fun pair(base: String, name: String, password: String) {
+    /** Pair with a code from the computer (no password here), or with the name and password. */
+    private fun pair(base: String, name: String, password: String, ticket: String = "") {
         busy = true
         error = null
         background {
-            val session = try {
-                Api.passwordLogin(base, name.trim(), password)
-            } catch (e: Api.SignedOut) {
-                throw RuntimeException("That name or password didn't work. Check them and try again.")
+            val label = "${Build.MANUFACTURER} ${Build.MODEL}"
+            val code = if (ticket.isNotBlank()) {
+                try {
+                    Api.claim(base, ticket, label)
+                } catch (e: Api.SignedOut) {
+                    throw RuntimeException("That code didn't work. Codes work once, for 10 minutes: make a new one on your computer.")
+                }
+            } else {
+                val s = try {
+                    Api.passwordLogin(base, name.trim(), password)
+                } catch (e: Api.SignedOut) {
+                    throw RuntimeException("That name or password didn't work. Check them and try again.")
+                }
+                Api.pair(base, s, label)
             }
-            val code = Api.pair(base, session, "${Build.MANUFACTURER} ${Build.MODEL}")
+            val p = code.split(":")
+            val session = Api.login(base, p[1], p[2], p[3])
             runOnUiThread {
                 fingerprint("Last step: your fingerprint", "From now on your fingerprint opens Ferry", Vault.sealCipher()) { cipher ->
                     Vault.setBase(this, base)
@@ -451,6 +464,10 @@ class MainActivity : AppCompatActivity() {
         var password by remember { mutableStateOf("") }
         var show by remember { mutableStateOf(false) }
         var advanced by remember { mutableStateOf(false) }
+        var ticket by remember { mutableStateOf("") }
+        var withPassword by remember { mutableStateOf(false) }
+        val ready = if (withPassword) password.isNotBlank() && name.isNotBlank() else ticket.count { it.isLetterOrDigit() } == 8
+        val go = { pair(base.trim().trimEnd('/'), name, password, if (withPassword) "" else ticket) }
         Column(Modifier.fillMaxSize().imePadding().verticalScroll(rememberScrollState())) {
             Sea(Modifier.fillMaxWidth().height(230.dp))
             Column(
@@ -459,19 +476,36 @@ class MainActivity : AppCompatActivity() {
             ) {
                 Text("Welcome aboard", fontSize = 36.sp, fontFamily = Display, fontWeight = FontWeight.Bold, color = Color.White)
                 Text(
-                    "Ferry carries your AI helpers' questions to your pocket, so you can answer from anywhere. " +
-                        "Sign in once with the name and password from your Ferry computer; after that, your fingerprint opens it.",
+                    "Ferry carries your AI helpers' questions to your pocket, so you can answer from anywhere.",
                     fontSize = 17.sp, color = Body, lineHeight = 24.sp,
                 )
-                OutlinedTextField(name, { name = it }, label = { Text("Your name") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                OutlinedTextField(
+                if (!withPassword) {
+                    Text(
+                        "On your Ferry computer, open Teammates and press \"Pair a phone with a code\". Type the code here.",
+                        fontSize = 16.sp, color = Body, lineHeight = 23.sp,
+                    )
+                    OutlinedTextField(
+                        ticket, { ticket = it.uppercase().take(9) }, label = { Text("Code from your computer") }, singleLine = true,
+                        placeholder = { Text("ABCD-2345") },
+                        textStyle = LocalTextStyle.current.copy(fontSize = 22.sp, letterSpacing = 3.sp, fontFamily = FontFamily.Monospace),
+                        keyboardOptions = KeyboardOptions(
+                            keyboardType = KeyboardType.Ascii, capitalization = KeyboardCapitalization.Characters, imeAction = ImeAction.Go,
+                        ),
+                        keyboardActions = KeyboardActions(onGo = { if (!busy && ready) go() }),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Text(
+                        "No code? Sign in with your password instead", color = Accent, fontSize = 14.sp,
+                        modifier = Modifier.clickable { withPassword = true }.padding(vertical = 4.dp),
+                    )
+                }
+                if (withPassword) OutlinedTextField(name, { name = it }, label = { Text("Your name") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                if (withPassword) OutlinedTextField(
                     password, { password = it }, label = { Text("Your Ferry password") }, singleLine = true,
                     visualTransformation = if (show) VisualTransformation.None else PasswordVisualTransformation(),
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Go),
                     // The keyboard hides the button on small phones, so its Go key sets up too.
-                    keyboardActions = KeyboardActions(onGo = {
-                        if (!busy && password.isNotBlank() && name.isNotBlank()) pair(base.trim().trimEnd('/'), name, password)
-                    }),
+                    keyboardActions = KeyboardActions(onGo = { if (!busy && ready) go() }),
                     trailingIcon = { TextButton(onClick = { show = !show }) { Text(if (show) "Hide" else "Show") } },
                     modifier = Modifier.fillMaxWidth(),
                 )
@@ -489,8 +523,8 @@ class MainActivity : AppCompatActivity() {
                 }
                 error?.let { ErrorBox(it) }
                 Button(
-                    onClick = { pair(base.trim().trimEnd('/'), name, password) },
-                    enabled = !busy && password.isNotBlank() && name.isNotBlank(),
+                    onClick = { go() },
+                    enabled = !busy && ready,
                     modifier = Modifier.fillMaxWidth().height(58.dp),
                     shape = RoundedCornerShape(16.dp),
                 ) {
@@ -503,7 +537,8 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
                 Text(
-                    "Next, your phone asks for your fingerprint. Your password is not kept on this phone.",
+                    if (withPassword) "Next, your phone asks for your fingerprint. Your password is not kept on this phone."
+                    else "Next, your phone asks for your fingerprint. That's all: no password on this phone.",
                     fontSize = 14.sp, color = Muted,
                 )
             }
