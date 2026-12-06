@@ -3151,7 +3151,13 @@ pub async fn work_once(
     // orders would have to share a checkout.
     let (width, memory_cut) = crate::governor::parallel_width(
         effective_parallel(route, config),
-        crate::governor::available_memory_mb(),
+        // The swarm tests assert on how many run together; a CI runner's free RAM (macOS
+        // reports only free pages) must not shrink the batch under them.
+        if cfg!(test) {
+            None
+        } else {
+            crate::governor::available_memory_mb()
+        },
     );
     if let Some(why) = memory_cut {
         report.info(&format!("  {why}"));
