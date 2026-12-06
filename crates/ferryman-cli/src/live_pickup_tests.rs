@@ -158,6 +158,7 @@ async fn a_project_another_machine_made_is_served_by_the_running_worker_on_the_n
         root: g.clone(),
         home: home_dir.clone(),
         config: config.clone(),
+        machine: Some("grouchly".into()),
     };
     let mut told = told_at_startup(&reevaluate, &fleet);
     let mut locks = Vec::new();
@@ -218,6 +219,7 @@ fn a_project_that_appears_after_the_worker_started_and_is_not_open_yet_is_named_
         root: root.clone(),
         home: home_dir,
         config,
+        machine: ferryman_ops::identity::machine_name().ok(),
     };
     let mut told = told_at_startup(&reevaluate, &fleet);
     assert!(told.is_empty());

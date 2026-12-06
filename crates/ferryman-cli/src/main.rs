@@ -8712,6 +8712,9 @@ struct Reevaluate {
     root: ferryman_channel::ferry::Root,
     home: std::path::PathBuf,
     config: agent::AgentConfig,
+    /// This machine's name. Read from the hostname in production; tests pin it, because
+    /// a test that depends on the host it runs on passes on one machine and fails on another.
+    machine: Option<String>,
 }
 
 async fn run_fleet(
@@ -9221,10 +9224,11 @@ impl Propagation {
             reevaluate.config.agent.clone(),
         );
         let state = std::mem::take(&mut self.state);
+        let machine_name = reevaluate.machine.clone();
         let done = tokio::task::spawn_blocking(move || {
             let mut state = state;
             let mut events = Vec::new();
-            let Ok(machine) = ferryman_ops::identity::machine_name() else {
+            let Some(machine) = machine_name else {
                 return (state, events);
             };
             let Ok(Some(worker)) = ferryman_channel::AgentIdentity::load_existing(&agent, &home)
@@ -9599,6 +9603,7 @@ async fn agent_command(command: Agent) -> Result<()> {
                 root: root.clone(),
                 home: home.attachment.clone(),
                 config: config.clone(),
+                machine: ferryman_ops::identity::machine_name().ok(),
             };
             run_fleet(
                 fleet,
