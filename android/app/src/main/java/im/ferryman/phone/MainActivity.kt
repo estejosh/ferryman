@@ -495,7 +495,7 @@ class MainActivity : AppCompatActivity() {
                 Modifier.navigationBarsPadding().padding(start = 24.dp, end = 24.dp, bottom = 24.dp),
                 verticalArrangement = Arrangement.spacedBy(16.dp),
             ) {
-                Text("Welcome aboard", fontSize = 36.sp, fontFamily = Display, fontWeight = FontWeight.Bold, color = Color.White)
+                Text("Welcome aboard", fontSize = 36.sp, lineHeight = 42.sp, fontFamily = Display, fontWeight = FontWeight.Bold, color = Color.White)
                 Text(
                     "Ferry carries your AI helpers' questions to your pocket, so you can answer from anywhere.",
                     fontSize = 17.sp, color = Body, lineHeight = 24.sp,
@@ -580,7 +580,7 @@ class MainActivity : AppCompatActivity() {
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
                 Text(
-                    "Welcome back, $who", fontSize = 32.sp, fontFamily = Display, fontWeight = FontWeight.Bold,
+                    "Welcome back, $who", fontSize = 32.sp, lineHeight = 38.sp, fontFamily = Display, fontWeight = FontWeight.Bold,
                     color = Color.White, textAlign = TextAlign.Center,
                 )
                 Spacer(Modifier.height(8.dp))
