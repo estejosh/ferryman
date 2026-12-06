@@ -56,6 +56,15 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Send
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.ShoppingCart
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.core.app.NotificationManagerCompat
+import com.google.mlkit.vision.barcode.common.Barcode
+import com.google.mlkit.vision.codescanner.GmsBarcodeScannerOptions
+import com.google.mlkit.vision.codescanner.GmsBarcodeScanning
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Refresh
@@ -98,18 +107,18 @@ data class Item(val project: String, val id: String, val title: String, val why:
 }
 
 /** What approving could cost, in plain words, so a risky question never looks like a harmless one. */
-data class Risk(val label: String, val colour: Color)
+data class Risk(val label: String, val colour: Color, val icon: ImageVector, val strong: Boolean = true)
 
 // ponytail: keyword guess from the question's words; a risk field on ferry_ask_human when helpers set it reliably.
 fun riskOf(text: String): Risk? {
     val t = text.lowercase()
     fun has(vararg w: String) = w.any { Regex("""\b$it""").containsMatchIn(t) }
     return when {
-        has("delete", "remove", "wipe", "erase", "drop") -> Risk("Deletes something", Color(0xFFF87171))
-        has("token", "password", "secret", "api key", "login", "credential", "private key") -> Risk("Shares a secret", Color(0xFFFBBF24))
-        has("pay", "spend", "cost", "purchase", "subscription", "buy") || t.contains("$") -> Risk("Costs money", Color(0xFFFBBF24))
-        has("email", "post", "publish", "tweet", "public") -> Risk("Reaches outside", Color(0xFFFBBF24))
-        has("merge", "deploy", "release", "production", "restart") -> Risk("Changes what is running", Color(0xFF60A5FA))
+        has("delete", "remove", "wipe", "erase", "drop") -> Risk("Deletes something", Color(0xFFF87171), Icons.Filled.Delete)
+        has("token", "password", "secret", "api key", "login", "credential", "private key") -> Risk("Shares a secret", Color(0xFFFBBF24), Icons.Filled.Lock)
+        has("pay", "spend", "cost", "purchase", "subscription", "buy") || t.contains("$") -> Risk("Costs money", Color(0xFFFBBF24), Icons.Filled.ShoppingCart)
+        has("email", "post", "publish", "tweet", "public") -> Risk("Reaches outside", Color(0xFFFBBF24), Icons.Filled.Send)
+        has("merge", "deploy", "release", "production", "restart") -> Risk("Changes what is running", Color(0xFF60A5FA), Icons.Filled.Settings, strong = false)
         else -> null
     }
 }
@@ -129,7 +138,7 @@ private val Panel = Color(0xFF15202E)
 private val Accent = Color(0xFF3B82F6)
 private val Good = Color(0xFF22C55E)
 private val Muted = Color(0xFF94A3B8)
-private val Body = Color(0xFFC7D2E0)
+private val Body = Color(0xFFD5DEEA)
 private val Bad = Color(0xFFFCA5A5)
 
 private val FerryColors = darkColorScheme(
@@ -151,6 +160,7 @@ private fun greeting() = when (Calendar.getInstance().get(Calendar.HOUR_OF_DAY))
 }
 
 private const val UNDO_MS = 10000L
+private const val TAILSCALE = "com.tailscale.ipn"
 private const val NO_INTERNET = "Your phone has no internet. Check Wi-Fi or mobile data, then try again."
 
 class MainActivity : AppCompatActivity() {
@@ -169,6 +179,13 @@ class MainActivity : AppCompatActivity() {
     private var held by mutableStateOf<Pair<Item, String>?>(null)
     private val main = Handler(Looper.getMainLooper())
     private var lastFingerprint = 0L
+    private var notifOn by mutableStateOf(true)
+
+    override fun onResume() {
+        super.onResume()
+        // Re-checked each time: the person may have just turned them on in Settings.
+        notifOn = NotificationManagerCompat.from(this).areNotificationsEnabled()
+    }
     private val send = Runnable { held?.let { (item, answer) -> held = null; deliver(item, answer) } }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -209,12 +226,40 @@ class MainActivity : AppCompatActivity() {
         if (data.scheme != "ferry" || data.host != "pair" || Vault.paired(this)) return false
         val base = data.getQueryParameter("base")?.trimEnd('/') ?: return false
         val ticket = data.getQueryParameter("ticket") ?: return false
+        return pairWith(base, ticket)
+    }
+
+    private fun pairWith(base: String, ticket: String): Boolean {
         if (!base.startsWith("https://") && !base.startsWith("http://10.0.2.2")) return false
         Vault.setBase(this, base)
         incoming = ticket
         screen = Screen.Pair
         pair(base, "", "", ticket)
         return true
+    }
+
+    /** The phone's camera reads the square on the computer: https://<computer>/phone/pair#CODE. */
+    private fun scan() {
+        error = null
+        val options = GmsBarcodeScannerOptions.Builder().setBarcodeFormats(Barcode.FORMAT_QR_CODE).build()
+        GmsBarcodeScanning.getClient(this, options).startScan()
+            .addOnSuccessListener { code ->
+                val link = Uri.parse(code.rawValue ?: "")
+                val ticket = link.fragment
+                val ok = link.path == "/phone/pair" && !ticket.isNullOrBlank() &&
+                    pairWith("${link.scheme}://${link.encodedAuthority}", ticket)
+                if (!ok) error = "That square isn't a Ferry code. On your computer, press \"Pair a phone with a code\" and scan the square it shows."
+            }
+            .addOnFailureListener {
+                error = "The camera couldn't start. Tap \"Can't scan? Type the code instead\"."
+            }
+    }
+
+    private fun getTailscale() {
+        val store = Intent(Intent.ACTION_VIEW, Uri.parse("market://details?id=$TAILSCALE"))
+        try { startActivity(store) } catch (e: Exception) {
+            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://play.google.com/store/apps/details?id=$TAILSCALE")))
+        }
     }
 
     override fun onStop() {
@@ -441,7 +486,7 @@ class MainActivity : AppCompatActivity() {
                 val ym = y(bm, am, 1f, 0f, cx)
                 val slope = am * 2f * PI.toFloat() / w * cos(cx / w * 2f * PI.toFloat() + phase)
                 val s = h * boatSize
-                rotate(atan(slope) * 180f / PI.toFloat(), Offset(cx, ym)) {
+                rotate(atan(slope) * 90f / PI.toFloat(), Offset(cx, ym)) {
                     translate(cx - s / 2, ym - s * 0.74f) {
                         with(ship) { draw(Size(s, s), colorFilter = ColorFilter.tint(Color.White)) }
                     }
@@ -465,10 +510,12 @@ class MainActivity : AppCompatActivity() {
                     Text(text, Modifier.weight(1f), color = Color.White, fontSize = 15.sp, lineHeight = 21.sp)
                 }
                 // One tap to the app that links the phone to the computer, when it is installed.
-                val tailscale = if (text.contains("Tailscale")) packageManager.getLaunchIntentForPackage("com.tailscale.ipn") else null
-                if (tailscale != null || retry != null) {
+                val mentions = text.contains("Tailscale")
+                val tailscale = if (mentions) packageManager.getLaunchIntentForPackage(TAILSCALE) else null
+                if (mentions || retry != null) {
                     Row(Modifier.fillMaxWidth().padding(top = 8.dp), horizontalArrangement = Arrangement.End) {
-                        tailscale?.let { TextButton(onClick = { startActivity(it) }) { Text("Open Tailscale") } }
+                        if (tailscale != null) TextButton(onClick = { startActivity(tailscale) }) { Text("Open Tailscale") }
+                        else if (mentions) TextButton(onClick = { getTailscale() }) { Text("Get Tailscale") }
                         retry?.let { Button(onClick = it) { Text("Try again") } }
                     }
                 }
@@ -482,89 +529,150 @@ class MainActivity : AppCompatActivity() {
         var name by remember { mutableStateOf("") }
         var password by remember { mutableStateOf("") }
         var show by remember { mutableStateOf(false) }
-        // A new phone knows no computer yet: then the address is asked for up front.
-        var advanced by remember { mutableStateOf(base.isBlank()) }
         var ticket by remember { mutableStateOf(incoming ?: "") }
+        // Scanning is the way; typing the code, or the password, are the fallbacks.
+        var typed by remember { mutableStateOf(incoming != null) }
         var withPassword by remember { mutableStateOf(false) }
         val ready = base.isNotBlank() &&
             if (withPassword) password.isNotBlank() && name.isNotBlank() else ticket.count { it.isLetterOrDigit() } == 8
         val go = { pair(base.trim().trimEnd('/'), name, password, if (withPassword) "" else ticket) }
         Column(Modifier.fillMaxSize().imePadding().verticalScroll(rememberScrollState())) {
-            Sea(Modifier.fillMaxWidth().height(230.dp))
+            Sea(Modifier.fillMaxWidth().height(190.dp), horizon = 0.6f, boatSize = 0.26f)
             Column(
                 Modifier.navigationBarsPadding().padding(start = 24.dp, end = 24.dp, bottom = 24.dp),
-                verticalArrangement = Arrangement.spacedBy(16.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp),
             ) {
                 Text("Welcome aboard", fontSize = 36.sp, lineHeight = 42.sp, fontFamily = Display, fontWeight = FontWeight.Bold, color = Color.White)
                 Text(
-                    "Ferry carries your AI helpers' questions to your pocket, so you can answer from anywhere.",
+                    "Answer your AI helpers from anywhere. Setting up takes a minute.",
                     fontSize = 17.sp, color = Body, lineHeight = 24.sp,
                 )
                 if (!withPassword) {
-                    Text(
-                        "On your Ferry computer, open Teammates and press \"Pair a phone with a code\". " +
-                            "Point this phone's camera at the square it shows, or type the code and address here.",
-                        fontSize = 16.sp, color = Body, lineHeight = 23.sp,
+                    Steps(
+                        "On your computer, open Ferry and go to the Teammates page.",
+                        "Press \"Pair a phone with a code\". A black and white square appears.",
+                        if (typed) "Type the code shown beside the square, and the computer's address under it."
+                        else "Tap the button below and point this phone's camera at the square.",
                     )
+                }
+                if (!typed && !withPassword) {
+                    Button(
+                        onClick = { scan() }, enabled = !busy,
+                        modifier = Modifier.fillMaxWidth().height(60.dp), shape = RoundedCornerShape(16.dp),
+                    ) {
+                        if (busy) {
+                            CircularProgressIndicator(Modifier.size(22.dp), color = Color.White, strokeWidth = 2.dp)
+                            Spacer(Modifier.width(12.dp))
+                            Text("Setting up...", fontSize = 18.sp)
+                        } else {
+                            Text("Scan the square", fontSize = 19.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                    Text(
+                        "Can't scan? Type the code instead", color = Accent, fontSize = 15.sp,
+                        modifier = Modifier.clickable { typed = true }.padding(vertical = 6.dp),
+                    )
+                }
+                if (typed && !withPassword) {
                     OutlinedTextField(
-                        ticket, { ticket = it.uppercase().take(9) }, label = { Text("Code from your computer") }, singleLine = true,
+                        ticket, { t -> ticket = t.filter { it.isLetterOrDigit() || it == '-' }.uppercase().take(9) },
+                        label = { Text("Code (8 letters and numbers)") }, singleLine = true,
                         placeholder = { Text("ABCD-2345") },
                         textStyle = LocalTextStyle.current.copy(fontSize = 22.sp, letterSpacing = 3.sp, fontFamily = FontFamily.Monospace),
+                        supportingText = { Text("It works once, for 10 minutes. Expired? Press the button on the computer again.") },
                         keyboardOptions = KeyboardOptions(
-                            keyboardType = KeyboardType.Ascii, capitalization = KeyboardCapitalization.Characters, imeAction = ImeAction.Go,
+                            keyboardType = KeyboardType.Ascii, capitalization = KeyboardCapitalization.Characters, imeAction = ImeAction.Next,
                         ),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+                if (withPassword) {
+                    OutlinedTextField(name, { name = it }, label = { Text("Your name on Ferry") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(
+                        password, { password = it }, label = { Text("Your Ferry password") }, singleLine = true,
+                        visualTransformation = if (show) VisualTransformation.None else PasswordVisualTransformation(),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Go),
+                        // The keyboard hides the button on small phones, so its Go key sets up too.
+                        keyboardActions = KeyboardActions(onGo = { if (!busy && ready) go() }),
+                        trailingIcon = { TextButton(onClick = { show = !show }) { Text(if (show) "Hide" else "Show") } },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+                if (typed || withPassword) {
+                    OutlinedTextField(
+                        base, { base = it.trim() }, label = { Text("Computer address") }, singleLine = true,
+                        placeholder = { Text("https://...") },
+                        supportingText = { Text("Shown on your computer under the code. It starts with https://") },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, imeAction = ImeAction.Go),
                         keyboardActions = KeyboardActions(onGo = { if (!busy && ready) go() }),
                         modifier = Modifier.fillMaxWidth(),
                     )
-                    Text(
-                        "No code? Sign in with your password instead", color = Accent, fontSize = 14.sp,
-                        modifier = Modifier.clickable { withPassword = true }.padding(vertical = 4.dp),
-                    )
-                }
-                if (withPassword) OutlinedTextField(name, { name = it }, label = { Text("Your name") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                if (withPassword) OutlinedTextField(
-                    password, { password = it }, label = { Text("Your Ferry password") }, singleLine = true,
-                    visualTransformation = if (show) VisualTransformation.None else PasswordVisualTransformation(),
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Go),
-                    // The keyboard hides the button on small phones, so its Go key sets up too.
-                    keyboardActions = KeyboardActions(onGo = { if (!busy && ready) go() }),
-                    trailingIcon = { TextButton(onClick = { show = !show }) { Text(if (show) "Hide" else "Show") } },
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                if (advanced) {
-                    OutlinedTextField(
-                        base, { base = it }, label = { Text("Computer address") }, singleLine = true,
-                        placeholder = { Text("https://...") },
-                        supportingText = { Text("Shown on your Ferry computer, under the code.") },
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                } else {
-                    Text(
-                        "Using another computer? Tap here", color = Accent, fontSize = 14.sp,
-                        modifier = Modifier.clickable { advanced = true }.padding(vertical = 4.dp),
-                    )
                 }
                 error?.let { ErrorBox(it) }
-                Button(
-                    onClick = { go() },
-                    enabled = !busy && ready,
-                    modifier = Modifier.fillMaxWidth().height(58.dp),
-                    shape = RoundedCornerShape(16.dp),
-                ) {
-                    if (busy) {
-                        CircularProgressIndicator(Modifier.size(22.dp), color = Color.White, strokeWidth = 2.dp)
-                        Spacer(Modifier.width(12.dp))
-                        Text("Setting up...", fontSize = 18.sp)
-                    } else {
-                        Text("Set up this phone", fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
+                if (typed || withPassword) {
+                    Button(
+                        onClick = { go() }, enabled = !busy && ready,
+                        modifier = Modifier.fillMaxWidth().height(58.dp), shape = RoundedCornerShape(16.dp),
+                    ) {
+                        if (busy) {
+                            CircularProgressIndicator(Modifier.size(22.dp), color = Color.White, strokeWidth = 2.dp)
+                            Spacer(Modifier.width(12.dp))
+                            Text("Setting up...", fontSize = 18.sp)
+                        } else {
+                            Text("Set up this phone", fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                    if (!ready && !busy) {
+                        Text(
+                            if (withPassword) "Fill in your name, password and the address to continue."
+                            else "Fill in the code and the address to continue.",
+                            fontSize = 14.sp, color = Muted,
+                        )
                     }
                 }
+                TailscaleHint()
                 Text(
-                    if (withPassword) "Next, your phone asks for your fingerprint. Your password is not kept on this phone."
-                    else "Next, your phone asks for your fingerprint. That's all: no password on this phone.",
+                    "Next, your phone asks for your fingerprint. Then you're done.",
                     fontSize = 14.sp, color = Muted,
                 )
+                if (!withPassword) {
+                    Text(
+                        "No computer nearby? Use my Ferry password instead", color = Muted, fontSize = 14.sp,
+                        modifier = Modifier.clickable { withPassword = true; typed = false }.padding(vertical = 6.dp),
+                    )
+                }
+            }
+        }
+    }
+
+    @Composable
+    private fun Steps(vararg steps: String) {
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            steps.forEachIndexed { i, s ->
+                Row(verticalAlignment = Alignment.Top) {
+                    Box(
+                        Modifier.size(26.dp).clip(CircleShape).background(Accent.copy(alpha = 0.2f)),
+                        contentAlignment = Alignment.Center,
+                    ) { Text("${i + 1}", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = Accent) }
+                    Spacer(Modifier.width(12.dp))
+                    Text(s, Modifier.weight(1f).padding(top = 2.dp), fontSize = 16.sp, color = Body, lineHeight = 22.sp)
+                }
+            }
+        }
+    }
+
+    /** Ferry reaches the computer through Tailscale; a stranger may not have it yet. */
+    @Composable
+    private fun TailscaleHint() {
+        if (packageManager.getLaunchIntentForPackage(TAILSCALE) != null) return
+        Surface(color = Panel, shape = RoundedCornerShape(16.dp), modifier = Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(16.dp)) {
+                Text(
+                    "Ferry reaches your computer through Tailscale, a free app that links your phone and computer privately. " +
+                        "Install it and sign in with the same account as on your computer.",
+                    fontSize = 15.sp, color = Body, lineHeight = 21.sp,
+                )
+                TextButton(onClick = { getTailscale() }, contentPadding = PaddingValues(0.dp)) { Text("Get Tailscale (free)") }
             }
         }
     }
@@ -574,7 +682,7 @@ class MainActivity : AppCompatActivity() {
         var confirm by remember { mutableStateOf(false) }
         val who = Vault.name(this).replaceFirstChar { it.uppercase() }
         Column(Modifier.fillMaxSize(), horizontalAlignment = Alignment.CenterHorizontally) {
-            Sea(Modifier.fillMaxWidth().weight(1f))
+            Sea(Modifier.fillMaxWidth().weight(1f), horizon = 0.66f, boatSize = 0.18f)
             Column(
                 Modifier.navigationBarsPadding().padding(start = 24.dp, end = 24.dp, bottom = 16.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
@@ -586,7 +694,7 @@ class MainActivity : AppCompatActivity() {
                 Spacer(Modifier.height(8.dp))
                 Text(if (Vault.pinAllowed(this@MainActivity)) "Touch the fingerprint sensor to come aboard. Your phone PIN works too." else "Touch the fingerprint sensor to come aboard.", color = Body, fontSize = 16.sp, textAlign = TextAlign.Center)
                 Spacer(Modifier.height(4.dp))
-                Text("Nothing shows until your fingerprint opens it.", color = Muted, fontSize = 14.sp, textAlign = TextAlign.Center)
+                if (error == null) Text("Your questions stay hidden until you unlock.", color = Muted, fontSize = 14.sp, textAlign = TextAlign.Center)
                 Spacer(Modifier.height(28.dp))
                 error?.let { ErrorBox(it); Spacer(Modifier.height(16.dp)) }
                 Button(
@@ -649,10 +757,12 @@ class MainActivity : AppCompatActivity() {
                     verticalArrangement = Arrangement.spacedBy(14.dp),
                 ) {
                     item {
-                        Box(Modifier.fillMaxWidth().height(290.dp)) {
+                        // Questions waiting: a slim band, so the first Approve is within reach.
+                        val slim = shown.isNotEmpty() || offline
+                        Box(Modifier.fillMaxWidth().height(if (slim) 210.dp else 290.dp)) {
                             // Sea low and ferry small, so the words sit in clear sky above them.
-                            Sea(Modifier.fillMaxSize(), horizon = 0.68f, boatSize = 0.2f)
-                            Column(Modifier.statusBarsPadding().padding(start = 20.dp, end = 64.dp, top = 40.dp)) {
+                            Sea(Modifier.fillMaxSize(), horizon = if (slim) 0.76f else 0.68f, boatSize = if (slim) 0.16f else 0.2f)
+                            Column(Modifier.statusBarsPadding().padding(start = 20.dp, end = 64.dp, top = if (slim) 28.dp else 40.dp)) {
                                 Text(
                                     "${greeting()}, ${Vault.name(this@MainActivity).replaceFirstChar { it.uppercase() }}",
                                     fontSize = 16.sp, color = Color.White.copy(alpha = 0.85f),
@@ -667,6 +777,17 @@ class MainActivity : AppCompatActivity() {
                                     fontSize = 32.sp, fontFamily = Display, fontWeight = FontWeight.Bold, color = Color.White,
                                     lineHeight = 36.sp,
                                 )
+                                // Always say whether the computer is actually being heard from.
+                                val at = updated?.let { DateFormat.getTimeInstance(DateFormat.SHORT).format(Date(it)) }
+                                Text(
+                                    when {
+                                        offline && at != null -> "Offline. Last heard from your computer at $at"
+                                        offline -> "Offline"
+                                        at != null -> "Connected to your computer, checked at $at"
+                                        else -> "Connecting to your computer..."
+                                    },
+                                    fontSize = 13.sp, color = if (offline) Bad else Color.White.copy(alpha = 0.75f),
+                                )
                             }
                             Row(Modifier.align(Alignment.TopEnd).statusBarsPadding().padding(end = 4.dp, top = 4.dp)) {
                                 IconButton(onClick = { refresh() }, enabled = !busy) {
@@ -675,7 +796,7 @@ class MainActivity : AppCompatActivity() {
                                 Box {
                                     IconButton(onClick = { menu = true }) { Icon(Icons.Filled.MoreVert, "Menu", tint = Color.White) }
                                     DropdownMenu(menu, { menu = false }) {
-                                        DropdownMenuItem({ Text("See all projects") }, { menu = false; screen = Screen.Dashboard })
+                                        DropdownMenuItem({ Text("See how your projects are doing") }, { menu = false; screen = Screen.Dashboard })
                                         DropdownMenuItem({ Text("Check for a new version") }, { menu = false; updateLater = false; update() })
                                         DropdownMenuItem({ Text("Sign this phone out", color = Bad) }, { menu = false; confirm = true })
                                     }
@@ -691,6 +812,7 @@ class MainActivity : AppCompatActivity() {
                             ) { refresh() }
                         }
                     }
+                    if (!notifOn) item { Box(side) { NotificationsOff() } }
                     if (updateReady && !updateLater) item { Box(side) { UpdateCard() } }
                     if (shown.isEmpty() && !busy) item { AllDone() }
                     items(shown, key = { it.key }) { Box(side.animateItem()) { ApprovalCard(it) } }
@@ -713,7 +835,7 @@ class MainActivity : AppCompatActivity() {
                     if (history.isNotEmpty()) {
                         item {
                             Text(
-                                "Your recent answers", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = Muted,
+                                "YOUR RECENT ANSWERS · TAP ONE TO READ IT AGAIN", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = Muted,
                                 letterSpacing = 1.sp, modifier = side.padding(top = 12.dp, start = 4.dp),
                             )
                         }
@@ -737,12 +859,12 @@ class MainActivity : AppCompatActivity() {
     private fun UndoBar(item: Item, a: String) {
         val left = remember(item.key, a) { Animatable(1f) }
         LaunchedEffect(item.key, a) { left.animateTo(0f, tween(UNDO_MS.toInt(), easing = LinearEasing)) }
-        val colour = if (isApprove(a)) Good else tint(item.project)
+        val colour = if (isApprove(a)) Good else Color.White
         Surface(color = Color(0xFF1B2B40)) {
             Column(Modifier.navigationBarsPadding()) {
                 // The bar empties as the time to undo runs out.
                 LinearProgressIndicator(
-                    progress = { left.value }, modifier = Modifier.fillMaxWidth().height(4.dp),
+                    progress = { left.value }, modifier = Modifier.fillMaxWidth().height(6.dp),
                     color = colour, trackColor = Color.Transparent,
                 )
                 Row(
@@ -751,10 +873,13 @@ class MainActivity : AppCompatActivity() {
                 ) {
                     Column(Modifier.weight(1f)) {
                         Text("${done(a)} for ${item.who}", fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = colour)
-                        Text(item.title, fontSize = 14.sp, color = Body, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text("Sent in a few seconds. Changed your mind? Undo.", fontSize = 14.sp, color = Body, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                     Spacer(Modifier.width(8.dp))
-                    OutlinedButton(onClick = { undo() }, modifier = Modifier.height(48.dp)) { Text("Undo", fontSize = 16.sp) }
+                    Button(
+                        onClick = { undo() }, modifier = Modifier.height(48.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = Color.White, contentColor = Navy),
+                    ) { Text("Undo", fontSize = 16.sp, fontWeight = FontWeight.Bold) }
                 }
             }
         }
@@ -816,7 +941,7 @@ class MainActivity : AppCompatActivity() {
     private fun RiskChip(risk: Risk) {
         Surface(color = risk.colour.copy(alpha = 0.16f), shape = RoundedCornerShape(50)) {
             Row(Modifier.padding(horizontal = 12.dp, vertical = 5.dp), verticalAlignment = Alignment.CenterVertically) {
-                Icon(Icons.Filled.Warning, null, tint = risk.colour, modifier = Modifier.size(16.dp))
+                Icon(risk.icon, null, tint = risk.colour, modifier = Modifier.size(16.dp))
                 Spacer(Modifier.width(6.dp))
                 Text(risk.label, color = risk.colour, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
             }
@@ -832,11 +957,26 @@ class MainActivity : AppCompatActivity() {
     }
 
     @Composable
+    private fun NotificationsOff() {
+        Surface(color = Color(0xFF3B2A12), shape = RoundedCornerShape(16.dp), modifier = Modifier.fillMaxWidth()) {
+            Row(Modifier.padding(start = 16.dp, end = 8.dp, top = 8.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    "Notifications are off, so Ferry can't buzz you when a helper asks.",
+                    Modifier.weight(1f), color = Color.White, fontSize = 15.sp, lineHeight = 20.sp,
+                )
+                Button(onClick = {
+                    startActivity(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, packageName))
+                }) { Text("Turn on") }
+            }
+        }
+    }
+
+    @Composable
     private fun UpdateCard() {
         // One slim line at the top: seen at once, and it barely moves the questions.
         Surface(color = Color(0xFF1E3A5F), shape = RoundedCornerShape(16.dp), modifier = Modifier.fillMaxWidth()) {
             Row(Modifier.padding(start = 16.dp, end = 6.dp, top = 6.dp, bottom = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text("A newer Ferry is ready (1 minute, you stay signed in)", Modifier.weight(1f), color = Color.White, fontSize = 15.sp)
+                Text("New version ready (1 minute)", Modifier.weight(1f), color = Color.White, fontSize = 15.sp)
                 TextButton(onClick = { updateLater = true }) { Text("Later", color = Body) }
                 Button(onClick = { update() }) { Text("Update") }
             }
@@ -876,8 +1016,14 @@ class MainActivity : AppCompatActivity() {
                         Button(
                             onClick = { press(it) },
                             modifier = Modifier.fillMaxWidth().height(56.dp), shape = RoundedCornerShape(16.dp),
-                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF16A34A), contentColor = Color.White),
+                            // A risky yes looks different from a harmless one.
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = if (item.risk?.strong == true) Color(0xFFB45309) else Color(0xFF16A34A),
+                                contentColor = Color.White,
+                            ),
                         ) {
+                            Icon(Icons.Filled.Lock, null, Modifier.size(18.dp))
+                            Spacer(Modifier.width(8.dp))
                             Text(it, fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
                         }
                     }
