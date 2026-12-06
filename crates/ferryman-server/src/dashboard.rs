@@ -1249,7 +1249,11 @@ fn phone_file(name: &str) -> Result<Vec<u8>, DashboardError> {
 async fn phone_version() -> Result<axum::response::Response, DashboardError> {
     use axum::response::IntoResponse;
     let bytes = phone_file("version.json")?;
-    Ok(([(axum::http::header::CONTENT_TYPE, "application/json")], bytes).into_response())
+    Ok((
+        [(axum::http::header::CONTENT_TYPE, "application/json")],
+        bytes,
+    )
+        .into_response())
 }
 
 /// GET /phone/ferry.apk - the Ferry phone app, from `<ferry root>/fleet/phone/ferry.apk`.
