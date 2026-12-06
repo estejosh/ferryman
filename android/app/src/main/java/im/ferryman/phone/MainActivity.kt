@@ -300,7 +300,12 @@ class MainActivity : AppCompatActivity() {
         Box(
             Modifier.size(size.dp).clip(CircleShape).background(Accent),
             contentAlignment = Alignment.Center,
-        ) { Text("F", fontSize = (size / 2).sp, fontWeight = FontWeight.Bold, color = Color.White) }
+        ) {
+            Icon(
+                androidx.compose.ui.res.painterResource(R.drawable.ic_notify), "Ferry",
+                tint = Color.White, modifier = Modifier.size((size * 0.6).dp),
+            )
+        }
     }
 
     @Composable
@@ -333,14 +338,9 @@ class MainActivity : AppCompatActivity() {
             Logo()
             Text("Welcome to Ferry", fontSize = 32.sp, fontWeight = FontWeight.Bold, color = Color.White)
             Text(
-                "Your AI helpers ask before they do anything important. Ferry brings those questions to " +
-                    "your phone, so you can say yes or no from anywhere.",
+                "Answer your AI helpers' questions from anywhere. Sign in once with the name and password " +
+                    "from your Ferry computer; after that, your fingerprint opens it.",
                 fontSize = 17.sp, color = Body, lineHeight = 24.sp,
-            )
-            Text(
-                "Set up once: sign in with the same name and password you use on your Ferry computer. " +
-                    "Then your fingerprint opens Ferry. Your password is not kept on this phone.",
-                fontSize = 15.sp, color = Muted, lineHeight = 21.sp,
             )
             OutlinedTextField(name, { name = it }, label = { Text("Your name") }, singleLine = true, modifier = Modifier.fillMaxWidth())
             OutlinedTextField(
@@ -382,7 +382,7 @@ class MainActivity : AppCompatActivity() {
                 }
             }
             Text(
-                "Next, your phone will ask for your fingerprint. That is how Ferry knows it's you.",
+                "Next, your phone asks for your fingerprint. Your password is not kept on this phone.",
                 fontSize = 14.sp, color = Muted,
             )
         }
@@ -609,7 +609,14 @@ class MainActivity : AppCompatActivity() {
             colors = CardDefaults.cardColors(containerColor = Panel),
         ) {
             Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text("${item.who} asks", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = Accent)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Box(
+                        Modifier.size(28.dp).clip(CircleShape).background(Accent.copy(alpha = 0.2f)),
+                        contentAlignment = Alignment.Center,
+                    ) { Text(item.who.take(1), fontSize = 14.sp, fontWeight = FontWeight.Bold, color = Accent) }
+                    Spacer(Modifier.width(10.dp))
+                    Text("${item.who} asks", fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = Accent)
+                }
                 Text(item.title, fontSize = 20.sp, fontWeight = FontWeight.SemiBold, color = Color.White, lineHeight = 26.sp)
                 if (item.why.isNotBlank()) {
                     Text(
@@ -628,7 +635,7 @@ class MainActivity : AppCompatActivity() {
                     Button(
                         onClick = { answer(item, it) },
                         modifier = Modifier.fillMaxWidth().height(56.dp), shape = RoundedCornerShape(14.dp),
-                        colors = ButtonDefaults.buttonColors(containerColor = Good, contentColor = Color(0xFF052E16)),
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF16A34A), contentColor = Color.White),
                     ) {
                         Icon(Icons.Filled.Lock, null, Modifier.size(18.dp))
                         Spacer(Modifier.width(8.dp))
@@ -643,6 +650,7 @@ class MainActivity : AppCompatActivity() {
                                 onClick = { answer(item, it) },
                                 modifier = Modifier.weight(1f).height(52.dp), shape = RoundedCornerShape(14.dp),
                                 colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White),
+                                border = androidx.compose.foundation.BorderStroke(1.dp, Color(0xFF3A4A5E)),
                             ) { Text(it, fontSize = 16.sp) }
                         }
                     }
