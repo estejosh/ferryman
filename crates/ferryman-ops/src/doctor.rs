@@ -168,7 +168,11 @@ pub fn token_notes(
             || (secret.name.to_ascii_uppercase().starts_with("GH_RO_")
                 && secret.recipients.iter().any(|who| same(who, agent)))
     });
-    if !has_read_token {
+    // A project that uses no GitHub tokens at all (any new user's) has nothing missing.
+    let uses_tokens = secrets
+        .iter()
+        .any(|secret| secret.name.to_ascii_uppercase().starts_with("GH_"));
+    if uses_tokens && !has_read_token {
         notes.push(format!(
             "missing: no {mine} (or other GH_RO_*) sealed to {agent}, so workers here cannot pull private repositories"
         ));
@@ -1109,9 +1113,10 @@ mod tests {
     #[test]
     fn a_missing_read_token_is_noted_unless_any_gh_ro_is_sealed_to_this_agent() {
         let live = names(&["grouchly"]);
+        // A project with no GitHub tokens at all (a new user's) is not told one is missing.
         let none = token_notes("GROUCHLY", "grouchly", None, &live, &[]);
         assert!(
-            none.iter().any(|note| note.starts_with("missing")),
+            !none.iter().any(|note| note.starts_with("missing")),
             "{none:?}"
         );
         let someone_elses = token_notes(
