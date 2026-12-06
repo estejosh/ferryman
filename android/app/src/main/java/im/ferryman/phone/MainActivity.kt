@@ -2,44 +2,70 @@ package im.ferryman.phone
 
 import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.provider.Settings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
-import androidx.activity.SystemBarStyle
 import androidx.activity.enableEdgeToEdge
 import androidx.appcompat.app.AppCompatActivity
 import androidx.biometric.BiometricManager.Authenticators.BIOMETRIC_STRONG
 import androidx.biometric.BiometricPrompt
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.*
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
+import kotlinx.coroutines.delay
+import org.json.JSONArray
 import org.json.JSONObject
+import java.text.DateFormat
+import java.util.Date
 import javax.crypto.Cipher
 
-/** One approval waiting for Josh. */
-data class Item(val project: String, val id: String, val title: String, val why: String, val options: List<String>)
+/** One question waiting for Josh. */
+data class Item(val project: String, val id: String, val title: String, val why: String, val options: List<String>) {
+    val key get() = "$project/$id"
+    val who get() = project.replaceFirstChar { it.uppercase() }
+}
+
+/** An answer Josh gave on this phone, kept for "Recent answers". */
+data class Past(val who: String, val title: String, val answer: String, val at: Long)
 
 sealed interface Screen {
     data object Pair : Screen
@@ -52,20 +78,34 @@ private val Navy = Color(0xFF0B1320)
 private val Panel = Color(0xFF15202E)
 private val Accent = Color(0xFF3B82F6)
 private val Good = Color(0xFF22C55E)
+private val Muted = Color(0xFF94A3B8)
+private val Body = Color(0xFFC7D2E0)
+private val Bad = Color(0xFFFCA5A5)
 
 private val FerryColors = darkColorScheme(
     primary = Accent, onPrimary = Color.White, background = Navy, surface = Panel,
     onSurface = Color(0xFFE6EDF5), onBackground = Color(0xFFE6EDF5), surfaceVariant = Color(0xFF1E2A3A),
+    surfaceContainer = Panel, surfaceContainerHigh = Color(0xFF1E2A3A),
 )
+
+private const val UNDO_MS = 6000L
 
 class MainActivity : AppCompatActivity() {
     private var screen by mutableStateOf<Screen>(Screen.Pair)
     private var token by mutableStateOf<String?>(null)
     private var items by mutableStateOf<List<Item>>(emptyList())
     private var busy by mutableStateOf(false)
-    private var message by mutableStateOf<String?>(null)
+    private var error by mutableStateOf<String?>(null)
+    private var offline by mutableStateOf(false)
+    private var updated by mutableStateOf<Long?>(null)
     private var updateReady by mutableStateOf(false)
-    private var pending: Triple<String, String, String>? = null
+    private var updateLater by mutableStateOf(false)
+    private var history by mutableStateOf<List<Past>>(emptyList())
+
+    /** An answer shown as sent but held back for UNDO_MS, so a slip can be taken back. */
+    private var held by mutableStateOf<Pair<Item, String>?>(null)
+    private val main = Handler(Looper.getMainLooper())
+    private val send = Runnable { held?.let { (item, answer) -> held = null; deliver(item, answer) } }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         // Dark app: light status and navigation icons, whatever the phone's theme.
@@ -74,15 +114,16 @@ class MainActivity : AppCompatActivity() {
             navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
         )
         super.onCreate(savedInstanceState)
+        history = loadHistory()
         ApprovalsWorker.schedule(this)
         screen = if (Vault.paired(this)) Screen.Locked else Screen.Pair
         // The permission dialog would cancel a fingerprint prompt, so ask first and unlock after.
         if (Build.VERSION.SDK_INT >= 33 &&
-            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
         ) {
             requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
         } else {
-            handle(intent)
+            start()
         }
         background { updateReady = Api.latestVersion(Vault.base(this)) > BuildConfig.VERSION_CODE }
         setContent { MaterialTheme(colorScheme = FerryColors) { App() } }
@@ -90,37 +131,40 @@ class MainActivity : AppCompatActivity() {
 
     override fun onRequestPermissionsResult(code: Int, perms: Array<out String>, results: IntArray) {
         super.onRequestPermissionsResult(code, perms, results)
-        handle(intent)
+        start()
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        handle(intent)
+        if (token != null) refresh() else start()
     }
 
-    private fun handle(intent: Intent) {
-        val p = intent.getStringExtra("project")
-        val i = intent.getStringExtra("id")
-        val a = intent.getStringExtra("answer")
-        if (p != null && i != null && a != null) pending = Triple(p, i, a)
-        if (Vault.paired(this)) {
-            val t = token
-            if (t == null) unlock() else pending?.let { (pp, ii, aa) -> pending = null; answer(Item(pp, ii, "", "", emptyList()), aa) }
-        }
+    override fun onStop() {
+        super.onStop()
+        // Leaving the app sends a held answer now rather than losing it.
+        if (held != null) { main.removeCallbacks(send); send.run() }
+    }
+
+    private fun start() {
+        if (Vault.paired(this) && token == null) unlock()
     }
 
     // ---------- actions ----------
 
     private fun pair(base: String, name: String, password: String) {
         busy = true
-        message = null
+        error = null
         background {
-            val session = Api.passwordLogin(base, name.trim(), password)
+            val session = try {
+                Api.passwordLogin(base, name.trim(), password)
+            } catch (e: Api.SignedOut) {
+                throw RuntimeException("That name or password didn't work. Check them and try again.")
+            }
             val code = Api.pair(base, session, "${Build.MANUFACTURER} ${Build.MODEL}")
             runOnUiThread {
-                fingerprint("Pair this phone", "Your fingerprint will sign you in from now on", Vault.sealCipher()) { cipher ->
+                fingerprint("Last step: your fingerprint", "From now on your fingerprint opens Ferry", Vault.sealCipher()) { cipher ->
                     Vault.setBase(this, base)
-                    Vault.store(this, code, cipher)
+                    Vault.store(this, code, cipher!!)
                     token = session
                     screen = Screen.Home
                     refresh()
@@ -131,25 +175,24 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun unlock() {
+        error = null
         val cipher = try {
             Vault.openCipher(this)
         } catch (e: Exception) {
             Vault.forget(this)
-            message = "Your fingerprints changed, so pair this phone again."
+            error = "Your fingerprints changed on this phone, so Ferry needs setting up again. It takes a minute."
             screen = Screen.Pair
             return
         }
-        fingerprint("Unlock Ferry", "Sign in as ${Vault.name(this)}", cipher) { unlocked ->
-            val unlock = Vault.unlock(this, unlocked)
+        fingerprint("Open Ferry", null, cipher) { unlocked ->
+            val unlock = Vault.unlock(this, unlocked!!)
             busy = true
             background {
                 val t = Api.login(Vault.base(this), Vault.name(this), Vault.id(this), unlock)
                 runOnUiThread {
                     token = t
                     screen = Screen.Home
-                    val p = pending
-                    pending = null
-                    if (p != null) answer(Item(p.first, p.second, "", "", emptyList()), p.third) else refresh()
+                    refresh()
                 }
             }
         }
@@ -168,17 +211,37 @@ class MainActivity : AppCompatActivity() {
                     (0 until (opts?.length() ?: 0)).map { opts!!.getString(it) }.ifEmpty { listOf("Approve", "Decline") },
                 )
             }
-            runOnUiThread { items = list; busy = false }
+            runOnUiThread { items = list; busy = false; offline = false; error = null; updated = System.currentTimeMillis() }
         }
     }
 
+    /** Approving asks for the fingerprint every time; other answers don't. Then hold for Undo. */
     private fun answer(item: Item, answer: String) {
+        val go = {
+            if (held != null) { main.removeCallbacks(send); send.run() }
+            held = item to answer
+            main.postDelayed(send, UNDO_MS)
+        }
+        if (isApprove(answer)) {
+            fingerprint("Approve for ${item.who}?", item.title, null) { go() }
+        } else {
+            go()
+        }
+    }
+
+    private fun undo() {
+        main.removeCallbacks(send)
+        held = null
+    }
+
+    private fun deliver(item: Item, answer: String) {
         val t = token ?: return
-        busy = true
         background {
             Api.answer(Vault.base(this), t, item.project, item.id, answer)
             runOnUiThread {
-                message = "$answer sent${if (item.project.isNotEmpty()) " for ${item.project}" else ""}."
+                history = (listOf(Past(item.who, item.title, answer, System.currentTimeMillis())) + history).take(20)
+                saveHistory(history)
+                items = items.filter { it.key != item.key }
                 refresh()
             }
         }
@@ -186,12 +249,22 @@ class MainActivity : AppCompatActivity() {
 
     private fun update() {
         if (!packageManager.canRequestPackageInstalls()) {
+            // Android asks once whether Ferry may install its own updates.
             startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:$packageName")))
             return
         }
-        message = "Downloading the update..."
+        updateLater = true
         background { Updater.check(this) }
     }
+
+    private fun signOut() {
+        Vault.forget(this)
+        token = null
+        items = emptyList()
+        screen = Screen.Pair
+    }
+
+    private fun isApprove(a: String) = a.equals("approve", true) || a.equals("yes", true)
 
     // ---------- screens ----------
 
@@ -208,16 +281,25 @@ class MainActivity : AppCompatActivity() {
     }
 
     @Composable
-    private fun Header(title: String, subtitle: String? = null, actions: @Composable RowScope.() -> Unit = {}) {
-        Row(
-            Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 12.dp),
-            verticalAlignment = Alignment.CenterVertically,
+    private fun Logo(size: Int = 64) {
+        Box(
+            Modifier.size(size.dp).clip(CircleShape).background(Accent),
+            contentAlignment = Alignment.Center,
+        ) { Text("F", fontSize = (size / 2).sp, fontWeight = FontWeight.Bold, color = Color.White) }
+    }
+
+    @Composable
+    private fun ErrorBox(text: String, retry: (() -> Unit)? = null) {
+        Card(
+            Modifier.fillMaxWidth(), shape = RoundedCornerShape(14.dp),
+            colors = CardDefaults.cardColors(containerColor = Color(0xFF3B1D24)),
         ) {
-            Column(Modifier.weight(1f)) {
-                Text(title, fontSize = 28.sp, fontWeight = FontWeight.Bold, color = Color.White)
-                subtitle?.let { Text(it, fontSize = 14.sp, color = Color(0xFF94A3B8)) }
+            Row(Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Filled.Warning, null, tint = Bad)
+                Spacer(Modifier.width(12.dp))
+                Text(text, Modifier.weight(1f), color = Color.White, fontSize = 15.sp)
+                retry?.let { TextButton(onClick = it) { Text("Try again") } }
             }
-            actions()
         }
     }
 
@@ -226,103 +308,259 @@ class MainActivity : AppCompatActivity() {
         var base by remember { mutableStateOf(Vault.base(this)) }
         var name by remember { mutableStateOf("josh") }
         var password by remember { mutableStateOf("") }
+        var show by remember { mutableStateOf(false) }
+        var advanced by remember { mutableStateOf(false) }
         Column(
             Modifier.fillMaxSize().safeDrawingPadding().imePadding().verticalScroll(rememberScrollState()).padding(24.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
-            Spacer(Modifier.height(24.dp))
-            Text("Ferry", fontSize = 40.sp, fontWeight = FontWeight.Bold, color = Color.White)
+            Spacer(Modifier.height(16.dp))
+            Logo()
+            Text("Welcome to Ferry", fontSize = 32.sp, fontWeight = FontWeight.Bold, color = Color.White)
             Text(
-                "Pair this phone once with your dashboard password. After that your fingerprint signs you in, " +
-                    "and approvals come to you as notifications. Your password is not kept on the phone.",
-                fontSize = 16.sp, color = Color(0xFFB6C2D1),
+                "Your AI helpers ask before they do anything important. Ferry brings those questions to " +
+                    "your phone, so you can say yes or no from anywhere.",
+                fontSize = 17.sp, color = Body, lineHeight = 24.sp,
+            )
+            Text(
+                "Set up once: sign in with the same name and password you use on your Ferry computer. " +
+                    "Then your fingerprint opens Ferry. Your password is not kept on this phone.",
+                fontSize = 15.sp, color = Muted, lineHeight = 21.sp,
             )
             OutlinedTextField(name, { name = it }, label = { Text("Your name") }, singleLine = true, modifier = Modifier.fillMaxWidth())
             OutlinedTextField(
-                password, { password = it }, label = { Text("Dashboard password") }, singleLine = true,
-                visualTransformation = PasswordVisualTransformation(),
+                password, { password = it }, label = { Text("Your Ferry password") }, singleLine = true,
+                visualTransformation = if (show) VisualTransformation.None else PasswordVisualTransformation(),
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                trailingIcon = { TextButton(onClick = { show = !show }) { Text(if (show) "Hide" else "Show") } },
                 modifier = Modifier.fillMaxWidth(),
             )
-            OutlinedTextField(base, { base = it }, label = { Text("Dashboard address") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-            message?.let { Text(it, color = Color(0xFFFCA5A5)) }
+            if (advanced) {
+                OutlinedTextField(
+                    base, { base = it }, label = { Text("Computer's web address") }, singleLine = true,
+                    supportingText = { Text("Only change this if you were told to.") },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            } else {
+                Text(
+                    "Connecting to a different computer?", color = Accent, fontSize = 14.sp,
+                    modifier = Modifier.clickable { advanced = true }.padding(vertical = 4.dp),
+                )
+            }
+            error?.let { ErrorBox(it) }
             Button(
-                onClick = { pair(base.trimEnd('/'), name, password) },
-                enabled = !busy && password.isNotBlank(),
-                modifier = Modifier.fillMaxWidth().height(56.dp),
+                onClick = { pair(base.trim().trimEnd('/'), name, password) },
+                enabled = !busy && password.isNotBlank() && name.isNotBlank(),
+                modifier = Modifier.fillMaxWidth().height(58.dp),
                 shape = RoundedCornerShape(14.dp),
-            ) { Text(if (busy) "Pairing..." else "Pair this phone", fontSize = 18.sp) }
+            ) {
+                if (busy) {
+                    CircularProgressIndicator(Modifier.size(22.dp), color = Color.White, strokeWidth = 2.dp)
+                    Spacer(Modifier.width(12.dp))
+                    Text("Setting up...", fontSize = 18.sp)
+                } else {
+                    Text("Set up this phone", fontSize = 18.sp)
+                }
+            }
+            Text(
+                "Next, your phone will ask for your fingerprint. That is how Ferry knows it's you.",
+                fontSize = 14.sp, color = Muted,
+            )
         }
     }
 
     @Composable
     private fun LockedScreen() {
+        var confirm by remember { mutableStateOf(false) }
         Column(
             Modifier.fillMaxSize().safeDrawingPadding().padding(24.dp),
-            verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally,
+            horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            Text("Ferry", fontSize = 40.sp, fontWeight = FontWeight.Bold, color = Color.White)
-            Spacer(Modifier.height(8.dp))
-            Text("Signed in as ${Vault.name(this@MainActivity)} on this phone", color = Color(0xFF94A3B8))
-            Spacer(Modifier.height(32.dp))
-            message?.let { Text(it, color = Color(0xFFFCA5A5), textAlign = TextAlign.Center); Spacer(Modifier.height(12.dp)) }
+            Spacer(Modifier.weight(1f))
+            Logo(80)
+            Spacer(Modifier.height(20.dp))
+            Text("Ferry", fontSize = 34.sp, fontWeight = FontWeight.Bold, color = Color.White)
+            Spacer(Modifier.height(6.dp))
+            Text("Touch the fingerprint sensor to open", color = Muted, fontSize = 16.sp)
+            Spacer(Modifier.weight(1f))
+            error?.let { ErrorBox(it); Spacer(Modifier.height(16.dp)) }
             Button(
                 onClick = { unlock() }, enabled = !busy,
-                modifier = Modifier.fillMaxWidth().height(56.dp), shape = RoundedCornerShape(14.dp),
-            ) { Text(if (busy) "Signing in..." else "Unlock with fingerprint", fontSize = 18.sp) }
+                modifier = Modifier.fillMaxWidth().height(58.dp), shape = RoundedCornerShape(14.dp),
+            ) {
+                Icon(Icons.Filled.Lock, null)
+                Spacer(Modifier.width(10.dp))
+                Text(if (busy) "Opening..." else "Open with fingerprint", fontSize = 18.sp)
+            }
+            TextButton(onClick = { confirm = true }, modifier = Modifier.padding(top = 8.dp)) {
+                Text("Not ${Vault.name(this@MainActivity)}? Set this phone up again", color = Muted)
+            }
+        }
+        if (confirm) SignOutDialog { confirm = false }
+    }
+
+    @Composable
+    private fun SignOutDialog(close: () -> Unit) {
+        AlertDialog(
+            onDismissRequest = close,
+            title = { Text("Sign this phone out?") },
+            text = {
+                Text(
+                    "This phone stops getting questions and can no longer answer them. " +
+                        "You can set it up again any time with your password.",
+                )
+            },
+            confirmButton = { TextButton(onClick = { close(); signOut() }) { Text("Sign out", color = Bad) } },
+            dismissButton = { TextButton(onClick = close) { Text("Keep it") } },
+        )
+    }
+
+    @OptIn(ExperimentalMaterial3Api::class)
+    @Composable
+    private fun HomeScreen() {
+        var menu by remember { mutableStateOf(false) }
+        var confirm by remember { mutableStateOf(false) }
+        val snack = remember { SnackbarHostState() }
+        // Keep the list fresh while it is on screen.
+        LaunchedEffect(Unit) { while (true) { delay(30_000); if (held == null) refresh() } }
+        val h = held
+        LaunchedEffect(h) {
+            if (h != null) {
+                val (item, a) = h
+                val text = "${if (isApprove(a)) "Approved" else a}: ${item.title}"
+                val r = snack.showSnackbar(text, actionLabel = "Undo", duration = SnackbarDuration.Indefinite)
+                if (r == SnackbarResult.ActionPerformed) undo()
+            } else {
+                snack.currentSnackbarData?.dismiss()
+            }
+        }
+        val shown = items.filter { it.key != held?.first?.key }
+        Scaffold(
+            containerColor = Navy,
+            snackbarHost = {
+                SnackbarHost(snack) {
+                    Snackbar(it, containerColor = Color(0xFF243246), contentColor = Color.White, actionColor = Accent)
+                }
+            },
+            topBar = {
+                Row(
+                    Modifier.fillMaxWidth().statusBarsPadding().padding(start = 20.dp, end = 8.dp, top = 8.dp, bottom = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Ferry", fontSize = 28.sp, fontWeight = FontWeight.Bold, color = Color.White)
+                        Text(
+                            when {
+                                offline -> "Offline"
+                                shown.isEmpty() -> "All caught up"
+                                shown.size == 1 -> "1 question needs your answer"
+                                else -> "${shown.size} questions need your answer"
+                            },
+                            fontSize = 14.sp, color = if (offline) Bad else Muted,
+                        )
+                    }
+                    IconButton(onClick = { refresh() }, enabled = !busy) { Icon(Icons.Filled.Refresh, "Check now", tint = Color.White) }
+                    Box {
+                        IconButton(onClick = { menu = true }) { Icon(Icons.Filled.MoreVert, "Menu", tint = Color.White) }
+                        DropdownMenu(menu, { menu = false }) {
+                            DropdownMenuItem({ Text("See all projects") }, { menu = false; screen = Screen.Dashboard })
+                            DropdownMenuItem({ Text("Check for a new version") }, { menu = false; updateLater = false; update() })
+                            DropdownMenuItem({ Text("Sign this phone out", color = Bad) }, { menu = false; confirm = true })
+                        }
+                    }
+                }
+            },
+        ) { pad ->
+            PullToRefreshBox(
+                isRefreshing = busy && held == null, onRefresh = { refresh() },
+                modifier = Modifier.fillMaxSize().padding(pad),
+            ) {
+                LazyColumn(
+                    Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 96.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    if (offline || error != null) item {
+                        ErrorBox(
+                            error ?: "Can't reach your Ferry computer. Check it is switched on, and that the " +
+                                "Tailscale app on this phone is on. The list below may be out of date.",
+                        ) { refresh() }
+                    }
+                    if (updateReady && !updateLater) item { UpdateCard() }
+                    if (shown.isEmpty() && !busy) item { AllDone() }
+                    items(shown, key = { it.key }) { ApprovalCard(it) }
+                    if (history.isNotEmpty()) {
+                        item {
+                            Text(
+                                "Your recent answers", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = Muted,
+                                modifier = Modifier.padding(top = 16.dp, start = 4.dp),
+                            )
+                        }
+                        items(history.take(10), key = { "past-${it.at}" }) { PastRow(it) }
+                    }
+                    updated?.let {
+                        item {
+                            Text(
+                                "Checked at ${DateFormat.getTimeInstance(DateFormat.SHORT).format(Date(it))}. Pull down to check again.",
+                                fontSize = 13.sp, color = Muted, textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        if (confirm) SignOutDialog { confirm = false }
+    }
+
+    @Composable
+    private fun AllDone() {
+        Column(
+            Modifier.fillMaxWidth().padding(vertical = 48.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            Box(
+                Modifier.size(88.dp).clip(CircleShape).background(Good.copy(alpha = 0.15f)),
+                contentAlignment = Alignment.Center,
+            ) { Icon(Icons.Filled.Check, null, tint = Good, modifier = Modifier.size(48.dp)) }
+            Spacer(Modifier.height(16.dp))
+            Text("All caught up", fontSize = 22.sp, fontWeight = FontWeight.SemiBold, color = Color.White)
+            Spacer(Modifier.height(6.dp))
+            Text(
+                "Nothing needs your answer. Your phone will buzz when something does.",
+                color = Muted, textAlign = TextAlign.Center, fontSize = 15.sp,
+            )
         }
     }
 
     @Composable
-    private fun HomeScreen() {
-        var menu by remember { mutableStateOf(false) }
-        Column(Modifier.fillMaxSize().safeDrawingPadding()) {
-            Header("Approvals", if (items.isEmpty()) null else "${items.size} waiting for you") {
-                TextButton(onClick = { refresh() }, enabled = !busy) { Text("Refresh") }
-                Box {
-                    TextButton(onClick = { menu = true }) { Text("More") }
-                    DropdownMenu(menu, { menu = false }) {
-                        DropdownMenuItem({ Text("Open full dashboard") }, { menu = false; screen = Screen.Dashboard })
-                        DropdownMenuItem({ Text("Check for an update") }, { menu = false; update() })
-                        DropdownMenuItem({ Text("Unpair this phone") }, {
-                            menu = false; Vault.forget(this@MainActivity); token = null; screen = Screen.Pair
-                        })
-                    }
+    private fun PastRow(p: Past) {
+        Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                if (isApprove(p.answer)) "Approved" else p.answer, fontSize = 14.sp, fontWeight = FontWeight.SemiBold,
+                color = if (isApprove(p.answer)) Good else Body, modifier = Modifier.width(92.dp),
+            )
+            Text("${p.who}: ${p.title}", fontSize = 14.sp, color = Body, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+            Text(DateFormat.getTimeInstance(DateFormat.SHORT).format(Date(p.at)), fontSize = 13.sp, color = Muted)
+        }
+    }
+
+    @Composable
+    private fun UpdateCard() {
+        Card(
+            Modifier.fillMaxWidth(), shape = RoundedCornerShape(18.dp),
+            colors = CardDefaults.cardColors(containerColor = Panel),
+        ) {
+            Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text("A newer Ferry is ready", fontSize = 17.sp, fontWeight = FontWeight.SemiBold, color = Color.White)
+                Text(
+                    "From your own Ferry computer. Takes about a minute, and you stay signed in.",
+                    fontSize = 14.sp, color = Muted,
+                )
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                    TextButton(onClick = { updateLater = true }) { Text("Later") }
+                    Spacer(Modifier.width(8.dp))
+                    Button(onClick = { update() }) { Text("Update") }
                 }
-            }
-            if (busy) LinearProgressIndicator(Modifier.fillMaxWidth().padding(horizontal = 20.dp))
-            if (updateReady) {
-                Card(
-                    Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
-                    colors = CardDefaults.cardColors(containerColor = Color(0xFF1E3A5F)),
-                ) {
-                    Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Text("A new version of Ferry is ready.", Modifier.weight(1f), color = Color.White)
-                        Button(onClick = { update() }) { Text("Update") }
-                    }
-                }
-            }
-            message?.let {
-                Text(it, Modifier.padding(horizontal = 20.dp, vertical = 4.dp), color = Good)
-            }
-            if (items.isEmpty() && !busy) {
-                Column(
-                    Modifier.fillMaxSize().padding(32.dp),
-                    verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally,
-                ) {
-                    Text("✓", fontSize = 64.sp, color = Good)
-                    Text("Nothing waits for you", fontSize = 22.sp, fontWeight = FontWeight.SemiBold, color = Color.White)
-                    Spacer(Modifier.height(8.dp))
-                    Text(
-                        "New approvals arrive here and as notifications.",
-                        color = Color(0xFF94A3B8), textAlign = TextAlign.Center,
-                    )
-                }
-            } else {
-                LazyColumn(
-                    contentPadding = PaddingValues(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
-                ) { items(items, key = { it.project + "/" + it.id }) { ApprovalCard(it) } }
             }
         }
     }
@@ -335,35 +573,51 @@ class MainActivity : AppCompatActivity() {
             colors = CardDefaults.cardColors(containerColor = Panel),
         ) {
             Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text(item.project.uppercase(), fontSize = 12.sp, fontWeight = FontWeight.Bold, color = Accent, letterSpacing = 1.sp)
-                Text(item.title, fontSize = 19.sp, fontWeight = FontWeight.SemiBold, color = Color.White)
+                Text("${item.who} asks", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = Accent)
+                Text(item.title, fontSize = 20.sp, fontWeight = FontWeight.SemiBold, color = Color.White, lineHeight = 26.sp)
                 if (item.why.isNotBlank()) {
                     Text(
-                        item.why, fontSize = 15.sp, color = Color(0xFFB6C2D1),
-                        maxLines = if (open) Int.MAX_VALUE else 3,
+                        item.why, fontSize = 16.sp, color = Body, lineHeight = 23.sp,
+                        maxLines = if (open) Int.MAX_VALUE else 4, overflow = TextOverflow.Ellipsis,
                     )
-                    if (item.why.length > 140) {
+                    if (item.why.length > 180) {
                         TextButton(onClick = { open = !open }, contentPadding = PaddingValues(0.dp)) {
-                            Text(if (open) "Less" else "More")
+                            Text(if (open) "Show less" else "Read more")
                         }
                     }
                 }
-                val (yes, rest) = item.options.partition { it.equals("approve", true) || it.equals("yes", true) }
+                val (yes, rest) = item.options.partition { isApprove(it) }
+                Spacer(Modifier.height(4.dp))
                 yes.forEach {
                     Button(
-                        onClick = { answer(item, it) }, enabled = !busy,
+                        onClick = { answer(item, it) }, enabled = held == null,
                         modifier = Modifier.fillMaxWidth().height(56.dp), shape = RoundedCornerShape(14.dp),
-                        colors = ButtonDefaults.buttonColors(containerColor = Good),
-                    ) { Text(it, fontSize = 18.sp, fontWeight = FontWeight.SemiBold) }
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    rest.forEach {
-                        OutlinedButton(
-                            onClick = { answer(item, it) }, enabled = !busy,
-                            modifier = Modifier.weight(1f).height(52.dp), shape = RoundedCornerShape(14.dp),
-                        ) { Text(it, fontSize = 16.sp) }
+                        colors = ButtonDefaults.buttonColors(containerColor = Good, contentColor = Color(0xFF052E16)),
+                    ) {
+                        Icon(Icons.Filled.Lock, null, Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text(it, fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
                     }
                 }
+                if (rest.isNotEmpty()) {
+                    Spacer(Modifier.height(4.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        rest.forEach {
+                            OutlinedButton(
+                                onClick = { answer(item, it) }, enabled = held == null,
+                                modifier = Modifier.weight(1f).height(52.dp), shape = RoundedCornerShape(14.dp),
+                                colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White),
+                            ) { Text(it, fontSize = 16.sp) }
+                        }
+                    }
+                }
+                val hints = buildList {
+                    if (yes.isNotEmpty()) add("Approving asks for your fingerprint.")
+                    if (rest.any { it.equals("send back", true) }) add("Send back asks them to change it and try again.")
+                    if (rest.any { it.equals("decline", true) }) add("Decline says no.")
+                    add("You can undo for a few seconds.")
+                }
+                Text(hints.joinToString(" "), fontSize = 13.sp, color = Muted, lineHeight = 18.sp)
             }
         }
     }
@@ -372,13 +626,14 @@ class MainActivity : AppCompatActivity() {
     private fun DashboardScreen() {
         BackHandler { screen = Screen.Home }
         Column(Modifier.fillMaxSize().safeDrawingPadding()) {
-            Row(Modifier.fillMaxWidth().padding(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                TextButton(onClick = { screen = Screen.Home }) { Text("< Approvals") }
+            Row(Modifier.fillMaxWidth().padding(4.dp), verticalAlignment = Alignment.CenterVertically) {
+                TextButton(onClick = { screen = Screen.Home }) { Text("< Back to questions", fontSize = 16.sp) }
             }
             val t = token
             AndroidView(
                 factory = { ctx ->
                     WebView(ctx).apply {
+                        setBackgroundColor(android.graphics.Color.parseColor("#0B1320"))
                         settings.javaScriptEnabled = true
                         settings.domStorageEnabled = true
                         var injected = false
@@ -403,28 +658,41 @@ class MainActivity : AppCompatActivity() {
 
     // ---------- plumbing ----------
 
-    private fun fingerprint(title: String, subtitle: String, cipher: Cipher, then: (Cipher) -> Unit) {
+    /** Fingerprint prompt; with a cipher it unlocks the Keystore key, without one it just confirms it's Josh. */
+    private fun fingerprint(title: String, subtitle: String?, cipher: Cipher?, then: (Cipher?) -> Unit) {
         val prompt = BiometricPrompt(this, ContextCompat.getMainExecutor(this),
             object : BiometricPrompt.AuthenticationCallback() {
                 override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
-                    result.cryptoObject?.cipher?.let(then)
+                    if (cipher == null) then(null) else result.cryptoObject?.cipher?.let(then)
                 }
 
                 override fun onAuthenticationError(code: Int, msg: CharSequence) {
                     busy = false
                     val cancelled = code == BiometricPrompt.ERROR_USER_CANCELED ||
                         code == BiometricPrompt.ERROR_NEGATIVE_BUTTON || code == BiometricPrompt.ERROR_CANCELED
-                    message = if (cancelled) null else msg.toString()
+                    if (!cancelled) error = msg.toString()
                 }
             })
-        prompt.authenticate(
-            BiometricPrompt.PromptInfo.Builder()
-                .setTitle(title).setSubtitle(subtitle)
-                .setAllowedAuthenticators(BIOMETRIC_STRONG)
-                .setNegativeButtonText("Cancel")
-                .build(),
-            BiometricPrompt.CryptoObject(cipher),
-        )
+        val info = BiometricPrompt.PromptInfo.Builder()
+            .setTitle(title).apply { subtitle?.let { setSubtitle(it) } }
+            .setAllowedAuthenticators(BIOMETRIC_STRONG)
+            .setNegativeButtonText("Cancel")
+            .build()
+        if (cipher == null) prompt.authenticate(info) else prompt.authenticate(info, BiometricPrompt.CryptoObject(cipher))
+    }
+
+    private fun loadHistory(): List<Past> = try {
+        val a = JSONArray(getSharedPreferences("ferry", MODE_PRIVATE).getString("history", "[]"))
+        (0 until a.length()).map { a.getJSONObject(it) }
+            .map { Past(it.getString("who"), it.getString("title"), it.getString("answer"), it.getLong("at")) }
+    } catch (e: Exception) {
+        emptyList()
+    }
+
+    private fun saveHistory(h: List<Past>) {
+        val a = JSONArray()
+        h.forEach { a.put(JSONObject().put("who", it.who).put("title", it.title).put("answer", it.answer).put("at", it.at)) }
+        getSharedPreferences("ferry", MODE_PRIVATE).edit().putString("history", a.toString()).apply()
     }
 
     private fun background(work: () -> Unit) = Thread {
@@ -435,19 +703,24 @@ class MainActivity : AppCompatActivity() {
                 busy = false
                 token = null
                 if (Vault.paired(this)) {
-                    message = "Signed out. Unlock again."
+                    error = "For your safety Ferry locked itself. Open it with your fingerprint."
                     screen = Screen.Locked
                 } else {
-                    message = e.message
+                    error = e.message
                 }
             }
         } catch (e: java.io.IOException) {
             runOnUiThread {
                 busy = false
-                message = "Can't reach your dashboard. Check this phone is connected to Tailscale, then try again."
+                if (screen == Screen.Home) {
+                    offline = true
+                } else {
+                    error = "Can't reach your Ferry computer. Check it is switched on, and that the Tailscale " +
+                        "app on this phone is on. Then try again."
+                }
             }
         } catch (e: Exception) {
-            runOnUiThread { busy = false; message = e.message ?: e.toString() }
+            runOnUiThread { busy = false; error = e.message ?: "Something went wrong. Try again." }
         }
     }.start()
 }

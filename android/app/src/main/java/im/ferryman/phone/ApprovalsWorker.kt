@@ -18,8 +18,8 @@ import java.util.concurrent.TimeUnit
 
 /**
  * Every 15 minutes (Android's shortest period), and whenever the app opens: anything new
- * waiting for Josh becomes a notification with its answers as buttons. A button opens the
- * app, which asks for the fingerprint before it answers.
+ * waiting for Josh becomes a notification; tapping it opens the app, where approving asks
+ * for the fingerprint.
  */
 class ApprovalsWorker(ctx: Context, params: WorkerParameters) : Worker(ctx, params) {
     override fun doWork(): Result {
@@ -50,27 +50,31 @@ class ApprovalsWorker(ctx: Context, params: WorkerParameters) : Worker(ctx, para
                 c, key.hashCode(), Intent(c, MainActivity::class.java),
                 PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
             )
+            val who = project.replaceFirstChar { it.uppercase() }
+            val title = item.optString("title")
+            // No answer buttons: approving needs the fingerprint, so a tap opens the card.
+            // On the lock screen only "Ferry needs your answer" shows, never the details.
+            val hidden = NotificationCompat.Builder(c, CHANNEL)
+                .setSmallIcon(R.drawable.ic_notify)
+                .setContentTitle("Ferry needs your answer")
+                .setContentText("Unlock to read it")
+                .build()
             val n = NotificationCompat.Builder(c, CHANNEL)
                 .setSmallIcon(R.drawable.ic_notify)
-                .setContentTitle("$project: ${item.optString("title")}")
-                .setStyle(NotificationCompat.BigTextStyle().bigText(item.optString("why")))
+                .setColor(0xFF3B82F6.toInt())
+                .setContentTitle("$who needs your answer")
+                .setContentText(title)
+                .setStyle(NotificationCompat.BigTextStyle().bigText(title + "\n\n" + item.optString("why")))
+                .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+                .setPublicVersion(hidden)
                 .setContentIntent(open)
                 .setAutoCancel(true)
-            val options = item.optJSONArray("options")
-            for (o in 0 until minOf(3, options?.length() ?: 0)) {
-                val answer = options!!.getString(o)
-                val intent = Intent(c, MainActivity::class.java)
-                    .putExtra("project", project).putExtra("id", id).putExtra("answer", answer)
-                val pi = PendingIntent.getActivity(
-                    c, (key + answer).hashCode(), intent,
-                    PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
-                )
-                n.addAction(0, answer, pi)
-            }
             try {
                 nm.notify(key.hashCode(), n.build())
             } catch (e: SecurityException) { /* notifications not allowed yet */ }
         }
+        // Answered elsewhere: take its notification away.
+        for (gone in seen - now) nm.cancel(gone.hashCode())
         Vault.setSeen(c, now)
         return Result.success()
     }
