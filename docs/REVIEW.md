@@ -32,10 +32,14 @@ A result is closed by the first rule it meets:
 
 | Rule             | Closes a result when                                              |
 |------------------|-------------------------------------------------------------------|
+| `landed`         | the commit it made is already on the project's main (the work landed another way) |
 | `paused-project` | its project is in the `paused` focus tier                         |
 | `stale`          | it has waited longer than N days (`--days`, else `FERRYMAN_REVIEW_STALE_DAYS`, else 21) |
 | `unverified`     | its evidence says "no commit and no diff"                         |
 | `blocked`        | the adversary said `block` **and** the review engine said send back |
+
+The selfheal watchdog runs `ferry review sweep --yes --days 14` on every lead tick, so this
+happens without anyone asking.
 
 Each close is a signed `kill` interrupt on the order whose note names the rule. Nothing is
 deleted and branches are kept. A sweep that cannot sign for one project reports it and

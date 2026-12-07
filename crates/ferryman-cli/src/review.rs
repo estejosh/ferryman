@@ -75,6 +75,9 @@ pub(crate) struct Row {
     /// What the adversary said about this revision, if it was asked.
     pub adversary: Option<Verdict>,
     pub tier: Tier,
+    /// The commit the result made is already on the project's main: the work landed by
+    /// another road, and the result only waits for a verdict nobody needs to give.
+    pub landed: bool,
 }
 
 /// Why a result would be closed.
@@ -84,6 +87,7 @@ pub(crate) enum Rule {
     Stale,
     Unverified,
     Blocked,
+    Landed,
 }
 
 impl Rule {
@@ -93,12 +97,16 @@ impl Rule {
             Self::Stale => "stale",
             Self::Unverified => "unverified",
             Self::Blocked => "blocked",
+            Self::Landed => "landed",
         }
     }
 }
 
 /// The first rule that closes `row`, with the words that go in the kill's note.
 pub(crate) fn sweep_rule(row: &Row, stale_days: i64) -> Option<(Rule, String)> {
+    if row.landed {
+        return Some((Rule::Landed, "its commit is already on main".to_string()));
+    }
     if row.tier == Tier::Paused {
         return Some((Rule::Paused, "the project is paused".to_string()));
     }
@@ -150,6 +158,7 @@ pub(crate) fn rows_in(
     tasks: &[Task],
     tier: Tier,
     now: DateTime<Utc>,
+    repo: Option<&std::path::Path>,
 ) -> Vec<Row> {
     let mut rows = Vec::new();
     for task in tasks {
@@ -186,9 +195,35 @@ pub(crate) fn rows_in(
             engine_accepts,
             adversary,
             tier,
+            landed: repo.is_some_and(|repo| landed(repo, &result.payload)),
         });
     }
     rows
+}
+
+/// Whether the result made a commit and that commit is already on the repository's main
+/// (`origin/main`, else `main`). A result that changed nothing has not landed anything.
+fn landed(repo: &std::path::Path, payload: &serde_json::Value) -> bool {
+    let evidence = &payload["evidence"];
+    let Some(head) = payload["worktree_head"]
+        .as_str()
+        .or_else(|| evidence["head_after"].as_str())
+    else {
+        return false;
+    };
+    if evidence["head_before"].as_str() == Some(head) {
+        return false;
+    }
+    ["origin/main", "main"].iter().any(|main| {
+        ferryman_channel::proc::command("git")
+            .arg("-C")
+            .arg(repo)
+            .args(["merge-base", "--is-ancestor", head, main])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    })
 }
 
 /// Every project here: its route, whether a checkout is on this machine, and its entry.
@@ -215,7 +250,7 @@ fn gather(now: DateTime<Utc>) -> Result<Gathered> {
     for (entry, route) in &found {
         let tier = focus.tier(&entry.project_id, now);
         match ferryman_channel::list_tasks(route) {
-            Ok(tasks) => rows.extend(rows_in(route, &tasks, tier, now)),
+            Ok(tasks) => rows.extend(rows_in(route, &tasks, tier, now, entry.repo.as_deref())),
             Err(error) => eprintln!("review: cannot read {}: {error:#}", entry.project_id),
         }
     }
@@ -673,7 +708,69 @@ mod tests {
             engine_accepts: None,
             adversary: None,
             tier: Tier::Normal,
+            landed: false,
         }
+    }
+
+    #[test]
+    fn a_result_whose_commit_is_on_main_is_closed_first() {
+        let r = Row {
+            landed: true,
+            ..row()
+        };
+        assert_eq!(rule_of(&r), Some(Rule::Landed));
+    }
+
+    #[test]
+    fn landed_reads_git_and_ignores_results_that_changed_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir.path())
+                .args(args)
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "a",
+        ]);
+        let first = git(&["rev-parse", "HEAD"]);
+        git(&["checkout", "-q", "-b", "side"]);
+        git(&[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "b",
+        ]);
+        let side = git(&["rev-parse", "HEAD"]);
+        let made = |head: &str| json!({"worktree_head": head, "evidence": {"head_before": "0000"}});
+        assert!(landed(dir.path(), &made(&first)));
+        assert!(
+            !landed(dir.path(), &made(&side)),
+            "a branch commit has not landed"
+        );
+        assert!(
+            !landed(dir.path(), &made("deadbeef")),
+            "an unknown commit has not landed"
+        );
+        let unchanged = json!({"worktree_head": first, "evidence": {"head_before": first}});
+        assert!(!landed(dir.path(), &unchanged), "no change, nothing landed");
     }
 
     fn rule_of(row: &Row) -> Option<Rule> {
