@@ -2262,12 +2262,10 @@ async fn answer_question(
     let Some(question) = ferryman_channel::questions::read(&route, &id) else {
         return Err((StatusCode::NOT_FOUND, format!("there is no question {id}")));
     };
-    if !ANSWERED_HERE.contains(&question.kind.as_str())
-        && !ferryman_channel::lead::is_lead_question(&question.id)
-    {
+    if !answered_here(&question.kind) && !ferryman_channel::lead::is_lead_question(&question.id) {
         return Err((
             StatusCode::BAD_REQUEST,
-            "only questions about access, head agents, the lead or an agent's ask are answered here".to_string(),
+            "the daily digest is not a question; nothing to answer".to_string(),
         ));
     }
     let answer = body.answer.trim();
@@ -2348,16 +2346,41 @@ async fn answer_question(
     })))
 }
 
-/// The question kinds the dashboard's Approve and Decline buttons answer. `ask` is an
-/// agent's `ferry_ask_human`: a request that needs the master's tap (tier 2 or 3) waits
-/// here as one item with its recommendation, never as a line someone has to type.
-const ANSWERED_HERE: [&str; 5] = [
-    ferryman_channel::questions::ACCESS,
-    ferryman_channel::questions::HEAD,
-    ferryman_channel::questions::SEAT,
-    ferryman_channel::questions::DELEGATE_REVIEW,
-    "ask",
-];
+/// Whether the dashboard's buttons answer a question of this kind: every kind but the
+/// daily digest, which is news, not a question. One list (M2): an agent's `ask`, an access
+/// or seat request, a clarifying question, an adversary block and an engine-policy hold all
+/// wait here, and on the phone app that reads this list, as one item with its options -
+/// never as a line someone has to type.
+fn answered_here(kind: &str) -> bool {
+    kind != ferryman_channel::questions::DIGEST
+}
+
+/// The approvals list, from every project's pending questions: the digest left out, and
+/// the engine-policy holds of one project collapsed into its newest, with how many older
+/// ones it stands for (they are the same "no engine may do this" until the policy changes).
+fn approval_list(
+    pending: Vec<(String, ferryman_channel::questions::Question)>,
+) -> Vec<(String, ferryman_channel::questions::Question, usize)> {
+    let mut out: Vec<(String, ferryman_channel::questions::Question, usize)> = Vec::new();
+    for (project, question) in pending {
+        if !answered_here(&question.kind) {
+            continue;
+        }
+        if question.kind == ferryman_channel::questions::POLICY
+            && let Some(slot) = out
+                .iter_mut()
+                .find(|(p, q, _)| *p == project && q.kind == ferryman_channel::questions::POLICY)
+        {
+            slot.2 += 1;
+            if question.asked_at > slot.1.asked_at {
+                slot.1 = question;
+            }
+            continue;
+        }
+        out.push((project, question, 0));
+    }
+    out
+}
 
 /// GET /api/approvals - everything across the fleet waiting for the master's Approve or
 /// Decline, in plain words, oldest first.
@@ -2377,12 +2400,16 @@ async fn approvals(State(state): State<DashboardState>) -> Json<Value> {
     {
         routes.push((*state.route).clone());
     }
-    for route in routes {
-        let project = route.project_id.clone();
-        for question in ferryman_channel::questions::pending(&route) {
-            if !ANSWERED_HERE.contains(&question.kind.as_str()) {
-                continue;
-            }
+    let pending: Vec<_> = routes
+        .iter()
+        .flat_map(|route| {
+            ferryman_channel::questions::pending(route)
+                .into_iter()
+                .map(|question| (route.project_id.clone(), question))
+        })
+        .collect();
+    {
+        for (project, question, older) in approval_list(pending) {
             let (title, why) = match ferryman_channel::questions::head_candidate(&question) {
                 Some(agent) => (
                     format!("Make {agent} the head agent of {project}"),
@@ -2408,10 +2435,12 @@ async fn approvals(State(state): State<DashboardState>) -> Json<Value> {
                     "project": project,
                     "id": question.id,
                     "title": title,
-                    "why": why,
+                    "why": if older == 0 { why } else { format!("{why} ({older} older hold(s) like it in {project} are folded into this one.)") },
                     "asked_by": question.asked_by,
                     "asked_at": question.asked_at.to_rfc3339(),
                     "options": question.options,
+                    "kind": question.kind,
+                    "older": older,
                 }),
             ));
         }
@@ -6614,6 +6643,52 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn one_list_shows_every_ask_but_the_digest_and_folds_policy_holds() {
+        use ferryman_channel::questions::{ADVERSARY, CLARIFY, DIGEST, POLICY, Question};
+        let q = |id: &str, kind: &str, minute: u32| Question {
+            id: id.into(),
+            project_id: "p".into(),
+            kind: kind.into(),
+            text: id.into(),
+            options: vec!["Approve".into(), "Decline".into()],
+            order_id: None,
+            asked_by: "a".into(),
+            asked_at: chrono::DateTime::parse_from_rfc3339(&format!(
+                "2026-12-07T10:{minute:02}:00Z"
+            ))
+            .unwrap()
+            .to_utc(),
+            signed_by: "a".into(),
+            signature: String::new(),
+        };
+        let pending = vec![
+            ("p".to_string(), q("hold-old", POLICY, 1)),
+            ("p".to_string(), q("why", CLARIFY, 2)),
+            ("p".to_string(), q("news", DIGEST, 3)),
+            ("p".to_string(), q("hold-new", POLICY, 4)),
+            ("q".to_string(), q("hold-q", POLICY, 5)),
+            ("p".to_string(), q("ask", "ask", 6)),
+            ("p".to_string(), q("blocked", ADVERSARY, 7)),
+        ];
+        let shown: Vec<(String, String, usize)> = approval_list(pending)
+            .into_iter()
+            .map(|(p, q, older)| (p, q.id, older))
+            .collect();
+        let want = |p: &str, id: &str, n| (p.to_string(), id.to_string(), n);
+        assert_eq!(
+            shown,
+            vec![
+                want("p", "hold-new", 1),
+                want("p", "why", 0),
+                want("q", "hold-q", 0),
+                want("p", "ask", 0),
+                want("p", "blocked", 0),
+            ]
+        );
+        assert!(!answered_here(DIGEST) && answered_here(CLARIFY) && answered_here("ask"));
+    }
     use axum::{
         body::Body,
         http::{Request, StatusCode},
@@ -10456,12 +10531,13 @@ mod tests {
             StatusCode::NOT_FOUND
         );
 
-        // Another question of another kind is not answered here, however it is worded.
+        // The daily digest is news, not a question: it is not answered here, however it is
+        // worded. (Every other kind is: one list, M2.)
         ferryman_channel::questions::ask(
             &live,
             &team.alice,
-            "clarify-1",
-            ferryman_channel::questions::CLARIFY,
+            "digest-1",
+            ferryman_channel::questions::DIGEST,
             "Which license?",
             &["MIT".to_string()],
             None,
@@ -10470,7 +10546,7 @@ mod tests {
         assert_eq!(
             post(
                 &team.app,
-                "/api/questions/clarify-1/answer",
+                "/api/questions/digest-1/answer",
                 r#"{"answer":"MIT"}"#,
                 Some(&team.token)
             )
