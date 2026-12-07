@@ -1842,6 +1842,35 @@ function phonePanel(dl) {
 }
 
 /* Phones paired through the Ferry app, each with Unpair. */
+/* Test builds: listed and downloaded through api()'s session header, so a plain link is not enough. */
+async function wireTestBuilds() {
+  const box = $("#tb-list");
+  if (!box) return;
+  let files = [];
+  try { files = (await api("/api/test-builds")).files || []; } catch (_) { box.textContent = "none."; return; }
+  box.innerHTML = files.length ? files.map((f) =>
+    `<button class="btn" data-build="${esc(f.name)}">${esc(f.name)} (${(f.size / 1048576).toFixed(1)} MB)</button>`).join(" ") : "none.";
+  for (const btn of box.querySelectorAll("[data-build]")) {
+    btn.addEventListener("click", async () => {
+      const label = btn.textContent;
+      btn.disabled = true;
+      btn.textContent = "Downloading…";
+      try {
+        const res = await fetch(`/api/test-builds/${encodeURIComponent(btn.dataset.build)}`,
+          { headers: { "x-ferryman-dashboard-token": sessionToken || "" } });
+        if (!res.ok) throw new Error(`${res.status}`);
+        const url = URL.createObjectURL(await res.blob());
+        const a = document.createElement("a");
+        a.href = url; a.download = btn.dataset.build;
+        document.body.appendChild(a); a.click(); a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 60000);
+        btn.textContent = label;
+      } catch (err) { btn.textContent = `Failed: ${String(err.message || err).slice(0, 80)}`; }
+      btn.disabled = false;
+    });
+  }
+}
+
 async function wireDevices() {
   const make = $("#tm-pair-code");
   if (make && !make.dataset.wired) {
@@ -1968,6 +1997,13 @@ pages.teammates = async () => {
     </div>
 
     ${dl ? phonePanel(dl) : ""}
+
+    <div class="notice" style="margin-bottom:18px" id="test-builds">
+      <div style="flex:1;min-width:0">
+        <b>Test builds:</b> <span id="tb-list" class="s">loading&hellip;</span>
+        <div class="s" style="color:var(--dim);margin-top:6px">Files in <code>work/test-builds</code> under the ferry root. Tap one to download it, then open it to install.</div>
+      </div>
+    </div>
 
     ${pd ? improvementApprovalsPanel(pd) : ""}
 
@@ -2171,6 +2207,7 @@ function wireTeammates() {
     });
   }
   wireDevices();
+  wireTestBuilds();
   for (const btn of document.querySelectorAll("[data-delegate]")) {
     btn.addEventListener("click", async () => {
       btn.disabled = true;
@@ -3849,8 +3886,8 @@ function wireChat() {
 
 /* ---------- routing and refresh ---------- */
 
-// A link can open a page: /#teammates, and /#phone for the Telegram box (Josh, from his phone).
-let current = location.hash === "#phone" ? "teammates" : (location.hash.slice(1) || "home");
+// A link can open a page: /#teammates, and /#phone or /#test-builds for the boxes Josh uses from his phone.
+let current = ["#phone", "#test-builds"].includes(location.hash) ? "teammates" : (location.hash.slice(1) || "home");
 
 async function render() {
   const main = $("#main");

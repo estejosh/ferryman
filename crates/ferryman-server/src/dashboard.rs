@@ -424,6 +424,8 @@ pub fn router(state: DashboardState) -> Router {
         .route("/phone/ferry.apk", get(phone_apk))
         .route("/phone/version.json", get(phone_version))
         .route("/phone/pair", get(phone_pair_page))
+        .route("/api/test-builds", get(test_builds))
+        .route("/api/test-builds/{name}", get(test_build))
         .route("/api/auth/whoami", get(whoami))
         .route("/api/auth/recover", post(recover_operator))
         .route("/api/auth/status", get(auth_status))
@@ -1414,6 +1416,82 @@ async fn phone_apk() -> Result<axum::response::Response, DashboardError> {
             (
                 axum::http::header::CONTENT_DISPOSITION,
                 "attachment; filename=\"ferry.apk\"",
+            ),
+        ],
+        bytes,
+    )
+        .into_response())
+}
+
+/// `<ferry root>/work/test-builds`: builds the fleet drops for the master to install from a
+/// phone. Unlike the Ferry app these are behind the session (not in `PUBLIC_PATHS`).
+fn test_builds_dir() -> Result<PathBuf, DashboardError> {
+    ferryman_channel::ferry::find_root()
+        .map(|root| root.path.join("work").join("test-builds"))
+        .ok_or((StatusCode::NOT_FOUND, "no ferry root".to_string()))
+}
+
+/// The files directly in `dir` (no folders, no dotfiles), by name, with their sizes.
+fn list_test_builds(dir: &std::path::Path) -> Value {
+    let mut files: Vec<(String, u64)> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let meta = entry.metadata().ok().filter(std::fs::Metadata::is_file)?;
+            let name = entry.file_name().into_string().ok()?;
+            safe_build_name(&name).then_some((name, meta.len()))
+        })
+        .collect();
+    files.sort();
+    json!({ "files": files.iter().map(|(name, size)| json!({ "name": name, "size": size })).collect::<Vec<_>>() })
+}
+
+/// A plain file name: letters, digits, `.`, `-`, `_`, not starting with a dot. Nothing that
+/// can climb out of the folder or break the Content-Disposition header.
+fn safe_build_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('.')
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+}
+
+/// One test build's bytes and content type, or 404.
+fn read_test_build(
+    dir: &std::path::Path,
+    name: &str,
+) -> Result<(&'static str, Vec<u8>), DashboardError> {
+    let not_found = || (StatusCode::NOT_FOUND, "no such test build".to_string());
+    if !safe_build_name(name) {
+        return Err(not_found());
+    }
+    let bytes = std::fs::read(dir.join(name)).map_err(|_| not_found())?;
+    let kind = if name.ends_with(".apk") {
+        "application/vnd.android.package-archive"
+    } else if name.ends_with(".md") || name.ends_with(".txt") {
+        "text/plain; charset=utf-8"
+    } else {
+        "application/octet-stream"
+    };
+    Ok((kind, bytes))
+}
+
+/// GET /api/test-builds - the files in `<ferry root>/work/test-builds`.
+async fn test_builds() -> Result<Json<Value>, DashboardError> {
+    Ok(Json(list_test_builds(&test_builds_dir()?)))
+}
+
+/// GET /api/test-builds/{name} - download one of them.
+async fn test_build(Path(name): Path<String>) -> Result<axum::response::Response, DashboardError> {
+    use axum::response::IntoResponse;
+    let (kind, bytes) = read_test_build(&test_builds_dir()?, &name)?;
+    Ok((
+        [
+            (axum::http::header::CONTENT_TYPE, kind.to_string()),
+            (
+                axum::http::header::CONTENT_DISPOSITION,
+                format!("attachment; filename=\"{name}\""),
             ),
         ],
         bytes,
@@ -6617,6 +6695,8 @@ mod tests {
             "/api/charon",
             "/api/suggestions",
             "/api/setup",
+            "/api/test-builds",
+            "/api/test-builds/x.apk",
         ] {
             let response = app
                 .clone()
@@ -7251,6 +7331,40 @@ mod tests {
     /// Reading the source rather than the router because axum's `Router` does not expose
     /// its paths. Crude, and it holds: a route added without a line in the spec fails
     /// here, which is the whole job.
+    /// Test builds list plain files only and never serve a name that leaves the folder.
+    #[test]
+    fn test_builds_list_files_and_refuse_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("game-1.apk"), b"apk").unwrap();
+        std::fs::write(dir.path().join("CHECKLIST.md"), b"tick").unwrap();
+        std::fs::write(dir.path().join(".hidden"), b"x").unwrap();
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        assert_eq!(
+            list_test_builds(dir.path()),
+            json!({ "files": [{ "name": "CHECKLIST.md", "size": 4 }, { "name": "game-1.apk", "size": 3 }] })
+        );
+        let (kind, bytes) = read_test_build(dir.path(), "game-1.apk").unwrap();
+        assert_eq!(
+            (kind, bytes.as_slice()),
+            ("application/vnd.android.package-archive", &b"apk"[..])
+        );
+        for bad in [
+            "..",
+            "../game-1.apk",
+            r"..\game-1.apk",
+            ".hidden",
+            "sub",
+            "a\"b",
+            "missing.apk",
+        ] {
+            assert_eq!(
+                read_test_build(dir.path(), bad).unwrap_err().0,
+                StatusCode::NOT_FOUND,
+                "{bad}"
+            );
+        }
+    }
+
     #[test]
     fn every_route_is_in_the_openapi_spec() {
         const SOURCE: &str = include_str!("dashboard.rs");

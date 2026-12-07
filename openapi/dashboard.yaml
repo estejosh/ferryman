@@ -143,6 +143,20 @@ paths:
       responses:
         '200': {description: '{"versionCode": N}'}
         '404': {description: not built yet}
+  /api/test-builds:
+    get:
+      summary: Test builds the fleet left in <ferry root>/work/test-builds for the master to install (session required, tailnet only)
+      responses:
+        '200': {description: '{"files": [{"name", "size"}]}'}
+        '401': {description: no active session}
+        '404': {description: no ferry root}
+  /api/test-builds/{name}:
+    get:
+      summary: Download one test build by file name (session required)
+      responses:
+        '200': {description: the file, as an attachment}
+        '401': {description: no active session}
+        '404': {description: no such test build}
   /api/auth/whoami:
     get:
       summary: Report the session's operator, or 401 when there is no live session
