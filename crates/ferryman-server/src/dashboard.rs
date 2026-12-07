@@ -29,6 +29,7 @@ use crate::operators::OperatorStore;
 mod allowance;
 mod apps;
 mod licence;
+mod setup;
 
 const DASHBOARD_HTML: &str = include_str!("dashboard.html");
 
@@ -449,6 +450,9 @@ pub fn router(state: DashboardState) -> Router {
         .route("/api/allowance/auto", post(allowance::allowance_auto))
         .route("/api/licence", get(licence::licence_get))
         .route("/api/licence/activate", post(licence::licence_activate))
+        .route("/api/setup", get(setup::setup_get))
+        .route("/api/setup/connect", post(setup::setup_connect))
+        .route("/api/setup/folder", post(setup::setup_folder))
         .route("/api/roster", get(roster))
         .route("/api/fleet", get(fleet))
         .route("/api/release", get(release))
@@ -6612,6 +6616,7 @@ mod tests {
             "/api/focus",
             "/api/charon",
             "/api/suggestions",
+            "/api/setup",
         ] {
             let response = app
                 .clone()
@@ -6643,6 +6648,8 @@ mod tests {
             ),
             ("/api/team/invite", r#"{"access_days":7}"#),
             ("/api/questions/q1/answer", r#"{"answer":"Renew"}"#),
+            ("/api/setup/connect", "{}"),
+            ("/api/setup/folder", r#"{"folder":"/tmp/x"}"#),
         ] {
             let response = post(&app, path, body, None).await;
             assert_eq!(
@@ -7180,6 +7187,57 @@ mod tests {
             ferryman_channel::seed::phrase_to_seed(phrase).unwrap(),
             seed.expose_bytes()
         );
+    }
+
+    /// Connect another computer: one click turns the iroh lane on with public relays in
+    /// this machine's ferry.toml, making the ferry folder beside the project when there is
+    /// none; a second click changes nothing; a folder that is not a whole path is refused.
+    #[tokio::test]
+    async fn setup_connects_another_computer_over_public_relays() {
+        let dir = tempfile::tempdir().unwrap();
+        ferryman_channel::licensing::use_machine_state_dir_per_thread(
+            dir.path().join("machine-state"),
+        );
+        let route = Arc::new(test_route(dir.path()));
+        let dash = state(&route, false);
+        let app = router(dash.clone());
+        let token = signed_in(&app, &dash).await;
+
+        let before = get_json(&app, "/api/setup", Some(&token)).await;
+        assert!(before["lane"].is_null(), "{before}");
+
+        let response = post(&app, "/api/setup/connect", "{}", Some(&token)).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["changed"], true);
+        assert_eq!(value["lane"], "public");
+        let root = dir.path().join("ferry");
+        let toml = std::fs::read_to_string(root.join("ferry.toml")).unwrap();
+        assert!(toml.contains("enabled = true") && toml.contains("public_relays = true"));
+
+        let again = post(&app, "/api/setup/connect", "{}", Some(&token)).await;
+        let body = again.into_body().collect().await.unwrap().to_bytes();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["changed"], false);
+        assert_eq!(
+            get_json(&app, "/api/setup", Some(&token)).await["lane"],
+            "public"
+        );
+
+        let relative = post(
+            &app,
+            "/api/setup/folder",
+            r#"{"folder":"not/a/whole/path"}"#,
+            Some(&token),
+        )
+        .await;
+        assert_eq!(relative.status(), StatusCode::BAD_REQUEST);
+
+        // A read-only dashboard changes nothing.
+        let read_only = router(state(&route, true));
+        let refused = post(&read_only, "/api/setup/connect", "{}", Some(&token)).await;
+        assert_ne!(refused.status(), StatusCode::OK);
     }
 
     /// Every route the router serves is in the published OpenAPI spec.

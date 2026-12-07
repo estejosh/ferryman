@@ -111,7 +111,12 @@ not know — usually an order issued without `--agent <your enabled name>`.
 
 ## 6. Add another machine
 
-Turn a transport on in `ferry.toml` on both machines first (section 1): with iroh,
+The easy way is the dashboard: open **Setup** and press **Turn on** under "Connect another
+computer" on both machines. That writes `[iroh] enabled = true` and `public_relays = true`
+into `ferry.toml` (making the ferry root if there is none) and shows the pairing step. The
+same page adds another project folder without a terminal.
+
+By hand: turn a transport on in `ferry.toml` on both machines first (section 1): with iroh,
 follow [IROH_LANE.md](IROH_LANE.md). With Syncthing, pair the two machines once — exchanging device IDs is a trust
 decision Ferryman will not make for you — then run steps 1–2 on the other
 machine. `enable` shares the new channel folder with devices Syncthing already

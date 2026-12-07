@@ -12,9 +12,6 @@
 # would rather.
 set -eu
 
-# Finder starts a .command in the user's home directory, not beside the file.
-cd "$(dirname "$0")"
-
 printf '\n  Ferryman setup\n  --------------\n\n'
 
 printf '  Installing Ferryman...\n'
@@ -40,12 +37,22 @@ if [ -z "$EMAIL" ]; then
   exit 1
 fi
 
+# The default is a folder of its own in Documents (or home), never the folder this file
+# sits in: after a download that is Downloads. The dashboard's Setup page adds others.
+DOCS="$HOME/Documents"
+[ -d "$DOCS" ] || DOCS="$HOME"
+DEFAULT="$DOCS/Ferryman/my-project"
+
 printf '\n  Which folder holds the project you want Ferryman to coordinate?\n'
 printf '  Drag the folder onto this window and press Enter, or press Enter to use\n'
-printf '  the folder this file is in.\n\n'
+printf '  %s\n' "$DEFAULT"
+printf '  (you can add other folders later, on the Setup page of the dashboard).\n\n'
 printf 'Folder: '
 read -r PROJECT || PROJECT=""
-[ -n "$PROJECT" ] || PROJECT="$(pwd)"
+if [ -z "$PROJECT" ]; then
+  PROJECT="$DEFAULT"
+  mkdir -p "$PROJECT"
+fi
 # Finder wraps a dragged path in quotes and escapes spaces; undo both.
 PROJECT=$(printf '%s' "$PROJECT" | sed "s/^['\"]//; s/['\"]$//; s/\\\\ / /g")
 

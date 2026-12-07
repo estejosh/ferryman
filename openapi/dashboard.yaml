@@ -1217,3 +1217,22 @@ paths:
       responses:
         '200': {description: the new standing, and a warning if it names another licence ID}
         '400': {description: why the licence was refused, in words a buyer can act on}
+  /api/setup:
+    get:
+      summary: The Setup page - this project's folder, the ferry folder, and how the iroh lane is set (off, public, own, direct or none)
+      responses:
+        '200': {description: project_folder, root and lane}
+  /api/setup/connect:
+    post:
+      summary: Connect another computer - turn the iroh lane on in this machine's ferry.toml with iroh's public relays (a relay already chosen is kept), making the ferry folder beside the project if there is none
+      responses:
+        '200': {description: the Setup view plus whether ferry.toml changed}
+        '403': {description: the dashboard is read-only}
+        '409': {description: ferry.toml could not be changed, and why}
+  /api/setup/folder:
+    post:
+      summary: Put another folder on Ferryman (ferry enable there, with the address already registered); the folder is made if missing
+      responses:
+        '200': {description: the folder, enabled}
+        '400': {description: not a whole path, or the folder could not be made}
+        '409': {description: what ferry enable reported}

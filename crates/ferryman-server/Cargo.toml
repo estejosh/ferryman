@@ -14,6 +14,7 @@ chacha20poly1305.workspace = true
 clap.workspace = true
 ferryman-channel = { path = "../ferryman-channel" }
 ferryman-core = { path = "../ferryman-core" }
+ferryman-ops = { path = "../ferryman-ops" }
 serde.workspace = true
 serde_json.workspace = true
 futures-util.workspace = true

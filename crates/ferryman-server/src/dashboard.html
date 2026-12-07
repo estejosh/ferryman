@@ -421,6 +421,7 @@ textarea.notes:focus{border-color:var(--accent-dim)}
       <button data-page="connect">Connect an AI app <span class="pill">beta</span></button>
       <button data-page="identity">Identity</button>
       <button data-page="licence">Licence</button>
+      <button data-page="setup">Setup</button>
     </div>
   </nav>
 
@@ -2721,6 +2722,69 @@ function wireLicence() {
   });
 }
 
+/* ---------- Setup: project folders and another computer (M12) ---------- */
+
+const LANE_TEXT = {
+  public: "On, through iroh's public relays (the recommended setting).",
+  own: "On, through a relay of your own named in ferry.toml.",
+  direct: "On, direct only: the computers must reach each other without a relay.",
+  none: "On, but no relay is named on this computer.",
+};
+
+pages.setup = async () => {
+  const d = await api("/api/setup");
+  return `
+    <div class="head"><div><h1>Setup</h1>
+      <p>Everything a terminal used to be needed for: where your projects live, and connecting another computer.</p></div></div>
+    <div class="card" style="max-width:720px;margin-bottom:18px">
+      <div class="k">Project folder</div>
+      <p class="s">This project is in <code>${esc(d.project_folder || "")}</code>. To put another folder on Ferryman (your real project, say), give its whole path. It is made if it is not there.</p>
+      <input id="setup-folder" autocomplete="off" spellcheck="false" style="width:100%" placeholder="C:\Users\you\Documents\my-project">
+      <div style="margin-top:10px"><button class="btn primary" id="setup-folder-go">Add this folder</button> <span class="s" id="setup-folder-msg"></span></div>
+    </div>
+    <div class="card" style="max-width:720px">
+      <div class="k">Connect another computer</div>
+      <p class="s">${d.lane ? esc(LANE_TEXT[d.lane] || d.lane) : "Off. Nothing leaves this computer yet."}</p>
+      ${d.lane ? "" : `<button class="btn primary" id="setup-connect">Turn on (public relays, recommended)</button> <span class="s" id="setup-connect-msg"></span>
+      <p class="s" style="color:var(--dim)">Uses iroh's free public relays: no server, no certificate, no token. Files go encrypted between your computers; the relay only passes them on.</p>`}
+      <div class="k" style="margin-top:14px">Then, to pair the other computer</div>
+      <ol class="s">
+        <li>On the other computer, download and open Ferryman-Setup. It installs Ferryman and opens its dashboard.</li>
+        <li>In that dashboard, open Setup and press Turn on there too.</li>
+        <li>Here, open Teammates and make an invite code for that computer, then give it the code (the text the code comes with says what to do there).</li>
+        <li>The change takes effect when Ferryman's worker starts again on each computer; the project then appears on the other one within a minute or two.</li>
+      </ol>
+    </div>`;
+};
+
+function wireSetup() {
+  const connect = $("#setup-connect");
+  if (connect) connect.addEventListener("click", async () => {
+    connect.disabled = true;
+    try {
+      await api("/api/setup/connect", { method: "POST", headers: { "content-type": "application/json" }, body: "{}" });
+      await render();
+    } catch (err) {
+      $("#setup-connect-msg").textContent = `Not turned on: ${err.message}`;
+      connect.disabled = false;
+    }
+  });
+  const go = $("#setup-folder-go");
+  if (go) go.addEventListener("click", async () => {
+    const say = (t) => { $("#setup-folder-msg").textContent = t; };
+    go.disabled = true;
+    say("Setting it up...");
+    try {
+      const r = await api("/api/setup/folder", { method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ folder: $("#setup-folder").value }) });
+      say(`Done: ${r.folder} is on Ferryman. Pick it in the project list.`);
+    } catch (err) {
+      say(`Not added: ${err.message}`);
+    }
+    go.disabled = false;
+  });
+}
+
 pages.engines = async () => {
   const d = await api("/api/stats");
   const rows = d.engines || d.rows || (Array.isArray(d) ? d : []);
@@ -3817,6 +3881,7 @@ async function render() {
   wireApps();
   wireAllowance();
   wireLicence();
+  wireSetup();
 }
 
 // Approve or Decline on the home page: answers the question as the signed-in master.

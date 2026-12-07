@@ -1776,6 +1776,7 @@ dependencies = [
  "ed25519-dalek",
  "ferryman-channel",
  "ferryman-core",
+ "ferryman-ops",
  "fs2",
  "futures-util",
  "hex",

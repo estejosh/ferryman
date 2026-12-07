@@ -41,15 +41,26 @@ if not defined EMAIL (
   goto failed
 )
 
+rem The default is a folder of its own in Documents, never the folder this file sits in:
+rem after a download that is Downloads, and the ferry folder would land beside it there.
+rem Documents is asked of Windows, since OneDrive can move it. The dashboard's Setup page
+rem adds any other folder later.
+set "DOCS="
+for /f "usebackq delims=" %%D in (`powershell -NoProfile -Command "[Environment]::GetFolderPath('MyDocuments')"`) do set "DOCS=%%D"
+if not defined DOCS set "DOCS=%USERPROFILE%\Documents"
+set "DEFAULT=%DOCS%\Ferryman\my-project"
+
 echo.
 echo   Which folder holds the project you want Ferryman to coordinate?
 echo   Drag the folder onto this window and press Enter, or press Enter to use
-echo   the folder this file is in.
+echo   %DEFAULT%
+echo   (you can add other folders later, in the dashboard's Setup page).
 echo.
-set "PROJECT=%~dp0"
+set "PROJECT=%DEFAULT%"
 set /p "PROJECT=Folder: "
 rem Strip the quotes Windows adds when a folder is dragged in.
 set PROJECT=%PROJECT:"=%
+if /i "%PROJECT%"=="%DEFAULT%" if not exist "%PROJECT%" mkdir "%PROJECT%"
 if not exist "%PROJECT%" (
   echo   That folder does not exist: %PROJECT%
   goto failed

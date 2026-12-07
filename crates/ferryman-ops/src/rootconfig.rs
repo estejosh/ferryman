@@ -521,6 +521,61 @@ pub fn set_seat(root: &Root, name: &str, seated: bool) -> Result<bool> {
     Ok(true)
 }
 
+/// Turn this machine's iroh lane on, with iroh's public relays when nothing about relays is
+/// said yet: the recommended default for a new user (docs/IROH_LANE.md). A relay of this
+/// machine's own, `direct_only` or `public_relays` already in the file was somebody's
+/// choice and is kept. Returns whether the file changed.
+///
+/// # Errors
+/// The existing file is not valid TOML (it is not overwritten), or cannot be written.
+pub fn turn_on_iroh(root: &Root) -> Result<bool> {
+    let mut table = read_table(root)?;
+    let iroh = table
+        .entry("iroh")
+        .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+    let Some(iroh) = iroh.as_table_mut() else {
+        bail!("[iroh] in {FILE} is not a table; fix it by hand first");
+    };
+    let mut changed = false;
+    if iroh.get("enabled").and_then(toml::Value::as_bool) != Some(true) {
+        iroh.insert("enabled".into(), toml::Value::Boolean(true));
+        changed = true;
+    }
+    if !["relay_url", "relays", "direct_only", "public_relays"]
+        .iter()
+        .any(|key| iroh.contains_key(*key))
+    {
+        iroh.insert("public_relays".into(), toml::Value::Boolean(true));
+        changed = true;
+    }
+    if changed {
+        write(root, &table)?;
+    }
+    Ok(changed)
+}
+
+/// How this machine's iroh lane carries channels, as the dashboard says it: `None` when the
+/// lane is off, else `"public"`, `"own"` (a relay named here), `"direct"`, or `"none"`
+/// (on, but no relay named here; the fleet's relay list may still name one).
+#[must_use]
+pub fn iroh_lane(root: &Root) -> Option<&'static str> {
+    let table = read_table(root).ok()?;
+    let iroh = table.get("iroh")?.as_table()?;
+    let yes = |key: &str| iroh.get(key).and_then(toml::Value::as_bool) == Some(true);
+    if !yes("enabled") {
+        return None;
+    }
+    Some(if yes("direct_only") {
+        "direct"
+    } else if iroh.contains_key("relay_url") || iroh.contains_key("relays") {
+        "own"
+    } else if yes("public_relays") {
+        "public"
+    } else {
+        "none"
+    })
+}
+
 /// Record how this machine forms a project's remote. Returns whether the file changed.
 ///
 /// # Errors
@@ -765,6 +820,32 @@ mod tests {
         assert_eq!(
             fs::read_to_string(path(&root)).unwrap(),
             "this is [not toml"
+        );
+    }
+
+    #[test]
+    fn turning_iroh_on_picks_public_relays_and_keeps_a_relay_already_chosen() {
+        let (_dir, root) = root();
+        assert_eq!(iroh_lane(&root), None);
+        assert!(turn_on_iroh(&root).unwrap());
+        assert_eq!(iroh_lane(&root), Some("public"));
+        assert!(!turn_on_iroh(&root).unwrap(), "idempotent");
+
+        let (_dir, own) = super::tests::root();
+        fs::write(
+            path(&own),
+            "[iroh]
+enabled = false
+relay_url = \"https://r.example\"
+",
+        )
+        .unwrap();
+        assert!(turn_on_iroh(&own).unwrap());
+        assert_eq!(iroh_lane(&own), Some("own"));
+        assert!(
+            !fs::read_to_string(path(&own))
+                .unwrap()
+                .contains("public_relays")
         );
     }
 }
