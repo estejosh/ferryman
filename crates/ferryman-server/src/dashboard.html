@@ -399,6 +399,7 @@ textarea.notes:focus{border-color:var(--accent-dim)}
       <button data-page="home" aria-current="page">Home</button>
       <button data-page="apps">Apps</button>
       <button data-page="allowance">Leftover allowance</button>
+      <button data-page="gpu">GPU</button>
       <button data-page="tasks">Tasks <span class="pill num" id="count-tasks">0</span></button>
       <button data-page="contracts">Contracts</button>
       <button data-page="review">Needs review <span class="pill num" id="count-review">0</span></button>
@@ -2641,6 +2642,41 @@ pages.allowance = async () => {
     <div class="panel"><div class="row"><div><div class="t">${burner}</div>${report}</div></div>${jobs}</div>`;
 };
 
+// GPU: the mode the lane last sensed here, and the full stop (no GPU work on any machine).
+pages.gpu = async () => {
+  const d = await api("/api/gpu");
+  const m = d.mode;
+  const mode = !m ? "Not sensed yet on this machine."
+    : m.stopped ? "Stopped" : m.away ? "Away: heavy work gets the whole card"
+    : m.paused ? "Present, paused: nothing runs" : "Present: light work only";
+  const button = d.stop
+    ? `<button class="btn primary" data-gpu-stop="false">Resume GPU work</button>`
+    : `<button class="btn" data-gpu-stop="true">Stop all GPU work</button>`;
+  return `<div class="head"><div><h1>GPU</h1>
+      <p><b>Stop all GPU work</b> halts everything on the card, heavy and light, on every machine, until you resume. Jobs already running finish; nothing new starts and model servers are stopped.</p></div>
+      <div class="r">${button}</div></div>
+    <div class="m" id="gpu-msg"></div>
+    <div class="panel"><div class="row"><div>
+      <div class="t">${esc(mode)}</div>
+      ${m && m.reason ? `<div class="m">Why: ${esc(m.reason)}</div>` : ""}
+      ${d.stop ? `<div class="m">Full stop on: ${esc(d.stop)}</div>` : ""}
+    </div></div></div>`;
+};
+
+function wireGpu() {
+  $$("[data-gpu-stop]").forEach((b) => b.addEventListener("click", async () => {
+    b.disabled = true;
+    try {
+      await api("/api/gpu/stop", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ stop: b.dataset.gpuStop === "true" }) });
+      render();
+    } catch (err) {
+      const msg = $("#gpu-msg");
+      if (msg) msg.textContent = `Could not do that: ${err.message}`;
+      b.disabled = false;
+    }
+  }));
+}
+
 function wireAllowance() {
   $$("[data-allowance]").forEach((b) => b.addEventListener("click", async () => {
     const msg = $("#allowance-msg");
@@ -3917,6 +3953,7 @@ async function render() {
   wireApprovals();
   wireApps();
   wireAllowance();
+  wireGpu();
   wireLicence();
   wireSetup();
 }

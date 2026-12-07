@@ -5,7 +5,8 @@
 //! what the fleet is doing and direct it. It is driven by inline buttons: a main menu
 //! (Projects, Engines, Tasks, Self-improve), Approve / Send back / Details on every task
 //! that needs the person, option buttons on the improve loop's questions. `/start` and
-//! `/menu` only show the menu; there are no other commands. Plain text is an order to the
+//! `/menu` only show the menu; `/gpustop` and `/gpugo` flip the GPU full stop; there are no
+//! other commands. Plain text is an order to the
 //! project picked in the chat, or to the default project.
 //!
 //! # Identity, not a password
@@ -559,6 +560,27 @@ impl Bridge {
                 .next()
                 .unwrap_or_default()
                 .to_ascii_lowercase();
+            // The GPU full stop: no GPU work anywhere until /gpugo. A file in the synced
+            // ferryman channel, so this machine's bridge reaches the machine with the card.
+            if let Some(stop) = match command.as_str() {
+                "/gpustop" => Some(true),
+                "/gpugo" => Some(false),
+                _ => None,
+            } {
+                let note = format!(
+                    "{} via telegram, {}",
+                    self.agent.name(),
+                    now.format("%d %b %H:%MZ")
+                );
+                let said = match ferryman_ops::gpu::set_full_stop(stop.then_some(note.as_str())) {
+                    Ok(()) if stop => {
+                        "GPU full stop is on: no GPU work runs until /gpugo.".to_string()
+                    }
+                    Ok(()) => "GPU full stop is off.".to_string(),
+                    Err(error) => format!("Could not do that: {error:#}"),
+                };
+                return vec![send(chat, said, vec![menu_row()])];
+            }
             let (body, buttons) = self.menu(chat);
             let body = if matches!(command.as_str(), "/start" | "/menu") {
                 body

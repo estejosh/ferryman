@@ -143,6 +143,18 @@ paths:
       responses:
         '200': {description: '{"versionCode": N}'}
         '404': {description: not built yet}
+  /api/gpu:
+    get:
+      summary: The GPU lane's mode as last sensed on this machine (away, paused, stopped, reason) and the full stop's note, or null
+      responses:
+        '200': {description: '{"stop": string|null, "mode": {"away", "paused", "stopped", "reason", "sensed_at"}|null}'}
+  /api/gpu/stop:
+    post:
+      summary: 'Full stop on or off: {"stop": true} halts all GPU work on every machine (no grants, servers stopped) until {"stop": false} (session required)'
+      responses:
+        '200': {description: '{"stop": string|null}'}
+        '401': {description: no active session}
+        '500': {description: no ferryman channel on this machine}
   /api/test-builds:
     get:
       summary: Test builds the fleet left in <ferry root>/work/test-builds for the master to install (session required, tailnet only)

@@ -139,12 +139,52 @@ pub const DAY_SECS: u64 = 86_400;
 pub const SENSE_EVERY_SECS: u64 = 30;
 
 /// What the machine shows right now.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Sense {
     /// Seconds since the last keyboard or mouse input. None when it cannot be asked.
     pub input_idle_secs: Option<u64>,
     /// A foreground GPU app (a game, say) is running.
     pub foreground: bool,
+    /// The program of a full-screen window in front (a game, a video): someone is watching.
+    pub fullscreen: Option<String>,
+    /// A call or meeting: the microphone is in use.
+    pub call: bool,
+    /// Snifrig's machine-state file, only when it is fresh. See [`snifrig_state`].
+    pub snifrig: Option<Snifrig>,
+    /// The full stop is on, with its note. See [`full_stop`].
+    pub stop: Option<String>,
+}
+
+/// What snifrig last said about this machine (`<root>/state/machine/<host>.json`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Snifrig {
+    pub present: bool,
+    /// `input`, `fullscreen`, `call` or `away`.
+    pub reason: String,
+}
+
+/// Snifrig writes its state file every 60 s; older than this, it is not running.
+pub const SNIFRIG_FRESH_SECS: u64 = 120;
+
+/// Snifrig's state file, when it was written within [`SNIFRIG_FRESH_SECS`] of `now`.
+#[must_use]
+pub fn snifrig_state(text: &str, now: u64) -> Option<Snifrig> {
+    #[derive(Deserialize)]
+    struct File {
+        updated_at: f64,
+        present: bool,
+        #[serde(default)]
+        present_reason: String,
+    }
+    let file: File = serde_json::from_str(text).ok()?;
+    #[allow(clippy::cast_precision_loss)]
+    let age = now as f64 - file.updated_at;
+    #[allow(clippy::cast_precision_loss)]
+    let fresh = age <= SNIFRIG_FRESH_SECS as f64;
+    fresh.then_some(Snifrig {
+        present: file.present,
+        reason: file.present_reason,
+    })
 }
 
 /// The light budget and the last sensed mode, in `<gpu dir>/light.json`.
@@ -163,8 +203,14 @@ pub struct Light {
     pub frozen: bool,
     /// Last sense: away. False until sensed, which is active.
     pub away: bool,
-    /// Last sense: a foreground GPU app is running.
+    /// Last sense: light work is paused too (a foreground GPU app, a call, a full stop).
     pub foreground: bool,
+    /// Last sense: the full stop is on. Nothing is granted and tenant servers are stopped.
+    #[serde(default)]
+    pub stopped: bool,
+    /// Last sense: why the mode is what it is, for a person.
+    #[serde(default)]
+    pub reason: String,
     /// Last sense: when (0 is never), and the input idle seconds seen.
     pub sensed_at: u64,
     pub input_idle_secs: Option<u64>,
@@ -196,12 +242,32 @@ impl Light {
     }
 
     /// Record one sense at `now`: the daily rise first, then the mode.
-    pub fn sense(&mut self, config: &GpuConfig, sense: Sense, now: u64) {
+    ///
+    /// Josh's rules: a full stop halts everything. A call is present and nothing runs. A
+    /// full-screen app (a game, a video) is present, input or not. Otherwise a fresh snifrig
+    /// file decides present or away; without one, input idle for `active_secs` is away.
+    pub fn sense(&mut self, config: &GpuConfig, sense: &Sense, now: u64) {
         self.raise(config, now);
-        self.away = sense
-            .input_idle_secs
-            .is_some_and(|idle| idle >= config.active_secs);
-        self.foreground = sense.foreground;
+        let said = |reason: &str| sense.snifrig.as_ref().is_some_and(|s| s.reason == reason);
+        let call = sense.call || said("call");
+        let fullscreen = sense
+            .fullscreen
+            .clone()
+            .or_else(|| said("fullscreen").then(|| "(snifrig)".to_string()));
+        let (present, why) = match (&sense.snifrig, sense.input_idle_secs) {
+            (Some(s), _) => (s.present, format!("snifrig-state: {}", s.reason)),
+            (None, Some(idle)) => (idle < config.active_secs, format!("input idle {idle}s")),
+            (None, None) => (true, "input unknown".to_string()),
+        };
+        self.stopped = sense.stop.is_some();
+        self.reason = match (&sense.stop, call, &fullscreen) {
+            (Some(note), _, _) => format!("full stop: {note}"),
+            (None, true, _) => "call (microphone in use)".to_string(),
+            (None, false, Some(exe)) => format!("fullscreen {exe}"),
+            (None, false, None) => why,
+        };
+        self.away = !self.stopped && !call && fullscreen.is_none() && !present;
+        self.foreground = self.stopped || call || sense.foreground;
         self.input_idle_secs = sense.input_idle_secs;
         self.sensed_at = now;
     }
@@ -270,6 +336,146 @@ pub fn state_dir() -> Option<PathBuf> {
     ferryman_channel::licensing::machine_state_dir().map(|dir| dir.join("gpu"))
 }
 
+/// The full stop's file in the home (`ferryman`) channel. While it is there no GPU work runs
+/// on any machine: nothing is granted, light or heavy, and tenant servers are stopped. One
+/// file in a synced channel, so the dashboard on one machine and Telegram on another flip
+/// the same switch. Its text is the note shown in `ferry gpu status`.
+// ponytail: unsigned, so anyone who can write the channel can flip it; sign it like FOCUS
+// if that ever matters. Grants already held run to their end: nothing is killed.
+pub const STOP_FILE: &str = "GPU_STOP";
+
+fn stop_path() -> Option<PathBuf> {
+    ferryman_channel::focus::home_channel().map(|channel| channel.join(STOP_FILE))
+}
+
+/// The full stop's note, when it is on.
+#[must_use]
+pub fn full_stop() -> Option<String> {
+    let note = fs::read_to_string(stop_path()?).ok()?;
+    let note = note.trim();
+    Some(if note.is_empty() { "on" } else { note }.to_string())
+}
+
+/// Turn the full stop on (with a note: who, from where) or off.
+///
+/// # Errors
+/// There is no home channel on this machine, or the file could not be written or removed.
+pub fn set_full_stop(note: Option<&str>) -> Result<()> {
+    let path = stop_path().context("no ferryman channel on this machine for the GPU switch")?;
+    match note {
+        Some(note) => fs::write(&path, format!("{note}\n"))?,
+        None if path.exists() => fs::remove_file(&path)?,
+        None => {}
+    }
+    Ok(())
+}
+
+/// The desk: a full-screen window in front, a call. Windows only; elsewhere neither is seen.
+/// This crate forbids `unsafe`, so the Win32 calls go through PowerShell and `reg`.
+mod desk {
+    use std::path::Path;
+
+    /// Prints the process name of a full-screen window in front, or nothing.
+    /// SHQueryUserNotificationState: 3 = exclusive full screen (D3D), 4 = presentation
+    /// mode, 2 = busy, which a borderless game also shows, so then the window must cover its
+    /// monitor. 1 (locked, screen saver) is never full screen. The desktop is explorer.
+    #[cfg(windows)]
+    const SCRIPT: &str = r#"Add-Type -Name D -Namespace Ferry -MemberDefinition @'
+[DllImport("shell32.dll")] public static extern int SHQueryUserNotificationState(out int s);
+[DllImport("user32.dll")] public static extern System.IntPtr GetForegroundWindow();
+[DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(System.IntPtr h, out uint p);
+[DllImport("user32.dll")] public static extern bool GetWindowRect(System.IntPtr h, [In, Out] int[] r);
+[DllImport("user32.dll")] public static extern System.IntPtr MonitorFromWindow(System.IntPtr h, uint f);
+[DllImport("user32.dll")] public static extern bool GetMonitorInfoW(System.IntPtr m, [In, Out] int[] mi);
+'@
+$s = 0; [void][Ferry.D]::SHQueryUserNotificationState([ref]$s)
+$h = [Ferry.D]::GetForegroundWindow()
+if ($h -eq [System.IntPtr]::Zero) { exit }
+$r = New-Object int[] 4; [void][Ferry.D]::GetWindowRect($h, $r)
+$m = New-Object int[] 10; $m[0] = 40; [void][Ferry.D]::GetMonitorInfoW([Ferry.D]::MonitorFromWindow($h, 2), $m)
+$covers = $r[0] -le $m[1] -and $r[1] -le $m[2] -and $r[2] -ge $m[3] -and $r[3] -ge $m[4]
+if (-not ($s -eq 3 -or $s -eq 4 -or ($s -eq 2 -and $covers))) { exit }
+$p = 0; [void][Ferry.D]::GetWindowThreadProcessId($h, [ref]$p)
+$n = (Get-Process -Id $p -ErrorAction SilentlyContinue).ProcessName
+if ($n -and $n -ne 'explorer') { "$n.exe" }
+"#;
+
+    /// The program of a full-screen window in front, if any. The script is kept in `dir`.
+    #[cfg(windows)]
+    pub fn fullscreen(dir: &Path) -> Option<String> {
+        let script = dir.join("fullscreen.ps1");
+        if std::fs::read_to_string(&script).ok().as_deref() != Some(SCRIPT) {
+            std::fs::create_dir_all(dir).ok()?;
+            std::fs::write(&script, SCRIPT).ok()?;
+        }
+        let out = ferryman_channel::proc::command("powershell")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+            ])
+            .arg(&script)
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .ok()?;
+        let name = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        (!name.is_empty()).then_some(name)
+    }
+
+    #[cfg(not(windows))]
+    pub fn fullscreen(_dir: &Path) -> Option<String> {
+        None
+    }
+
+    /// A call: some app has the microphone open now, per Windows' privacy ConsentStore.
+    // ponytail: the mic, not the call. Dictation or a recorder counts; a meeting only
+    // listened to on mute does not. Known call apps, if the misses matter.
+    #[cfg(windows)]
+    pub fn call() -> bool {
+        const KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone";
+        ferryman_channel::proc::command("reg")
+            .args(["query", KEY, "/s"])
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .is_ok_and(|out| mic_in_use(&String::from_utf8_lossy(&out.stdout), super::now()))
+    }
+
+    #[cfg(not(windows))]
+    pub fn call() -> bool {
+        false
+    }
+
+    /// From `reg query <ConsentStore\microphone> /s`: an app whose LastUsedTimeStart is set and
+    /// LastUsedTimeStop is 0 has the mic open. A start older than a day is an app that
+    /// crashed with it open (Stop stays 0 for good), not a call.
+    pub fn mic_in_use(reg: &str, now: u64) -> bool {
+        // FILETIME: 100 ns ticks since 1601.
+        let day_ago = (now.saturating_sub(86_400) + 11_644_473_600) * 10_000_000;
+        let value = |line: &str| {
+            let hex = line.split_whitespace().last()?.trim_start_matches("0x");
+            u64::from_str_radix(hex, 16).ok()
+        };
+        let (mut start, mut stop) = (None, None);
+        let mut open = false;
+        for line in reg.lines().chain(["HKEY_END"]) {
+            let line = line.trim();
+            if line.starts_with("HKEY_") {
+                open |= start.is_some_and(|s| s >= day_ago) && stop == Some(0);
+                (start, stop) = (None, None);
+            } else if line.starts_with("LastUsedTimeStart") {
+                start = value(line);
+            } else if line.starts_with("LastUsedTimeStop") {
+                stop = value(line);
+            }
+        }
+        open
+    }
+}
+
 /// What someone asking for the card says.
 #[derive(Debug, Clone)]
 pub struct Ask {
@@ -313,6 +519,19 @@ impl Gpu {
     #[must_use]
     pub fn new(dir: PathBuf, config: GpuConfig) -> Self {
         Self { dir, config }
+    }
+
+    /// This machine's lane: the config from the ferry root, the state in the per-user folder.
+    ///
+    /// # Errors
+    /// The `[gpu]` config is not valid, or there is no per-user state folder.
+    pub fn open() -> Result<Self> {
+        let config = match ferryman_channel::ferry::find_root() {
+            Some(root) => GpuConfig::load(&root.path)?,
+            None => GpuConfig::default(),
+        };
+        let dir = state_dir().context("no per-user state directory on this machine")?;
+        Ok(Self::new(dir, config))
     }
 
     /// A lane id that no other asker has: `<who>-<pid>-<n>`.
@@ -378,10 +597,26 @@ impl Gpu {
             return Ok(());
         }
         let sense = self.sense_machine()?;
-        self.locked(|_, light| light.sense(&self.config, sense, now))
+        self.locked(|_, light| light.sense(&self.config, &sense, now))
     }
 
     fn sense_machine(&self) -> Result<Sense> {
+        let input_idle_secs = input_idle_secs();
+        let snifrig = ferryman_channel::ferry::find_root().and_then(|root| {
+            let host = hostname::get().ok()?.to_string_lossy().to_ascii_lowercase();
+            let file = root
+                .path
+                .join("state")
+                .join("machine")
+                .join(format!("{host}.json"));
+            snifrig_state(&fs::read_to_string(file).ok()?, now())
+        });
+        // The full-screen probe costs a PowerShell start, so it runs only when it can change
+        // the answer: snifrig is not saying, and the input alone would call the machine away.
+        let fullscreen = (snifrig.is_none()
+            && input_idle_secs.is_some_and(|idle| idle >= self.config.active_secs))
+        .then(|| desk::fullscreen(&self.dir))
+        .flatten();
         let foreground = {
             let names = process_names();
             let wanted: Vec<String> = self
@@ -397,8 +632,12 @@ impl Gpu {
                 || !self.unmanaged_now()?.is_empty()
         };
         Ok(Sense {
-            input_idle_secs: input_idle_secs(),
+            input_idle_secs,
             foreground,
+            fullscreen,
+            call: desk::call(),
+            snifrig,
+            stop: full_stop(),
         })
     }
 
@@ -425,10 +664,14 @@ impl Gpu {
     /// # Errors
     /// The lane's state could not be read or written.
     pub fn tick(&self, now: u64, alive: impl Fn(u32) -> bool) -> Result<Vec<TenantAction>> {
-        self.with(|lane| {
+        self.locked(|lane, light| {
             lane.reap(now, alive);
             let mut actions = lane.schedule(now);
-            actions.extend(lane.stop_idle_tenants(now));
+            actions.extend(if light.stopped {
+                lane.stop_all_tenants()
+            } else {
+                lane.stop_idle_tenants(now)
+            });
             actions
         })
     }
@@ -852,24 +1095,167 @@ mod tests {
         Sense {
             input_idle_secs: idle,
             foreground,
+            ..Sense::default()
         }
+    }
+
+    /// (away, light paused, stopped, reason) after one sense.
+    fn decide(s: &Sense) -> (bool, bool, bool, String) {
+        let config = GpuConfig::default();
+        let mut light = Light::default();
+        light.sense(&config, s, 100);
+        let paused = light.cap(&config).is_some_and(|c| c.paused);
+        (light.away, paused, light.stopped, light.reason)
+    }
+
+    #[test]
+    fn presence_follows_joshs_rules() {
+        let idle = Some(GpuConfig::default().active_secs);
+        let away = sense(idle, false);
+        assert_eq!(
+            decide(&away),
+            (true, false, false, "input idle 1200s".into())
+        );
+        assert_eq!(
+            decide(&sense(Some(5), false)),
+            (false, false, false, "input idle 5s".into())
+        );
+        // A full-screen game or video with no input: present, light work only.
+        let game = Sense {
+            fullscreen: Some("game.exe".into()),
+            ..away.clone()
+        };
+        assert_eq!(
+            decide(&game),
+            (false, false, false, "fullscreen game.exe".into())
+        );
+        // A call: present, and nothing at all runs.
+        let call = Sense {
+            call: true,
+            ..away.clone()
+        };
+        assert_eq!(
+            decide(&call),
+            (false, true, false, "call (microphone in use)".into())
+        );
+        // A fresh snifrig file decides present or away, whatever the input says.
+        let fresh = |present: bool, reason: &str| Sense {
+            snifrig: Some(Snifrig {
+                present,
+                reason: reason.into(),
+            }),
+            ..sense(Some(0), false)
+        };
+        assert_eq!(
+            decide(&fresh(false, "away")),
+            (true, false, false, "snifrig-state: away".into())
+        );
+        assert!(decide(&fresh(true, "call")).1, "snifrig's call pauses too");
+        assert!(!decide(&fresh(true, "fullscreen")).0);
+        // The full stop beats everything, away included.
+        let stop = Sense {
+            stop: Some("josh via dashboard".into()),
+            ..away
+        };
+        assert_eq!(
+            decide(&stop),
+            (false, true, true, "full stop: josh via dashboard".into())
+        );
+    }
+
+    #[test]
+    fn snifrig_is_trusted_only_while_fresh() {
+        let text = r#"{"updated_at":1000,"present":false,"present_reason":"away","idle_secs":9.5}"#;
+        let got = snifrig_state(text, 1000 + SNIFRIG_FRESH_SECS).unwrap();
+        assert_eq!((got.present, got.reason.as_str()), (false, "away"));
+        assert!(
+            snifrig_state(text, 1001 + SNIFRIG_FRESH_SECS).is_none(),
+            "stale"
+        );
+        assert!(snifrig_state("not json", 1000).is_none());
+    }
+
+    #[test]
+    fn the_mic_is_in_use_when_an_app_started_it_and_has_not_stopped() {
+        let now = 1_796_500_000;
+        let ft = |unix: u64| format!("{:#x}", (unix + 11_644_473_600) * 10_000_000);
+        let reg = |start: u64, stop: &str| {
+            [
+                "HKEY_CURRENT_USER/x/microphone".to_string(),
+                "    Value    REG_SZ    Allow".to_string(),
+                String::new(),
+                "HKEY_CURRENT_USER/x/microphone/NonPackaged/C:#zoom.exe".to_string(),
+                format!("    LastUsedTimeStart    REG_QWORD    {}", ft(start)),
+                format!("    LastUsedTimeStop    REG_QWORD    {stop}"),
+            ]
+            .join(
+                "
+",
+            )
+        };
+        assert!(desk::mic_in_use(&reg(now - 60, "0x0"), now));
+        assert!(
+            !desk::mic_in_use(&reg(now - 60, &ft(now - 5)), now),
+            "stopped"
+        );
+        assert!(
+            !desk::mic_in_use(&reg(now - 90_000, "0x0"), now),
+            "crashed a day ago"
+        );
+        assert!(!desk::mic_in_use("", now));
+    }
+
+    #[test]
+    fn a_full_stop_grants_nothing_and_stops_every_tenant() {
+        let dir = tempfile::tempdir().unwrap();
+        let gpu = gpu(
+            dir.path(),
+            "[gpu.tenants.llm]
+start = \"start-llm\"
+stop = \"stop-llm\"
+",
+        );
+        gpu.enqueue(&ask("a", "llm", 1), 0).unwrap();
+        assert_eq!(
+            gpu.tick(0, |_| true).unwrap(),
+            [TenantAction::Start("llm".into())]
+        );
+        gpu.enqueue(&ask("b", "x", 1), 1).unwrap();
+        let stop = Sense {
+            stop: Some("test".into()),
+            ..Sense::default()
+        };
+        gpu.locked(|_, light| light.sense(&gpu.config, &stop, 2))
+            .unwrap();
+        assert_eq!(
+            gpu.tick(3, |_| true).unwrap(),
+            [TenantAction::Stop("llm".into())]
+        );
+        // Released straight in the lane: `release` senses the real machine.
+        gpu.with(|lane| lane.release("a", 4)).unwrap();
+        gpu.tick(4, |_| true).unwrap();
+        assert!(holder_ids(&gpu).is_empty(), "b waits while stopped");
+        gpu.locked(|_, light| light.sense(&gpu.config, &Sense::default(), 5))
+            .unwrap();
+        gpu.tick(6, |_| true).unwrap();
+        assert_eq!(holder_ids(&gpu), ["b"]);
     }
 
     #[test]
     fn the_light_budget_starts_rises_a_step_a_day_and_stays_after_a_complaint() {
         let config = GpuConfig::default();
         let (mut light, t0) = (Light::default(), 1_000_000);
-        light.sense(&config, sense(Some(0), false), t0);
+        light.sense(&config, &sense(Some(0), false), t0);
         assert_eq!(light.budget(&config), 8192);
-        light.sense(&config, sense(Some(0), false), t0 + DAY_SECS - 1);
+        light.sense(&config, &sense(Some(0), false), t0 + DAY_SECS - 1);
         assert_eq!(light.budget(&config), 8192, "no rise before a day");
-        light.sense(&config, sense(Some(0), false), t0 + DAY_SECS);
+        light.sense(&config, &sense(Some(0), false), t0 + DAY_SECS);
         assert_eq!(light.budget(&config), 10240);
         // Three days in all: two steps are owed for the days since the last rise.
-        light.sense(&config, sense(Some(0), false), t0 + 3 * DAY_SECS + 5);
+        light.sense(&config, &sense(Some(0), false), t0 + 3 * DAY_SECS + 5);
         assert_eq!(light.budget(&config), 14336);
         assert_eq!(light.complain(&config, t0 + 3 * DAY_SECS + 6), 12288);
-        light.sense(&config, sense(Some(0), false), t0 + 10 * DAY_SECS);
+        light.sense(&config, &sense(Some(0), false), t0 + 10 * DAY_SECS);
         assert_eq!(light.budget(&config), 12288, "frozen after a complaint");
         assert!(light.frozen);
     }
@@ -882,9 +1268,9 @@ mod tests {
         };
         let mut light = Light::default();
         let idle_long = config.active_secs;
-        light.sense(&config, sense(Some(idle_long), false), 10);
+        light.sense(&config, &sense(Some(idle_long), false), 10);
         assert_eq!(light.cap(&config), None, "away: no cap, the whole card");
-        light.sense(&config, sense(Some(60), false), 20);
+        light.sense(&config, &sense(Some(60), false), 20);
         assert_eq!(
             light.cap(&config),
             Some(Cap {
@@ -892,13 +1278,13 @@ mod tests {
                 paused: false
             })
         );
-        light.sense(&config, sense(None, false), 30);
+        light.sense(&config, &sense(None, false), 30);
         assert_eq!(
             light.cap(&config).map(|c| c.max),
             Some(8192),
             "unknown input is active"
         );
-        light.sense(&config, sense(Some(60), true), 40);
+        light.sense(&config, &sense(Some(60), true), 40);
         assert!(light.cap(&config).is_some_and(|c| c.paused));
         // The card's own budget is the ceiling for the light budget.
         let small = GpuConfig {

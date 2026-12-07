@@ -59,23 +59,21 @@ pub enum GpuCommand {
     /// Light work is too heavy for the person at the machine. The light budget drops one
     /// step and stays there; it stops rising. The Telegram button calls this.
     Complain,
+    /// Full stop: no GPU work at all (heavy or light, servers stopped, no grants) on any
+    /// machine until `ferry gpu go`. The dashboard's GPU page and Telegram /gpustop do this.
+    Stop {
+        /// Shown in `ferry gpu status`.
+        #[arg(long, default_value = "ferry gpu stop")]
+        note: String,
+    },
+    /// Lift the full stop.
+    Go,
     /// Put a waiting request first in line, or give it a priority. The master's lever.
     Bump {
         id: String,
         #[arg(long)]
         priority: Option<i64>,
     },
-}
-
-fn open() -> Result<Gpu> {
-    let root = ferryman_channel::ferry::find_root().map(|root| root.path);
-    let config = match &root {
-        Some(root) => GpuConfig::load(root)?,
-        None => GpuConfig::default(),
-    };
-    let dir =
-        ferryman_ops::gpu::state_dir().context("no per-user state directory on this machine")?;
-    Ok(Gpu::new(dir, config))
 }
 
 fn wait_for(secs: Option<u64>) -> Wait {
@@ -85,25 +83,22 @@ fn wait_for(secs: Option<u64>) -> Wait {
     }
 }
 
-/// `12s`, `34m`, `2h 5m`.
-fn ago(secs: u64) -> String {
-    match secs {
-        s if s < 120 => format!("{s}s"),
-        s if s < 7200 => format!("{}m", s / 60),
-        s => format!("{}h {}m", s / 3600, s % 3600 / 60),
-    }
-}
-
 /// The mode and the light budget, as lines a person reads.
 fn mode_lines(light: &Light, config: &GpuConfig) -> Vec<String> {
-    let idle = light.input_idle_secs;
-    let mode = match (light.away, idle) {
-        (true, idle) => format!(
-            "mode: away, no input for {} (heavy work gets the whole card)",
-            ago(idle.unwrap_or(0))
-        ),
-        (false, Some(idle)) => format!("mode: active, input {} ago (light work only)", ago(idle)),
-        (false, None) => "mode: active, input unknown (light work only)".to_string(),
+    let mode = if light.stopped {
+        format!(
+            "mode: STOPPED - {} (no GPU work at all; `ferry gpu go` lifts it)",
+            light.reason
+        )
+    } else if light.away {
+        format!(
+            "mode: away - {} (heavy work gets the whole card)",
+            light.reason
+        )
+    } else if light.foreground {
+        format!("mode: present, paused - {} (nothing runs)", light.reason)
+    } else {
+        format!("mode: present - {} (light work only)", light.reason)
     };
     let mut budget = format!("light budget: {} MB", light.budget(config));
     if light.frozen {
@@ -114,9 +109,6 @@ fn mode_lines(light: &Light, config: &GpuConfig) -> Vec<String> {
             config.light_step_mb
         );
     }
-    if !light.away && light.foreground {
-        budget += ", PAUSED: a foreground GPU app is running";
-    }
     vec![mode, budget]
 }
 
@@ -126,7 +118,7 @@ fn mode_lines(light: &Light, config: &GpuConfig) -> Vec<String> {
 /// The lane could not be opened, the request was refused or timed out, or the command
 /// could not be started.
 pub fn command(command: GpuCommand) -> Result<i32> {
-    let gpu = open()?;
+    let gpu = Gpu::open()?;
     match command {
         GpuCommand::Run {
             tenant,
@@ -186,6 +178,16 @@ pub fn command(command: GpuCommand) -> Result<i32> {
             }
             Ok(0)
         }
+        GpuCommand::Stop { note } => {
+            ferryman_ops::gpu::set_full_stop(Some(&note))?;
+            println!("gpu: full stop is on; no GPU work runs until `ferry gpu go`");
+            Ok(0)
+        }
+        GpuCommand::Go => {
+            ferryman_ops::gpu::set_full_stop(None)?;
+            println!("gpu: full stop is off");
+            Ok(0)
+        }
         GpuCommand::Complain => {
             let budget = gpu.complain(ferryman_ops::gpu::now())?;
             println!("gpu: light budget is {budget} MB and stays there (it no longer rises)");
@@ -204,7 +206,9 @@ pub fn command(command: GpuCommand) -> Result<i32> {
                     .map(|p| json!({"pid": p.pid, "name": p.name, "vram_mb": p.vram_mb}))
                     .collect();
                 let mode = json!({
-                    "mode": if light.away { "away" } else { "active" },
+                    "mode": if light.stopped { "stopped" } else if light.away { "away" } else { "active" },
+                    "reason": light.reason,
+                    "stopped": light.stopped,
                     "input_idle_secs": light.input_idle_secs,
                     "foreground_running": light.foreground,
                     "light_budget_mb": light.budget(&gpu.config),

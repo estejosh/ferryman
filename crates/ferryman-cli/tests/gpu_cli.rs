@@ -143,3 +143,29 @@ fn a_complaint_drops_the_light_budget_and_status_shows_the_mode_and_budget() {
     let mode = json["mode"]["mode"].as_str().unwrap_or_default();
     assert!(mode == "away" || mode == "active", "{mode}");
 }
+
+#[test]
+fn the_full_stop_shows_in_status_until_it_is_lifted() {
+    let w = world();
+    let channel = w.root.join("comms").join("ferryman-ferryman");
+    fs::create_dir_all(&channel).unwrap();
+    ferryman_channel::ferry::Root {
+        path: w.root.clone(),
+    }
+    .adopt("ferryman", &channel, None)
+    .unwrap();
+    let stop = w.ferry(&["gpu", "stop", "--note", "test stop"]);
+    assert!(stop.status.success(), "{}", err(&stop));
+    assert!(channel.join("GPU_STOP").exists());
+    let status = out(&w.ferry(&["gpu", "status"]));
+    assert!(
+        status.contains("mode: STOPPED - full stop: test stop"),
+        "{status}"
+    );
+    assert!(w.ferry(&["gpu", "go"]).status.success());
+    let status = out(&w.ferry(&["gpu", "status"]));
+    assert!(
+        !status.contains("STOPPED") && status.contains("mode: "),
+        "{status}"
+    );
+}

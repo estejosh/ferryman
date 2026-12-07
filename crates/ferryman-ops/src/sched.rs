@@ -374,6 +374,14 @@ impl Lane {
         stopped
     }
 
+    /// Stop every tenant now, busy or not (the full stop).
+    pub fn stop_all_tenants(&mut self) -> Vec<TenantAction> {
+        std::mem::take(&mut self.tenants)
+            .into_keys()
+            .map(TenantAction::Stop)
+            .collect()
+    }
+
     /// A tenant that could not be started is not up: the next request starts it again.
     pub fn forget_tenant(&mut self, name: &str) {
         self.tenants.remove(name);

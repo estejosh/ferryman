@@ -424,6 +424,8 @@ pub fn router(state: DashboardState) -> Router {
         .route("/phone/ferry.apk", get(phone_apk))
         .route("/phone/version.json", get(phone_version))
         .route("/phone/pair", get(phone_pair_page))
+        .route("/api/gpu", get(gpu_get))
+        .route("/api/gpu/stop", post(gpu_stop))
         .route("/api/test-builds", get(test_builds))
         .route("/api/test-builds/{name}", get(test_build))
         .route("/api/auth/whoami", get(whoami))
@@ -1475,6 +1477,42 @@ fn read_test_build(
         "application/octet-stream"
     };
     Ok((kind, bytes))
+}
+
+/// GET /api/gpu - the GPU lane's mode as last sensed here, and the full stop.
+async fn gpu_get() -> Json<Value> {
+    let light = ferryman_ops::gpu::Gpu::open()
+        .and_then(|gpu| gpu.light())
+        .ok();
+    Json(json!({
+        "stop": ferryman_ops::gpu::full_stop(),
+        "mode": light.map(|l| json!({
+            "away": l.away, "paused": l.foreground, "stopped": l.stopped,
+            "reason": l.reason, "sensed_at": l.sensed_at,
+        })),
+    }))
+}
+
+#[derive(Deserialize)]
+struct GpuStopBody {
+    stop: bool,
+}
+
+/// POST /api/gpu/stop - the full stop on (`{"stop": true}`) or off, as the signed-in operator.
+async fn gpu_stop(
+    State(state): State<DashboardState>,
+    headers: HeaderMap,
+    Json(body): Json<GpuStopBody>,
+) -> Result<Json<Value>, DashboardError> {
+    let who = session_identity(&state, &headers)?;
+    let note = format!(
+        "{} via dashboard, {}",
+        who.name(),
+        chrono::Utc::now().format("%d %b %H:%MZ")
+    );
+    ferryman_ops::gpu::set_full_stop(body.stop.then_some(note.as_str()))
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
+    Ok(Json(json!({ "stop": ferryman_ops::gpu::full_stop() })))
 }
 
 /// GET /api/test-builds - the files in `<ferry root>/work/test-builds`.

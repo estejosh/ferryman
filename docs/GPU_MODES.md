@@ -10,6 +10,20 @@ pass of the lane (at most every 30 seconds):
   admitted: a request whose video memory is at most the **light budget**. A bigger request
   waits in the line for away and does not hold up the light work behind it.
 
+Who counts as present, in order (the reason shows in `ferry gpu status`):
+
+1. **Full stop** (`ferry gpu stop`, the dashboard's GPU page, Telegram `/gpustop`): nothing at
+   all is granted, heavy or light, and tenant servers are stopped, until `ferry gpu go`
+   (`/gpugo`, Resume). It is the file `GPU_STOP` in the ferryman channel, so it reaches every
+   machine. Grants already held run to their end.
+2. **Call**: an app has the microphone open (Windows privacy ConsentStore). Present, and
+   nothing runs, light work included.
+3. **Full-screen app** in front (a game or a video, exclusive or borderless): present, input
+   or not. Light work still runs within the light budget.
+4. **Snifrig's state file** `<root>/state/machine/<host>.json`, when written within 2 minutes:
+   its `present` decides.
+5. Otherwise the input idle time against `active_secs`.
+
 The lane is still one line with one grant at a time (`width`). The modes only change which
 requests may take the card.
 
