@@ -108,6 +108,17 @@ ANSWERS["tap-r4"] = "approve"
 assert "routed to Crane" in charon.check_taps()[0]
 assert charon.taps() == {}
 
+# Wish route: "build this into <project>" is filed as a signed draft by `ferry wish` (no model) and the
+# request ends with its id. A phrase naming no project here is no wish and goes on as an ordinary request.
+(charon.COMMS / "demo-ferryman").mkdir(parents=True, exist_ok=True)
+request("w1", "Please build this into demo: dark mode")
+request("w2", "build this into nowhere: x")
+assert [i[0] for i in charon.waiting() if i[2] in ("w1", "w2")] == ["wish"], charon.waiting()
+left = charon.file_wishes([i for i in charon.waiting() if i[2] == "w1"])
+filed = next(c for c in calls if c[:1] == ("wish",))
+assert filed[2:] == ("--project", "demo", "--via", "charon") and left == [], (filed, left)
+assert charon.ended(CH, "w1")
+
 # Replay of the four Hone items of 4 Dec as they were filed. Their recorded rejects said "Cerberus only",
 # "Ash's job only" or "superseded": a routine request is routed to Ichabod instead, the superseded one closes.
 HONE = {

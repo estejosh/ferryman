@@ -1,24 +1,19 @@
 # Wishes
 
-Say "this should be built into <project>" anywhere Ferryman listens and it is saved as a
-draft order, so the head can see it and turn it into work. No agent has to remember to file
-anything.
+A request that says "build this into <project>" is saved as a draft order, so the head can see it
+and turn it into work. Charon does it (its wish route); no other inbound path captures wishes, so a
+request is handled once.
 
 ## What counts
 
-Every inbound path passes what a person says through one capture step:
+Charon (`scripts/charon.py`) sees every request a project files. When the request text has a firm
+phrase naming a project in this fleet (`build this into`, `should be built into`, `this should be in`),
+Charon runs `ferry wish "<text>" --project <project> --via charon` with no model, then ends the request
+with the new draft's id. If the draft cannot be filed (the asker is not an operator there), the request
+goes on to Charon's normal judgment as an ask. You can also run `ferry wish` yourself.
 
-| Path | Where it hooks in |
-|---|---|
-| `ferry channel send` | after the message is written; the reply is printed to the sender |
-| MCP `ferry_talk post` | the reply carries `wish` |
-| answers to `ferry_ask_human` | when the master answers, the asker is messaged |
-| Telegram bridge | replaces the order the line would have become |
-| mail lane | messages that arrive in a bundle; the reply is sent back to the sender in the channel |
-| dashboard chat | the reply is added to the same thread |
-| `ferry wish "<text>" [--project <p>]` | the same step, from the command line |
+`ferry wish` treats a message as a wish when it:
 
-A message is a wish when it:
 
 - starts with `/wish [<project>] <text>`, or
 - contains a firm phrase naming a project this channel serves. Defaults: `build this into <project>`,
@@ -28,7 +23,7 @@ A message is a wish when it:
   original words) or `no` drops it with a reply. A cheap judge engine may settle these instead; no
   judge is wired in yet, so today every soft match is asked.
 
-Only operators and the project's master may file wishes. Anyone else who uses a wish phrase is told
+Only operators and the project's master may file wishes (add `charon` to `operators` in `wishes.toml` for its route). Anyone else who uses a wish phrase is told
 they are not an operator, and nothing is filed.
 
 ## What is filed

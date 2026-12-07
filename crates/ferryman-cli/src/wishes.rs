@@ -72,6 +72,7 @@ pub(crate) fn wish_command(
     project: Option<&str>,
     workspace: Option<PathBuf>,
     from: Option<String>,
+    via: &str,
 ) -> Result<()> {
     let route = route_of(workspace)?;
     let who = ferryman_ops::identity::resolve(from, &route.attachment)?;
