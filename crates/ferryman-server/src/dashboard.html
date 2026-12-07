@@ -386,6 +386,7 @@ textarea.notes:focus{border-color:var(--accent-dim)}
     <select class="proj mono" id="project" aria-label="Project"></select>
     <div class="search"><input id="search" type="search" placeholder="Filter tasks, agents and activity" aria-label="Filter"></div>
     <div class="spacer"></div>
+    <button class="btn" id="gpu-pause" type="button" hidden title="Stops all GPU work on every machine until you resume">Pause all GPU</button>
     <div class="sync"><span class="dot" id="sync-dot"></span><span id="sync-text">Checking</span></div>
     <div class="who">
       <span class="avatar" id="me-avatar">–</span>
@@ -3931,7 +3932,34 @@ function wireChat() {
 // A link can open a page: /#teammates, and /#phone or /#test-builds for the boxes Josh uses from his phone.
 let current = ["#phone", "#test-builds"].includes(location.hash) ? "teammates" : (location.hash.slice(1) || "home");
 
+// The one GPU pause, in the top bar of every page (phone too): heavy and light work, every
+// machine, model servers stopped; it stays until Resume. Hidden until the GPU state reads.
+async function refreshGpuPause() {
+  const b = $("#gpu-pause");
+  if (!b) return;
+  try {
+    const d = await api("/api/gpu");
+    b.hidden = false;
+    b.dataset.stopped = d.stop ? "1" : "";
+    b.textContent = d.stop ? "GPU paused · Resume" : "Pause all GPU";
+    b.classList.toggle("primary", !!d.stop);
+  } catch (_) { b.hidden = true; }
+}
+$("#gpu-pause").addEventListener("click", async () => {
+  const b = $("#gpu-pause");
+  const stop = !b.dataset.stopped;
+  b.disabled = true;
+  try {
+    await api("/api/gpu/stop", { method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ stop }) });
+  } catch (err) { b.textContent = `Could not: ${String(err.message || err).slice(0, 40)}`; }
+  b.disabled = false;
+  await refreshGpuPause();
+  if (current === "gpu") render();
+});
+
 async function render() {
+  refreshGpuPause();
   const main = $("#main");
   try {
     if (!pages[current]) current = "home";
