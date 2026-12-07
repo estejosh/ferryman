@@ -55,7 +55,13 @@ pub struct DashboardState {
     /// Short pairing codes shown on this computer, each good once for [`TICKET_LIFE`], so a
     /// phone pairs without the password ever being typed on it.
     tickets: Arc<Mutex<Tickets>>,
+    /// Download links for test builds: secret -> file name and when it was minted. A link
+    /// works without a session for [`DOWNLOAD_LIFE`], so a phone opens it in its own
+    /// browser (the Ferry app's web view cannot save a file).
+    downloads: Arc<Mutex<HashMap<String, (String, Instant)>>>,
 }
+
+const DOWNLOAD_LIFE: Duration = Duration::from_secs(900);
 
 /// Pairing code -> who it signs in as, and when it was minted.
 type Tickets = HashMap<String, (Arc<AgentIdentity>, Instant)>;
@@ -88,6 +94,7 @@ impl DashboardState {
             create_rate: RateLimiter::new(10, Duration::from_secs(3600)),
             bootstrap: Arc::new(Mutex::new(bootstrap)),
             tickets: Arc::new(Mutex::new(HashMap::new())),
+            downloads: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -388,7 +395,7 @@ async fn require_session(
     // as the Host guard's `starts_with("127.")` two functions down: `/api/auth/login` as a
     // prefix would also open `/api/auth/login/../tasks`-shaped paths and anything later
     // nested beneath it.
-    if PUBLIC_PATHS.contains(&request.uri().path()) {
+    if PUBLIC_PATHS.contains(&request.uri().path()) || is_download_link(request.uri().path()) {
         return next.run(request).await;
     }
     if state
@@ -428,6 +435,8 @@ pub fn router(state: DashboardState) -> Router {
         .route("/api/gpu/stop", post(gpu_stop))
         .route("/api/test-builds", get(test_builds))
         .route("/api/test-builds/{name}", get(test_build))
+        .route("/api/test-builds/{name}/link", post(test_build_link))
+        .route("/dl/{secret}", get(test_build_by_link))
         .route("/api/auth/whoami", get(whoami))
         .route("/api/auth/recover", post(recover_operator))
         .route("/api/auth/status", get(auth_status))
@@ -1535,6 +1544,49 @@ async fn test_build(Path(name): Path<String>) -> Result<axum::response::Response
         bytes,
     )
         .into_response())
+}
+
+/// `/dl/<64 hex>` and nothing else: the secret is the gate, checked by the handler.
+fn is_download_link(path: &str) -> bool {
+    path.strip_prefix("/dl/")
+        .is_some_and(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// POST /api/test-builds/{name}/link — a link to one test build that works without a
+/// session for [`DOWNLOAD_LIFE`], for a phone's own browser.
+async fn test_build_link(
+    State(state): State<DashboardState>,
+    Path(name): Path<String>,
+) -> Result<Json<Value>, DashboardError> {
+    read_test_build(&test_builds_dir()?, &name)?; // 404 now, not when the phone opens it
+    let mut bytes = [0u8; 32];
+    rand::Rng::fill_bytes(&mut rand::rng(), &mut bytes);
+    let secret = hex::encode(bytes);
+    let mut links = state.downloads.lock().unwrap();
+    links.retain(|_, (_, at)| at.elapsed() < DOWNLOAD_LIFE);
+    links.insert(secret.clone(), (name, Instant::now()));
+    Ok(Json(
+        json!({ "url": format!("/dl/{secret}"), "minutes": DOWNLOAD_LIFE.as_secs() / 60 }),
+    ))
+}
+
+/// GET /dl/{secret} — the file a download link names, while the link is live.
+async fn test_build_by_link(
+    State(state): State<DashboardState>,
+    Path(secret): Path<String>,
+) -> Result<axum::response::Response, DashboardError> {
+    let name = {
+        let mut links = state.downloads.lock().unwrap();
+        links.retain(|_, (_, at)| at.elapsed() < DOWNLOAD_LIFE);
+        links.get(&secret).map(|(n, _)| n.clone())
+    };
+    match name {
+        Some(name) => test_build(Path(name)).await,
+        None => Err((
+            StatusCode::NOT_FOUND,
+            "this download link has expired; make a new one on the dashboard".to_string(),
+        )),
+    }
 }
 
 /// POST /api/auth/logout — end this session now, regardless of its deadline.
@@ -6735,6 +6787,9 @@ mod tests {
             "/api/setup",
             "/api/test-builds",
             "/api/test-builds/x.apk",
+            "/api/test-builds/x.apk/link",
+            "/dl/not-a-secret",
+            "/dl/../api/tasks",
         ] {
             let response = app
                 .clone()
@@ -7369,6 +7424,22 @@ mod tests {
     /// Reading the source rather than the router because axum's `Router` does not expose
     /// its paths. Crude, and it holds: a route added without a line in the spec fails
     /// here, which is the whole job.
+    /// Only `/dl/` plus exactly 64 hex characters skips the session check.
+    #[test]
+    fn only_a_well_formed_download_link_skips_the_session() {
+        let ok = format!("/dl/{}", "a1".repeat(32));
+        assert!(is_download_link(&ok));
+        for bad in [
+            "/dl/",
+            "/dl/abc",
+            &format!("{ok}/x"),
+            &format!("/dl/{}", "g".repeat(64)),
+            "/api/dl/x",
+        ] {
+            assert!(!is_download_link(bad), "{bad}");
+        }
+    }
+
     /// Test builds list plain files only and never serve a name that leaves the folder.
     #[test]
     fn test_builds_list_files_and_refuse_paths() {

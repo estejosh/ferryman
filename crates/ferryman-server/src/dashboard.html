@@ -1843,7 +1843,7 @@ function phonePanel(dl) {
 }
 
 /* Phones paired through the Ferry app, each with Unpair. */
-/* Test builds: listed and downloaded through api()'s session header, so a plain link is not enough. */
+/* Test builds: listed through api()'s session header; each download is a short-lived link that needs no session. */
 async function wireTestBuilds() {
   const box = $("#tb-list");
   if (!box) return;
@@ -1857,14 +1857,19 @@ async function wireTestBuilds() {
       btn.disabled = true;
       btn.textContent = "Downloading…";
       try {
-        const res = await fetch(`/api/test-builds/${encodeURIComponent(btn.dataset.build)}`,
-          { headers: { "x-ferryman-dashboard-token": sessionToken || "" } });
-        if (!res.ok) throw new Error(`${res.status}`);
-        const url = URL.createObjectURL(await res.blob());
-        const a = document.createElement("a");
-        a.href = url; a.download = btn.dataset.build;
-        document.body.appendChild(a); a.click(); a.remove();
-        setTimeout(() => URL.revokeObjectURL(url), 60000);
+        // A link that works without the session, so the phone's own browser can save the file
+        // (the Ferry app's web view cannot). Opening it here downloads it on a computer.
+        const t = await api(`/api/test-builds/${encodeURIComponent(btn.dataset.build)}/link`, { method: "POST" });
+        const url = location.origin + t.url;
+        const out = $("#tb-link");
+        if (out) out.innerHTML = `Link for <b>${esc(btn.dataset.build)}</b>, good for ${t.minutes} minutes. On a phone, open it in Chrome:<br>
+          <a href="${esc(url)}" target="_blank" rel="noopener" style="word-break:break-all">${esc(url)}</a>
+          <button class="btn" id="tb-copy">Copy link</button>`;
+        const copy = $("#tb-copy");
+        if (copy) copy.addEventListener("click", async () => {
+          try { await navigator.clipboard.writeText(url); copy.textContent = "Copied"; } catch (_) { copy.textContent = "Press and hold the link to copy it"; }
+        });
+        if (!/; wv\)/.test(navigator.userAgent)) location.href = url; // a web view would just go blank
         btn.textContent = label;
       } catch (err) { btn.textContent = `Failed: ${String(err.message || err).slice(0, 80)}`; }
       btn.disabled = false;
@@ -2002,6 +2007,7 @@ pages.teammates = async () => {
     <div class="notice" style="margin-bottom:18px" id="test-builds">
       <div style="flex:1;min-width:0">
         <b>Test builds:</b> <span id="tb-list" class="s">loading&hellip;</span>
+        <div id="tb-link" class="s" style="margin-top:8px"></div>
         <div class="s" style="color:var(--dim);margin-top:6px">Files in <code>work/test-builds</code> under the ferry root. Tap one to download it, then open it to install.</div>
       </div>
     </div>

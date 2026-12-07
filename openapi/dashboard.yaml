@@ -169,6 +169,19 @@ paths:
         '200': {description: the file, as an attachment}
         '401': {description: no active session}
         '404': {description: no such test build}
+  /api/test-builds/{name}/link:
+    post:
+      summary: A download link for one test build that works without a session for 15 minutes (for a phone's own browser)
+      responses:
+        '200': {description: 'the link path and its life in minutes', content: {application/json: {schema: {type: object, properties: {url: {type: string}, minutes: {type: integer}}}}}}
+        '401': {description: no active session}
+        '404': {description: no such test build}
+  /dl/{secret}:
+    get:
+      summary: The test build a live download link names; the secret is the gate (no session)
+      responses:
+        '200': {description: the file, as an attachment}
+        '404': {description: unknown or expired link}
   /api/auth/whoami:
     get:
       summary: Report the session's operator, or 401 when there is no live session

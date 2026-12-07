@@ -1150,6 +1150,14 @@ class MainActivity : AppCompatActivity() {
                                 }
                             }
                         }
+                        // A web view cannot save files: hand downloads (test builds) to the phone's browser.
+                        setDownloadListener { url, _, _, _, _ ->
+                            runCatching {
+                                ctx.startActivity(
+                                    android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(url)),
+                                )
+                            }
+                        }
                         loadUrl(Vault.base(ctx))
                         web = this
                     }
