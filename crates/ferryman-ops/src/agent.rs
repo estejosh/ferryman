@@ -6030,8 +6030,18 @@ pub async fn review_where(
         if task.pending_recommendation().is_some() {
             continue;
         }
-        judge(route, config, &identity, &task, revision, report).await?;
-        acted += 1;
+        // One unreadable verdict is that result's problem, not the pass's: it stays waiting
+        // and the next result is judged. An engine that is down still ends the pass.
+        match judge(route, config, &identity, &task, revision, report).await {
+            Ok(()) => acted += 1,
+            Err(error) if error.downcast_ref::<EngineFault>().is_none() => {
+                report.warn(&format!(
+                    "  {}: left waiting, no verdict: {error:#}",
+                    task.order.id
+                ));
+            }
+            Err(error) => return Err(error),
+        }
     }
     if left_for_policy > 0
         && let Err(why) = &background
@@ -9204,6 +9214,46 @@ mod tests {
         let whole = ferryman_channel::read_task(&route, "t-whole").unwrap();
         assert!(whole.reviews[0].accepted, "{:?}", whole.reviews);
     }
+    #[tokio::test]
+    async fn one_unreadable_verdict_does_not_end_the_review_pass() {
+        hermetic_machine();
+        let comms = tempfile::tempdir().unwrap();
+        let (route, config) = channel_with_order_for_wisp(comms.path(), "t-seed", LIAR);
+        let boss = AgentIdentity::from_seed("boss", [9; 32]);
+        for id in ["t-one", "t-two"] {
+            let mut order = order(id);
+            order.project_id = route.project_id.clone();
+            order.issued_by = "boss".into();
+            order.assigned_to = None;
+            order.requires_review = true;
+            boss.sign_order(&mut order);
+            ferryman_channel::issue_order(&route, &order).unwrap();
+            ferryman_channel::claim_order(&route, id, "boss").unwrap();
+            let mut result = ferryman_channel::TaskResult {
+                order_id: id.into(),
+                agent: "boss".into(),
+                revision: 1,
+                submitted_at: chrono::Utc::now(),
+                payload: json!({ "output": "done" }),
+                signed_by: None,
+                signature: None,
+            };
+            boss.sign_result(&mut result);
+            ferryman_channel::submit_result(&route, &result).unwrap();
+        }
+        let reviewer = config.with_engine(&judge_engine("sure, looks fine to me"));
+        let judged = review_where(&route, &reviewer, &crate::Silent, |task| {
+            task.order.id == "t-one" || task.order.id == "t-two"
+        })
+        .await
+        .expect("a reply that is not a verdict leaves that result waiting; the pass goes on");
+        assert_eq!(judged, 0);
+        for id in ["t-one", "t-two"] {
+            let task = ferryman_channel::read_task(&route, id).unwrap();
+            assert!(task.reviews.is_empty(), "{id}: {:?}", task.reviews);
+        }
+    }
+
     #[tokio::test]
     async fn a_demoted_engine_gets_build_work_back_only_by_passing_the_canary() {
         use crate::engines::{self, Tier};
