@@ -4516,27 +4516,6 @@ async fn attempt(
                     report.warn(&format!("  {id}: {skip}; trying the next engine"));
                 }
             }
-            // The order ran past its own budget while the engine kept working: that is the
-            // order's size, not a broken engine. It goes back with the reason, and the
-            // engine is not marked down.
-            Err(error)
-                if error
-                    .downcast_ref::<EngineFault>()
-                    .is_some_and(|fault| fault.kind == FaultKind::TimedOut) =>
-            {
-                let note = format!(
-                    "ran past its {}-minute budget on {} and was stopped; released for a                      smaller split or a faster engine ({error:#})",
-                    effective.timeout.as_secs() / 60,
-                    engine.name
-                );
-                report.warn(&format!("  {id}: {note}"));
-                if ferryman_channel::release_own_claim(route, id, &config.agent, &note, identity)
-                    .is_err()
-                {
-                    let _ = ferryman_channel::interrupt::abandon_claim(route, id, &config.agent);
-                }
-                return false;
-            }
             // The model call itself failed. The engine is marked down with a cool-off and
             // the same order - same id, nothing counted against it - goes at once to the
             // next engine the router allows.
