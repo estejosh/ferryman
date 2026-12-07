@@ -1180,6 +1180,10 @@ async fn login(
     let name = identity.name().to_string();
     let public_key = identity.public_key_hex();
     let token = state.sessions.insert(identity);
+    if let Some(master) = state.sessions.resolve(&token) {
+        let state = state.clone();
+        tokio::task::spawn_blocking(move || catch_up_policy_answers(&state, &master));
+    }
     Ok(Json(
         json!({ "token": token, "name": name, "public_key": public_key }),
     ))
@@ -1337,6 +1341,10 @@ async fn login_device(
         .map_err(|e| (StatusCode::UNAUTHORIZED, e.to_string()))?;
     let name = identity.name().to_string();
     let token = state.sessions.insert(identity);
+    if let Some(master) = state.sessions.resolve(&token) {
+        let state = state.clone();
+        tokio::task::spawn_blocking(move || catch_up_policy_answers(&state, &master));
+    }
     Ok(Json(json!({ "token": token, "name": name })))
 }
 
@@ -2297,6 +2305,11 @@ async fn answer_question(
     let recorded =
         ferryman_channel::questions::answer(&route, &id, answer, current.name(), &current)
             .map_err(|error| (StatusCode::FORBIDDEN, format!("{error:#}")))?;
+    // An engine-policy question's buttons do what they say, as they do in Telegram:
+    // accept the recommended policy or block the engine, signed by the master.
+    if question.kind == ferryman_channel::questions::POLICY {
+        apply_policy_answer(&route, &current, &recorded.answer);
+    }
     // Approving a head agent is the master naming them: signed words the agent claims on.
     if recorded.answer == "Approve"
         && let Some(agent) = ferryman_channel::questions::head_candidate(&question)
@@ -2457,6 +2470,67 @@ fn answer_release(
     Ok(Json(
         json!({ "id": id, "answer": answer, "answered_at": now.to_rfc3339() }),
     ))
+}
+
+/// Carry out the master's answer to an engine-policy question: the policy in force,
+/// changed as the answer says, signed by the master. `true` when it changed anything.
+fn apply_policy_answer(
+    route: &ProjectRoute,
+    master: &ferryman_channel::AgentIdentity,
+    answer: &str,
+) -> bool {
+    use ferryman_channel::policy;
+    let (in_force, _) = policy::effective(&route.communications, &route.project_id);
+    let recommended = policy::recommend_for(route, chrono::Utc::now()).policy;
+    let Some(changed) = policy::answer_changes(answer, &in_force, &recommended) else {
+        return false;
+    };
+    let done = policy::set_policy(
+        &route.communications,
+        &route.project_id,
+        Some(changed),
+        master,
+    )
+    .unwrap_or(false);
+    if done {
+        let _ = ferryman_channel::ledger::append_ledger_entry(
+            route,
+            master,
+            "engine-policy",
+            master.name(),
+            &format!("engine policy changed by the master's answer '{answer}'"),
+            None,
+        );
+    }
+    done
+}
+
+/// At sign-in, while the master's key is here: carry out engine-policy answers of the
+/// last two days that were recorded without being applied (answered where no key was,
+/// or before the dashboard applied them). Applying one twice changes nothing.
+fn catch_up_policy_answers(state: &DashboardState, master: &ferryman_channel::AgentIdentity) {
+    let since = chrono::Utc::now() - chrono::Duration::days(2);
+    for (_, channel) in every_project(state) {
+        let Ok(route) = ferryman_channel::route_for(&channel) else {
+            continue;
+        };
+        let is_master = ferryman_channel::master::read_master(&route)
+            .ok()
+            .flatten()
+            .is_some_and(|m| m.master.eq_ignore_ascii_case(master.name()));
+        if !is_master {
+            continue;
+        }
+        for (question, answer) in ferryman_channel::questions::list(&route) {
+            if let Some(answer) = answer
+                && question.kind == ferryman_channel::questions::POLICY
+                && answer.answered_at > since
+                && answer.by.eq_ignore_ascii_case(master.name())
+            {
+                apply_policy_answer(&route, master, &answer.answer);
+            }
+        }
+    }
 }
 
 /// Whether the dashboard's buttons answer a question of this kind: every kind but the
@@ -10557,6 +10631,38 @@ mod tests {
             moved.status(),
             StatusCode::CONFLICT,
             "another commit is not this one"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_policy_answer_from_the_dashboard_changes_the_signed_policy() {
+        let dir = tempfile::tempdir().unwrap();
+        let team = team_with_master(dir.path()).await;
+        let live = route_with_live_roster(&team.route);
+        ferryman_channel::questions::ask(
+            &live,
+            &team.alice,
+            "engine-down-x",
+            ferryman_channel::questions::POLICY,
+            "Engine x is down.",
+            &["Block x".to_string(), "Keep using it".to_string()],
+            None,
+        )
+        .unwrap();
+        let done = post(
+            &team.app,
+            "/api/questions/engine-down-x/answer",
+            r#"{"answer":"Block x"}"#,
+            Some(&team.token),
+        )
+        .await;
+        assert_eq!(done.status(), StatusCode::OK);
+        let (policy, _) =
+            ferryman_channel::policy::effective(&live.communications, &live.project_id);
+        assert!(
+            policy.never.iter().any(|s| s == "name:x"),
+            "{:?}",
+            policy.never
         );
     }
 
