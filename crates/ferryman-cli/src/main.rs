@@ -30,6 +30,7 @@ mod telegram;
 mod tgmap;
 mod tgv2;
 mod update;
+mod wishes;
 
 use ferryman_ops::Progress;
 use ferryman_ops::agent;
@@ -907,6 +908,28 @@ enum Command {
     Marvin {
         #[command(subcommand)]
         command: MarvinCommand,
+    },
+    /// Save "build this into <project>" where the head sees it first.
+    ///
+    /// Files a signed draft order tagged `wish` that quotes you verbatim. Charon files the
+    /// same draft when a request says it (its wish route). Operators only.
+    Wish {
+        /// What you want built, in your own words.
+        text: String,
+        #[arg(long)]
+        project: Option<String>,
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        #[arg(long)]
+        from: Option<String>,
+        /// Where the words came from, kept on the draft.
+        #[arg(long, default_value = "cli")]
+        via: String,
+    },
+    /// The head's view of wishes: list the undecided, promote or decline one.
+    Wishes {
+        #[command(subcommand)]
+        command: wishes::WishesCommand,
     },
     /// Talk MCP. `serve` exposes this project's read-only query surface as tools
     /// for an MCP client; `list` and `call` connect to an external MCP server
@@ -5796,6 +5819,14 @@ async fn run(cli: Cli) -> Result<()> {
         Command::Order { command } => fleetsetup::order_command(command)?,
         Command::Release { command } => release_command(command)?,
         Command::Marvin { command } => marvin_command(command)?,
+        Command::Wish {
+            text,
+            project,
+            workspace,
+            from,
+            via,
+        } => wishes::wish_command(&text, project.as_deref(), workspace, from, &via)?,
+        Command::Wishes { command } => wishes::wishes_command(command)?,
         Command::Mcp { command } => match command {
             McpCommand::Serve {
                 workspace,

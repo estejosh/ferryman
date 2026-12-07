@@ -98,6 +98,7 @@ pub mod triage;
 pub mod ttl;
 pub mod wake;
 pub mod wall;
+pub mod wish;
 pub mod work;
 pub mod worktree;
 
