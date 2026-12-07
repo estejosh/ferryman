@@ -221,6 +221,11 @@ table.grid tr:hover td{background:var(--panel-2)}
 .drawer .foot{padding:14px 18px;border-top:1px solid var(--line);display:flex;gap:8px;flex-wrap:wrap}
 .kv{display:grid;grid-template-columns:130px minmax(0,1fr);gap:8px 14px;font-size:13px;margin-bottom:18px}
 .kv dt{color:var(--faint)} .kv dd{margin:0;color:var(--text);word-break:break-word}
+/* An ask: long ids, logs and code wrap; the buttons never leave the screen. */
+.ask{display:flex;flex-wrap:wrap;gap:12px;align-items:center;padding:14px 16px}
+.ask-text{flex:1 1 260px;min-width:0;overflow-wrap:anywhere}
+.ask-buttons{display:flex;flex-wrap:wrap;gap:8px}
+@media (max-width:640px){.ask-buttons{flex:1 1 100%;flex-direction:column}.ask-buttons .btn{width:100%;white-space:normal}}
 pre.out{
   background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:13px;
   max-height:340px;overflow:auto;white-space:pre-wrap;font-size:12.5px;color:var(--dim);margin:0
@@ -1163,11 +1168,11 @@ async function approvalsPanel(side = "") {
   let approvals = state.approvals || [];
   try { approvals = state.approvals = (await api("/api/approvals")).items || []; } catch (_) { /* signed out */ }
   const row = (a) => `
-    <div class="row" style="display:flex;gap:12px;align-items:center;padding:14px 16px">
-      <div style="flex:1"><b>${esc(a.title)}</b>
+    <div class="row ask">
+      <div class="ask-text"><b>${esc(a.title)}</b>
         ${a.why ? `<div style="margin-top:4px">${esc(a.why)}</div>` : ""}
         <div class="s" style="color:var(--dim);margin-top:4px">Project: ${esc(a.project)}. Asked by ${esc(a.asked_by)}, ${esc(new Date(a.asked_at).toLocaleString())}.</div></div>
-      ${(a.options || []).map((o) => `<button class="btn${/^approve$/i.test(o) ? " primary" : ""}" data-approve-project="${esc(a.project)}" data-approve-id="${esc(a.id)}" data-approve-answer="${esc(o)}">${esc(o)}</button>`).join("")}
+      <div class="ask-buttons">${(a.options || []).map((o) => `<button class="btn${/^approve$/i.test(o) ? " primary" : ""}" data-approve-project="${esc(a.project)}" data-approve-id="${esc(a.id)}" data-approve-answer="${esc(o)}">${esc(o)}</button>`).join("")}</div>
     </div>`;
   return `
     <div class="tabs"><button aria-selected="true">Requests for your approval${approvals.length ? ` (${approvals.length})` : ""}</button>${side}</div>
