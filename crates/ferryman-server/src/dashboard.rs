@@ -2259,6 +2259,9 @@ async fn answer_question(
 ) -> Result<Json<Value>, DashboardError> {
     let current = session_identity(&state, &headers)?;
     let route = route_with_live_roster(&state.route_for(params.project.as_deref()));
+    if id.starts_with(RELEASE_ID) {
+        return answer_release(&route, &current, &id, body.answer.trim());
+    }
     let Some(question) = ferryman_channel::questions::read(&route, &id) else {
         return Err((StatusCode::NOT_FOUND, format!("there is no question {id}")));
     };
@@ -2344,6 +2347,116 @@ async fn answer_question(
         "answer": recorded.answer,
         "answered_at": recorded.answered_at.to_rfc3339(),
     })))
+}
+
+/// The id a release carries on the approvals list: version and commit, both, because an
+/// approval means one commit.
+const RELEASE_ID: &str = "release:";
+
+/// The prepared release, as one approvals item, when a tap could sign it now: the tests
+/// passed, it is not stale, and nobody has approved or denied that commit. The phone app
+/// answers it like any other item; [`answer_release`] does what the release page does.
+fn release_item(
+    route: &ProjectRoute,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<(chrono::DateTime<chrono::Utc>, Value)> {
+    use ferryman_channel::release;
+    let request = release::pending(route)?;
+    let decided = release::list_approvals(route)
+        .iter()
+        .any(|a| a.version == request.version && a.commit == request.commit)
+        || release::list_denials(route)
+            .iter()
+            .any(|d| d.version == request.version && d.commit == request.commit);
+    if decided || !request.ci_green || request.is_stale(now) {
+        return None;
+    }
+    let short = request.commit.get(..8).unwrap_or(&request.commit);
+    Some((
+        request.prepared_at,
+        json!({
+            "project": route.project_id,
+            "id": format!("{RELEASE_ID}{}@{}", request.version, request.commit),
+            "title": format!("Sign the Ferryman {} release", request.version),
+            "why": format!(
+                "Approving is your signature on commit {short}: the fleet then tags {} and                  ships it. Tests: {}. {}",
+                request.version,
+                if request.ci_summary.is_empty() { "passed" } else { request.ci_summary.as_str() },
+                request.notes.lines().next().unwrap_or_default()
+            ),
+            "asked_by": request.prepared_by,
+            "asked_at": request.prepared_at.to_rfc3339(),
+            "options": ["Approve", "Deny"],
+            "kind": "release",
+            "older": 0,
+        }),
+    ))
+}
+
+/// A tap on the release item: the same approval or denial the release page writes, with
+/// the same checks, signed by the signed-in operator.
+fn answer_release(
+    route: &ProjectRoute,
+    identity: &ferryman_channel::AgentIdentity,
+    id: &str,
+    answer: &str,
+) -> Result<Json<Value>, DashboardError> {
+    use ferryman_channel::release;
+    let (version, commit) = id
+        .strip_prefix(RELEASE_ID)
+        .and_then(|rest| rest.split_once('@'))
+        .ok_or((StatusCode::BAD_REQUEST, format!("not a release item: {id}")))?;
+    let now = chrono::Utc::now();
+    let request = release::pending(route)
+        .filter(|r| r.version == version && r.commit == commit)
+        .ok_or((
+            StatusCode::CONFLICT,
+            "that release is no longer the one waiting; reload".to_string(),
+        ))?;
+    match answer {
+        "Approve" => {
+            if !request.ci_green || request.is_stale(now) {
+                return Err((
+                    StatusCode::CONFLICT,
+                    "the tests did not pass or the request went stale; have it prepared again"
+                        .to_string(),
+                ));
+            }
+            let approval = release::ReleaseApproval {
+                version: request.version.clone(),
+                commit: request.commit.clone(),
+                approved_by: identity.name().to_string(),
+                approved_at: now,
+                via: "approvals".to_string(),
+                artifacts: Default::default(),
+                signed_by: None,
+                signature: None,
+            };
+            release::write_approval(route, &approval, identity).map_err(internal)?;
+        }
+        "Deny" => {
+            let denial = release::ReleaseDenial {
+                version: request.version.clone(),
+                commit: request.commit.clone(),
+                denied_by: identity.name().to_string(),
+                denied_at: now,
+                reason: "denied from the approvals list".to_string(),
+                via: "approvals".to_string(),
+                signed_by: None,
+                signature: None,
+            };
+            release::write_denial(route, &denial, identity).map_err(internal)?;
+        }
+        _ => {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "a release is answered Approve or Deny".to_string(),
+            ));
+        }
+    }
+    Ok(Json(
+        json!({ "id": id, "answer": answer, "answered_at": now.to_rfc3339() }),
+    ))
 }
 
 /// Whether the dashboard's buttons answer a question of this kind: every kind but the
@@ -2444,6 +2557,9 @@ async fn approvals(State(state): State<DashboardState>) -> Json<Value> {
                 }),
             ));
         }
+    }
+    if let Some((at, item)) = release_item(&state.route, chrono::Utc::now()) {
+        items.push((at, item));
     }
     items.sort_by_key(|(at, _)| *at);
     Json(json!({ "items": items.into_iter().map(|(_, item)| item).collect::<Vec<_>>() }))
@@ -10387,6 +10503,61 @@ mod tests {
         assert_eq!(read(notify).await.status(), StatusCode::UNAUTHORIZED);
         let again = post(&team.app, "/api/auth/device/login", &body, None).await;
         assert_eq!(again.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn a_prepared_release_is_signed_from_the_approvals_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let team = team_with_master(dir.path()).await;
+        let live = route_with_live_roster(&team.route);
+        let commit = "0123456789abcdef0123456789abcdef01234567";
+        let request = ferryman_channel::release::ReleaseRequest {
+            version: "v9.9.9".into(),
+            commit: commit.into(),
+            prepared_by: team.alice.name().to_string(),
+            prepared_at: chrono::Utc::now(),
+            ci_green: true,
+            ci_summary: "all green".into(),
+            notes: "ships things".into(),
+            signed_by: None,
+            signature: None,
+        };
+        ferryman_channel::release::write_request(&live, &request, &team.alice).unwrap();
+        let id = format!("release:v9.9.9@{commit}");
+        let view = get_json(&team.app, "/api/approvals", Some(&team.token)).await;
+        assert!(view.to_string().contains(&id), "{view}");
+        let uri = format!("/api/questions/{id}/answer");
+        let wrong = post(&team.app, &uri, r#"{"answer":"Maybe"}"#, Some(&team.token)).await;
+        assert_eq!(wrong.status(), StatusCode::BAD_REQUEST);
+        let done = post(
+            &team.app,
+            &uri,
+            r#"{"answer":"Approve"}"#,
+            Some(&team.token),
+        )
+        .await;
+        assert_eq!(done.status(), StatusCode::OK);
+        let approvals = ferryman_channel::release::list_approvals(&live);
+        assert!(
+            approvals
+                .iter()
+                .any(|a| a.version == "v9.9.9" && a.commit == commit && a.via == "approvals")
+        );
+        let view = get_json(&team.app, "/api/approvals", Some(&team.token)).await;
+        assert!(!view.to_string().contains(&id), "answered, so gone: {view}");
+        let stale = format!("/api/questions/release:v9.9.9@{}/answer", "f".repeat(40));
+        let moved = post(
+            &team.app,
+            &stale,
+            r#"{"answer":"Approve"}"#,
+            Some(&team.token),
+        )
+        .await;
+        assert_eq!(
+            moved.status(),
+            StatusCode::CONFLICT,
+            "another commit is not this one"
+        );
     }
 
     #[tokio::test]
