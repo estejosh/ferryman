@@ -1,0 +1,121 @@
+# ADR 0039: Phone approvals through an encrypted relay on the VPS
+
+## Status
+
+Proposed, 7 Dec 2026. Josh chose this (question 255, options 1 and 3): he will be away from
+beastly and grouchly, and approving from the phone has to work with both of them off. Builds
+on ADR 0036 (the phone's own approval key, on branch `approve-app`), ADR 0018 (releases),
+ADR 0035 (the VPS as the remote) and `delegation.rs`.
+
+## Context
+
+Today the phone app is a remote control for beastly's dashboard. It holds a secret behind
+the fingerprint that unlocks a sealed copy of Josh's operator key on beastly, and beastly
+signs. With beastly off, the app, the approval list and the notifications all stop.
+Telegram keeps running on grouchly, but it stops when grouchly is off too.
+
+Moving the dashboard to ferryvps as it is would put Josh's key and every project's orders on
+a rented server. Josh wants neither: the VPS only relays, and it only holds ciphertext.
+
+## Decision
+
+### 1. The phone signs (ADR 0036, adopted with one change)
+
+- The phone makes its own key in Android Keystore: StrongBox where present, else the TEE.
+  The key can't be exported, and every use needs a fresh fingerprint. Following 0036 it is
+  ECDSA P-256, because StrongBox has no Ed25519. The verifier gains P-256 for delegate keys.
+- **Change from 0036:** no PC is needed to admit it. Josh does it once from the phone while
+  beastly is up and reachable over Tailscale: the app's "Make this phone a signer" sends the
+  public key over his existing device sign-in, and beastly, which holds his operator key
+  unlocked for that session, puts the key on every project's roster as `phone-josh` (role
+  `delegate`, by public key only, as ADR 0030 allows) and signs a delegation for it in every
+  project where Josh is the master. Scopes: `improve` (answering asks), `review` and
+  `orders`, for 30 days. The app renews it before it runs out, from that same screen, the
+  next time beastly is reachable.
+- Releases stay with Josh's own key (ADR 0018). A delegate cannot approve a release until
+  Josh decides otherwise (question 257).
+
+### 2. The relay on ferryvps holds ciphertext only
+
+A small service, `ferry relay`, with one public name (`relay.ferryman.im`) behind the
+existing caddy. It stores opaque blobs in three mailboxes:
+
+| Mailbox | Written by | Read by | Holds |
+|---|---|---|---|
+| `asks` | home machines | the phone | the open ask list, sealed |
+| `answers` | the phone | home machines | signed answers, sealed |
+| `app` | home machines | anyone | `version.json` and the APK, so updates work with home off |
+
+- **Sealing:** age, to X25519 recipients. Asks are sealed to the phone's key; answers to
+  every home machine's key (the roster's `encryption_key`, already there for
+  recipient-bound secrets). The phone's X25519 key is software, wrapped by a Keystore key
+  that needs the fingerprint, like the app's vault today. The VPS never has a key that
+  opens anything.
+- **What the VPS can see:** blob sizes, times, and which device talked to it. Not project
+  names, ask text, or answers.
+- **Who may write:** every request is signed by a roster key (a home machine's agent key,
+  or the phone's key), over the method, path, body hash and time. The relay keeps a copy
+  of the public keys it accepts, pushed by a home machine and signed by Josh's operator key
+  at admit time. Unsigned requests are refused, and a request time more than 5 minutes off
+  is refused. The APK is public and its signature is checked by Android.
+- **Limits:** 1 MB a blob, 10,000 blobs, 30 days, a request rate per key. The relay is a
+  mailbox and has no other state.
+
+### 3. Home machines sync when they're on
+
+`ferry relay sync` runs in the watchdog on beastly and as a user service on grouchly, every
+minute while it's up:
+
+1. It builds the ask list (the same `approval_list` the dashboard serves), seals it to the
+   phone and uploads it, replacing the old one.
+2. It downloads new answers, opens them, verifies the phone's signature and delegation the
+   way every machine verifies a delegate, and writes each answer into its channel as a
+   normal answer file (`josh via phone-josh`). Channel sync carries it to the other machine.
+   An answer for an ask that has changed since the phone showed it is refused (the `shown`
+   hash from 0036).
+3. It uploads the APK and `version.json` when a new phone build exists.
+
+Either home machine can do this alone. Both doing it is safe: answers are files named by
+ask, and the first one wins.
+
+### 4. The phone
+
+- The ask list comes from the relay. Approve, Deny and Answer sign with the phone key (one
+  fingerprint) and seal to the home keys. While home is off, answers wait on the relay and
+  the app shows "sent, applies when a home machine is on".
+- The background check polls the relay every 15 minutes (Android's minimum) and raises the
+  same notifications it does today.
+- The updater reads the relay's `app` mailbox, then falls back to beastly. Updates still
+  install themselves (Josh's rule).
+- The current dashboard path stays: when beastly is reachable the app uses it as now.
+
+## What this does not defend against
+
+- A home machine that is compromised: it holds keys that open the asks. Same as today.
+- Delay: an answer given while both home machines are off does nothing until one comes back.
+  Approving is instant; acting on it waits for a machine.
+- Traffic analysis on the VPS: it sees when Josh is answering.
+- Everything listed in ADR 0036 (a phone handed over, a lying screen, a deleted revocation).
+
+## Steps (filed as Ferryman orders)
+
+1. Verifier: P-256 delegate keys and the `shown` hash on answers, with tests. (0.5 day)
+2. Server: the "make this phone a signer" endpoint (roster by public key + delegation in
+   every project, renewal). (0.5 day)
+3. `ferry relay`: the server, its limits, and signed requests, with tests. (1 day)
+4. `ferry relay sync` for beastly and grouchly. (1 day)
+5. Phone: the Keystore key, the signer screen, the relay list, sealed signed answers, the
+   updater fallback. (1.5 days)
+6. Steward on ferryvps: DNS for `relay.ferryman.im`, a caddy route, a systemd unit for
+   `ferry relay`. **Tier 2**, Josh taps. (0.5 day after step 3)
+7. Before release: non-technical judges try the new app (setup, approving with home off,
+   answering, a lost phone) and the end-to-end test from 0036 passes against the real relay.
+   (0.5 day)
+
+About 4 working days with the fleet on it. A full dashboard on the phone comes later.
+
+## Done when
+
+With beastly and grouchly both switched off, Josh approves an ask on his phone, and when
+either machine comes back the answer is in the channel, signed `josh via phone-josh`, and
+the worker acts on it.
