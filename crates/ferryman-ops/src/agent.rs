@@ -549,7 +549,7 @@ impl AgentConfig {
             network: NetworkPolicy::parse(&fields.get("net").cloned().unwrap_or_default())?,
             mounts: parse_mounts(fields.get("mounts").map(String::as_str).unwrap_or(""))?,
             timeout: Duration::from_secs(number("timeout_secs", 900)?),
-            stall: Duration::from_secs(number("stall_secs", 600)?),
+            stall: Duration::from_secs(number("stall_secs", 1200)?),
             review: ReviewMode::parse(
                 &fields
                     .get("review")
@@ -4481,7 +4481,9 @@ async fn attempt(
         let effort = policy.effort_for(ferryman_channel::policy::Role::for_order_tier(
             order_tier(task).as_str(),
         ));
-        let effective = config.with_engine_effort(&engine, Some(effort));
+        let mut effective = config.with_engine_effort(&engine, Some(effort));
+        // Each order runs for its own budget, not one flat limit for every job.
+        effective.timeout = job_budget(routing.as_ref(), config.timeout);
         match do_work(
             route,
             &effective,
@@ -4511,6 +4513,27 @@ async fn attempt(
                     note_unavailable(route, config, skip);
                     report.warn(&format!("  {id}: {skip}; trying the next engine"));
                 }
+            }
+            // The order ran past its own budget while the engine kept working: that is the
+            // order's size, not a broken engine. It goes back with the reason, and the
+            // engine is not marked down.
+            Err(error)
+                if error
+                    .downcast_ref::<EngineFault>()
+                    .is_some_and(|fault| fault.kind == FaultKind::TimedOut) =>
+            {
+                let note = format!(
+                    "ran past its {}-minute budget on {} and was stopped; released for a                      smaller split or a faster engine ({error:#})",
+                    effective.timeout.as_secs() / 60,
+                    engine.name
+                );
+                report.warn(&format!("  {id}: {note}"));
+                if ferryman_channel::release_own_claim(route, id, &config.agent, &note, identity)
+                    .is_err()
+                {
+                    let _ = ferryman_channel::interrupt::abandon_claim(route, id, &config.agent);
+                }
+                return false;
             }
             // The model call itself failed. The engine is marked down with a cool-off and
             // the same order - same id, nothing counted against it - goes at once to the
@@ -4570,6 +4593,78 @@ async fn attempt(
             }
             false
         }
+    }
+}
+
+/// How long one order may run: by what the router says it is, never less than the
+/// configured `timeout_secs` and never more than two hours. The flat 900 s limit cut long
+/// builds off at fifteen minutes however steadily they were working; a job that is stuck
+/// is caught by the stall guard (no output for `stall_secs`, 20 minutes by default).
+fn job_budget(routing: Option<&ferryman_channel::router::Decision>, floor: Duration) -> Duration {
+    const CEILING: Duration = Duration::from_secs(2 * 3600);
+    let minutes = match routing {
+        Some(d) if matches!(d.kind.as_str(), "code-change" | "plan" | "tests") => {
+            match d.size.as_str() {
+                "small" => 45,
+                "medium" => 90,
+                _ => 120,
+            }
+        }
+        Some(d) => match d.size.as_str() {
+            "small" => 20,
+            "medium" => 40,
+            _ => 60,
+        },
+        None => 0,
+    };
+    Duration::from_secs(minutes * 60)
+        .max(floor)
+        .min(CEILING.max(floor))
+}
+
+#[cfg(test)]
+mod job_budget_tests {
+    use super::*;
+
+    fn said(kind: &str, size: &str) -> ferryman_channel::router::Decision {
+        ferryman_channel::router::Decision {
+            routing: "smart".into(),
+            role: "build".into(),
+            kind: kind.into(),
+            size: size.into(),
+            needs: Vec::new(),
+            threshold: 0.75,
+            candidates: Vec::new(),
+            winner: None,
+            reason: String::new(),
+            failed: Vec::new(),
+            must_beat: None,
+        }
+    }
+
+    #[test]
+    fn a_long_build_gets_past_fifteen_minutes_and_nothing_past_two_hours() {
+        let floor = Duration::from_secs(900);
+        assert_eq!(job_budget(None, floor), floor);
+        assert_eq!(
+            job_budget(Some(&said("docs", "small")), floor),
+            Duration::from_secs(20 * 60)
+        );
+        assert_eq!(
+            job_budget(Some(&said("code-change", "medium")), floor),
+            Duration::from_secs(90 * 60)
+        );
+        assert_eq!(
+            job_budget(Some(&said("plan", "large")), floor),
+            Duration::from_secs(2 * 3600)
+        );
+        assert_eq!(
+            job_budget(
+                Some(&said("code-change", "large")),
+                Duration::from_secs(9 * 3600)
+            ),
+            Duration::from_secs(9 * 3600)
+        );
     }
 }
 
