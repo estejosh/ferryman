@@ -30,10 +30,12 @@ a rented server. Josh wants neither: the VPS only relays, and it only holds ciph
   unlocked for that session, puts the key on every project's roster as `phone-josh` (role
   `delegate`, by public key only, as ADR 0030 allows) and signs a delegation for it in every
   project where Josh is the master. Scopes: `improve` (answering asks), `review` and
-  `orders`, for 30 days. The app renews it before it runs out, from that same screen, the
+  `orders`, plus `release` (below), for 30 days. The app renews it before it runs out, from that same screen, the
   next time beastly is reachable.
-- Releases stay with Josh's own key (ADR 0018). A delegate cannot approve a release until
-  Josh decides otherwise (question 257).
+- Releases: the phone key may also approve a release (Josh, 7 Dec, question 257). This is
+  a new delegation scope, `release`, granted to the phone key only; the release approval
+  verifier (ADR 0018) accepts a `release` delegate's approval of the exact commit, signed
+  `josh via phone-josh`. No other delegate gets it.
 
 ### 2. The relay on ferryvps holds ciphertext only
 
@@ -96,6 +98,13 @@ ask, and the first one wins.
   Approving is instant; acting on it waits for a machine.
 - Traffic analysis on the VPS: it sees when Josh is answering.
 - Everything listed in ADR 0036 (a phone handed over, a lying screen, a deleted revocation).
+
+## Order of work (Josh, 7 Dec, question 258: he may leave at any time)
+
+The smallest path that lets him approve with both home machines off ships first:
+relay server (3) and the steward taps (6) in parallel with the verifier (1); then the
+admit endpoint (2) and sync (4); then the app (5) and the judges (7). The steward asks go
+out as soon as the relay builds, before the app is done.
 
 ## Steps (filed as Ferryman orders)
 

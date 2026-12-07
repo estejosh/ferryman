@@ -1096,11 +1096,12 @@ class MainActivity : AppCompatActivity() {
                     }
                     if (rest.isNotEmpty()) {
                         Spacer(Modifier.height(2.dp))
-                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        // Stacked full width: side by side, three or more squeeze their words out of sight.
+                        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                             rest.forEach {
                                 OutlinedButton(
                                     onClick = { press(it) },
-                                    modifier = Modifier.weight(1f).height(52.dp), shape = RoundedCornerShape(16.dp),
+                                    modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp), shape = RoundedCornerShape(16.dp),
                                     colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White),
                                     border = androidx.compose.foundation.BorderStroke(1.dp, Color(0xFF3A4A5E)),
                                 ) { Text(it, fontSize = 16.sp) }

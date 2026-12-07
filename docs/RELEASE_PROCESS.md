@@ -14,6 +14,13 @@ For this private repository, invite trusted collaborators in GitHub to submit PR
 
 ## Verifying a release
 
+**From v0.6.5 (Josh, 7 Dec 2026, question 256):** tags made by the release watchdog are
+annotated and **unsigned**. The signature is Josh's signed approval in
+`fleet/releases/approval.josh.json`, which names the exact commit (ADR 0018); the tagger
+tags only after `ferry release status --at <commit>` says APPROVED. To check a release,
+check that approval: `ferry release status --at <tag commit>`. The SSH-signed tags below
+remain valid for the versions they cover.
+
 Release tags are signed. The public half of the signing key is in this
 repository at `keys/estejosh.asc`, with this fingerprint:
 
