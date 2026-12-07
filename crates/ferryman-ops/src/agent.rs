@@ -716,12 +716,14 @@ sandbox = "{sandbox}"
 # directory, and never the host root.
 # mounts = ""
 timeout_secs = "900"
+# The least an order may run. Each order gets its own budget above this from its kind
+# and size (up to two hours for builds and plans); see job_budget.
 
 # The agent CLI is killed if it prints nothing for this many seconds - frozen,
 # not slow: the machine is busy, the claim is held, and nothing is happening. A
 # healthy agent streams progress; a frozen one goes silent. Set 0 to turn the
 # watchdog off. timeout_secs still bounds the whole run either way.
-stall_secs = "600"
+stall_secs = "1200"
 
 # Run each task in its own git worktree when this workspace is a git repo, so
 # parallel agents never collide in the same checkout. The branch name derives
@@ -7612,7 +7614,7 @@ mod tests {
         assert_eq!(config.args, vec!["-p", "{prompt}"]);
         assert_eq!(config.review, ReviewMode::Confirm);
         assert_eq!(config.timeout, Duration::from_secs(900));
-        assert_eq!(config.stall, Duration::from_secs(600));
+        assert_eq!(config.stall, Duration::from_secs(1200));
         assert!(!config.worktree);
         assert_eq!(config.push, None, "publishing is opt-in");
     }
@@ -7701,7 +7703,7 @@ mod tests {
     #[test]
     fn the_stall_watchdog_defaults_on_and_can_be_turned_off() {
         let config = AgentConfig::parse("agent = \"a\"\ncommand = \"c\"\n").unwrap();
-        assert_eq!(config.stall, Duration::from_secs(600));
+        assert_eq!(config.stall, Duration::from_secs(1200));
         let config =
             AgentConfig::parse("agent = \"a\"\ncommand = \"c\"\nstall_secs = \"0\"\n").unwrap();
         assert!(config.stall.is_zero());
