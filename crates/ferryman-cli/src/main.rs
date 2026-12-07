@@ -1083,6 +1083,10 @@ enum ReleaseCommand {
     Status {
         #[arg(long)]
         workspace: Option<PathBuf>,
+        /// Ask about this commit instead of the checkout's HEAD: what a tag would point
+        /// at. The tagger checks the approved commit this way, wherever the checkout is.
+        #[arg(long)]
+        at: Option<String>,
     },
 }
 
@@ -15454,7 +15458,7 @@ fn release_command(command: ReleaseCommand) -> Result<()> {
             println!("      ferry dashboard");
         }
 
-        ReleaseCommand::Status { workspace } => {
+        ReleaseCommand::Status { workspace, at } => {
             let route = here(workspace)?;
             let Some(request) = ferryman_channel::release::pending(&route) else {
                 println!("no release is waiting.");
@@ -15488,7 +15492,10 @@ fn release_command(command: ReleaseCommand) -> Result<()> {
             // approval" but "would this be signed right now, at the commit that is
             // actually here". A status that answers the easier question is how a gate
             // gets discovered to be open.
-            let at = head_commit(&route.workspace).unwrap_or_else(|_| request.commit.clone());
+            let at = match at {
+                Some(at) => at,
+                None => head_commit(&route.workspace).unwrap_or_else(|_| request.commit.clone()),
+            };
             match ferryman_channel::release::may_sign(&route, &request, &at) {
                 Ok(approval) => {
                     println!(
