@@ -549,7 +549,7 @@ impl AgentConfig {
             network: NetworkPolicy::parse(&fields.get("net").cloned().unwrap_or_default())?,
             mounts: parse_mounts(fields.get("mounts").map(String::as_str).unwrap_or(""))?,
             timeout: Duration::from_secs(number("timeout_secs", 900)?),
-            stall: Duration::from_secs(number("stall_secs", 600)?),
+            stall: Duration::from_secs(number("stall_secs", 1200)?),
             review: ReviewMode::parse(
                 &fields
                     .get("review")
@@ -716,12 +716,14 @@ sandbox = "{sandbox}"
 # directory, and never the host root.
 # mounts = ""
 timeout_secs = "900"
+# The least an order may run. Each order gets its own budget above this from its kind
+# and size (up to two hours for builds and plans); see job_budget.
 
 # The agent CLI is killed if it prints nothing for this many seconds - frozen,
 # not slow: the machine is busy, the claim is held, and nothing is happening. A
 # healthy agent streams progress; a frozen one goes silent. Set 0 to turn the
 # watchdog off. timeout_secs still bounds the whole run either way.
-stall_secs = "600"
+stall_secs = "1200"
 
 # Run each task in its own git worktree when this workspace is a git repo, so
 # parallel agents never collide in the same checkout. The branch name derives
@@ -4481,7 +4483,9 @@ async fn attempt(
         let effort = policy.effort_for(ferryman_channel::policy::Role::for_order_tier(
             order_tier(task).as_str(),
         ));
-        let effective = config.with_engine_effort(&engine, Some(effort));
+        let mut effective = config.with_engine_effort(&engine, Some(effort));
+        // Each order runs for its own budget, not one flat limit for every job.
+        effective.timeout = job_budget(routing.as_ref(), config.timeout);
         match do_work(
             route,
             &effective,
@@ -4570,6 +4574,78 @@ async fn attempt(
             }
             false
         }
+    }
+}
+
+/// How long one order may run: by what the router says it is, never less than the
+/// configured `timeout_secs` and never more than two hours. The flat 900 s limit cut long
+/// builds off at fifteen minutes however steadily they were working; a job that is stuck
+/// is caught by the stall guard (no output for `stall_secs`, 20 minutes by default).
+fn job_budget(routing: Option<&ferryman_channel::router::Decision>, floor: Duration) -> Duration {
+    const CEILING: Duration = Duration::from_secs(2 * 3600);
+    let minutes = match routing {
+        Some(d) if matches!(d.kind.as_str(), "code-change" | "plan" | "tests") => {
+            match d.size.as_str() {
+                "small" => 45,
+                "medium" => 90,
+                _ => 120,
+            }
+        }
+        Some(d) => match d.size.as_str() {
+            "small" => 20,
+            "medium" => 40,
+            _ => 60,
+        },
+        None => 0,
+    };
+    Duration::from_secs(minutes * 60)
+        .max(floor)
+        .min(CEILING.max(floor))
+}
+
+#[cfg(test)]
+mod job_budget_tests {
+    use super::*;
+
+    fn said(kind: &str, size: &str) -> ferryman_channel::router::Decision {
+        ferryman_channel::router::Decision {
+            routing: "smart".into(),
+            role: "build".into(),
+            kind: kind.into(),
+            size: size.into(),
+            needs: Vec::new(),
+            threshold: 0.75,
+            candidates: Vec::new(),
+            winner: None,
+            reason: String::new(),
+            failed: Vec::new(),
+            must_beat: None,
+        }
+    }
+
+    #[test]
+    fn a_long_build_gets_past_fifteen_minutes_and_nothing_past_two_hours() {
+        let floor = Duration::from_secs(900);
+        assert_eq!(job_budget(None, floor), floor);
+        assert_eq!(
+            job_budget(Some(&said("docs", "small")), floor),
+            Duration::from_secs(20 * 60)
+        );
+        assert_eq!(
+            job_budget(Some(&said("code-change", "medium")), floor),
+            Duration::from_secs(90 * 60)
+        );
+        assert_eq!(
+            job_budget(Some(&said("plan", "large")), floor),
+            Duration::from_secs(2 * 3600)
+        );
+        assert_eq!(
+            job_budget(
+                Some(&said("code-change", "large")),
+                Duration::from_secs(9 * 3600)
+            ),
+            Duration::from_secs(9 * 3600)
+        );
     }
 }
 
@@ -7517,7 +7593,7 @@ mod tests {
         assert_eq!(config.args, vec!["-p", "{prompt}"]);
         assert_eq!(config.review, ReviewMode::Confirm);
         assert_eq!(config.timeout, Duration::from_secs(900));
-        assert_eq!(config.stall, Duration::from_secs(600));
+        assert_eq!(config.stall, Duration::from_secs(1200));
         assert!(!config.worktree);
         assert_eq!(config.push, None, "publishing is opt-in");
     }
@@ -7606,7 +7682,7 @@ mod tests {
     #[test]
     fn the_stall_watchdog_defaults_on_and_can_be_turned_off() {
         let config = AgentConfig::parse("agent = \"a\"\ncommand = \"c\"\n").unwrap();
-        assert_eq!(config.stall, Duration::from_secs(600));
+        assert_eq!(config.stall, Duration::from_secs(1200));
         let config =
             AgentConfig::parse("agent = \"a\"\ncommand = \"c\"\nstall_secs = \"0\"\n").unwrap();
         assert!(config.stall.is_zero());
