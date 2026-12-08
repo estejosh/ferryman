@@ -75,6 +75,7 @@ pub mod readcache;
 pub mod receipts;
 pub mod recipient;
 pub mod register;
+pub mod relay;
 pub mod release;
 pub mod router;
 pub mod scoreboard;

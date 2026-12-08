@@ -67,6 +67,25 @@ struct Cli {
     #[command(subcommand)]
     command: Command,
 }
+#[derive(Subcommand, Debug, Clone)]
+enum RelayCommand {
+    /// Serve the relay. Put it behind a TLS proxy (caddy on ferryvps); it binds where told.
+    Serve {
+        /// Where the blobs and the accepted key list are kept.
+        #[arg(long)]
+        dir: PathBuf,
+        /// Address to listen on.
+        #[arg(long, default_value = "127.0.0.1:7880")]
+        listen: std::net::SocketAddr,
+        /// The master's name: only key lists they sign are accepted.
+        #[arg(long)]
+        master: String,
+        /// The master's operator public key (Ed25519, hex).
+        #[arg(long = "master-key")]
+        master_key: String,
+    },
+}
+
 /// Carrying one human identity between the machines that person works from.
 #[derive(Subcommand, Clone)]
 enum Operator {
@@ -744,6 +763,12 @@ enum Command {
         /// rather a window did not appear on its own.
         #[arg(long = "no-open")]
         no_open: bool,
+    },
+    /// The phone relay on ferryvps (ADR 0039): a mailbox of sealed blobs that lets the
+    /// phone approve while every home machine is off. Holds ciphertext only.
+    Relay {
+        #[command(subcommand)]
+        command: RelayCommand,
     },
     /// Print this project's persistent memory — the synced memory bank and the
     /// durable append-only log — so an agent that has lost its context (or a
@@ -5464,6 +5489,18 @@ async fn run(cli: Cli) -> Result<()> {
             } => telegram::bridge(workspace, agent, default_to, map).await?,
             rest => channel(rest)?,
         },
+        Command::Relay {
+            command:
+                RelayCommand::Serve {
+                    dir,
+                    listen,
+                    master,
+                    master_key,
+                },
+        } => {
+            let state = ferryman_server::relay::RelayState::open(&dir, &master, &master_key)?;
+            ferryman_server::relay::serve(state, listen).await?;
+        }
         Command::Dashboard {
             workspace,
             port,

@@ -1,0 +1,208 @@
+//! The relay's wire rules (ADR 0039): how a request to `ferry relay` is signed, and the
+//! master-signed list of keys the relay accepts. The server is in `ferryman-server`; the
+//! home machines' sync and the phone sign with the same payload.
+//!
+//! The relay holds ciphertext only. Nothing here opens anything: it says who may put or
+//! take a blob, never what is in it.
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::{AgentIdentity, AgentRoute, SignatureCheck};
+
+/// A request signed more than this far from the relay's clock is refused (ADR 0039).
+pub const MAX_SKEW_SECS: i64 = 300;
+/// Request headers.
+pub const HEADER_BY: &str = "x-ferry-by";
+pub const HEADER_AT: &str = "x-ferry-at";
+pub const HEADER_SIGNATURE: &str = "x-ferry-signature";
+/// A home machine: writes asks and the app, reads answers.
+pub const ROLE_HOME: &str = "home";
+/// The phone: reads asks, writes answers. Same word as the roster's delegate role, so a key
+/// on this list verifies P-256 exactly where the channel would.
+pub const ROLE_PHONE: &str = crate::DELEGATE_ROLE;
+
+/// What a request signs: method, path with its query, the body's SHA-256 and the time
+/// (Unix seconds). The time and the body hash bind the signature to this one request.
+#[must_use]
+pub fn request_payload(method: &str, path_and_query: &str, body: &[u8], at: i64) -> String {
+    format!(
+        "ferry-relay-v1\n{}\n{path_and_query}\n{}\n{at}",
+        method.to_ascii_uppercase(),
+        hex::encode(Sha256::digest(body))
+    )
+}
+
+/// The three headers for a request signed by `identity` now.
+#[must_use]
+pub fn sign_request(
+    identity: &AgentIdentity,
+    method: &str,
+    path_and_query: &str,
+    body: &[u8],
+) -> [(&'static str, String); 3] {
+    let at = Utc::now().timestamp();
+    let signature =
+        identity.sign_bytes(request_payload(method, path_and_query, body, at).as_bytes());
+    [
+        (HEADER_BY, identity.name().to_string()),
+        (HEADER_AT, at.to_string()),
+        (HEADER_SIGNATURE, signature),
+    ]
+}
+
+/// Whether `signature` by `by` over `payload` verifies against `roster`.
+#[must_use]
+pub fn verify(roster: &[AgentRoute], by: &str, signature: &str, payload: &str) -> SignatureCheck {
+    crate::check_signature(
+        Some(&by.to_string()),
+        Some(&signature.to_string()),
+        payload,
+        roster,
+    )
+}
+
+/// One key the relay accepts.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RelayKey {
+    pub name: String,
+    /// Hex: an Ed25519 key for a home machine, a P-256 SEC1 point for the phone.
+    pub public_key: String,
+    /// [`ROLE_HOME`] or [`ROLE_PHONE`].
+    pub role: String,
+}
+
+/// The keys the relay accepts, signed by the master's operator key at admit time. The relay
+/// is started knowing only that one key, so nobody else can add a writer.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct KeyList {
+    pub keys: Vec<RelayKey>,
+    /// A list older than the one the relay holds is refused, so an old list cannot be
+    /// replayed to bring back a revoked phone.
+    pub issued_at: DateTime<Utc>,
+    pub signed_by: String,
+    pub signature: String,
+}
+
+fn key_list_payload(keys: &[RelayKey], issued_at: DateTime<Utc>) -> String {
+    let mut payload = format!("ferry-relay-keys-v1\n{}\n", issued_at.to_rfc3339());
+    for key in keys {
+        payload.push_str(&format!("{}\n{}\n{}\n", key.name, key.role, key.public_key));
+    }
+    payload
+}
+
+/// The master signs a key list.
+#[must_use]
+pub fn sign_key_list(master: &AgentIdentity, keys: Vec<RelayKey>) -> KeyList {
+    let issued_at = Utc::now();
+    let signature = master.sign_bytes(key_list_payload(&keys, issued_at).as_bytes());
+    KeyList {
+        keys,
+        issued_at,
+        signed_by: master.name().to_string(),
+        signature,
+    }
+}
+
+/// Whether `list` is signed by the master: `master` is their name, `master_key` their
+/// Ed25519 public key (hex), both given to the relay when it starts.
+#[must_use]
+pub fn key_list_holds(list: &KeyList, master: &str, master_key: &str) -> bool {
+    let roster = [AgentRoute {
+        name: master.to_string(),
+        role: "operator".into(),
+        capabilities: Vec::new(),
+        public_key: Some(master_key.to_string()),
+        encryption_key: None,
+    }];
+    list.signed_by.eq_ignore_ascii_case(master)
+        && list
+            .keys
+            .iter()
+            .all(|key| key.role == ROLE_HOME || key.role == ROLE_PHONE)
+        && verify(
+            &roster,
+            &list.signed_by,
+            &list.signature,
+            &key_list_payload(&list.keys, list.issued_at),
+        ) == SignatureCheck::Valid
+}
+
+/// The list as a roster, to verify requests against.
+#[must_use]
+pub fn roster_of(list: &KeyList) -> Vec<AgentRoute> {
+    list.keys
+        .iter()
+        .map(|key| AgentRoute {
+            name: key.name.clone(),
+            role: key.role.clone(),
+            capabilities: Vec::new(),
+            public_key: Some(key.public_key.clone()),
+            encryption_key: None,
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn home(name: &str, seed: u8) -> (AgentIdentity, RelayKey) {
+        let identity = AgentIdentity::from_seed(name, [seed; 32]);
+        let key = RelayKey {
+            name: name.into(),
+            public_key: identity.public_key_hex(),
+            role: ROLE_HOME.into(),
+        };
+        (identity, key)
+    }
+
+    #[test]
+    fn a_key_list_holds_only_with_the_masters_signature_and_unchanged() {
+        let (josh, _) = home("josh", 1);
+        let (wisp, _) = home("wisp", 2);
+        let (_, beastly) = home("beastly", 3);
+        let list = sign_key_list(&josh, vec![beastly.clone()]);
+        assert!(key_list_holds(&list, "josh", &josh.public_key_hex()));
+        // Signed by someone else under the master's name.
+        let mut forged = sign_key_list(&wisp, vec![beastly.clone()]);
+        forged.signed_by = "josh".into();
+        assert!(!key_list_holds(&forged, "josh", &josh.public_key_hex()));
+        // A key added after signing.
+        let mut added = list.clone();
+        added.keys.push(RelayKey {
+            name: "wisp".into(),
+            public_key: wisp.public_key_hex(),
+            role: ROLE_HOME.into(),
+        });
+        assert!(!key_list_holds(&added, "josh", &josh.public_key_hex()));
+        // A role the relay does not know.
+        let odd = sign_key_list(
+            &josh,
+            vec![RelayKey {
+                role: "operator".into(),
+                ..beastly
+            }],
+        );
+        assert!(!key_list_holds(&odd, "josh", &josh.public_key_hex()));
+    }
+
+    #[test]
+    fn a_request_signature_binds_method_path_body_and_time() {
+        let (beastly, key) = home("beastly", 3);
+        let roster = roster_of(&sign_key_list(&beastly, vec![key]));
+        let [(_, by), (_, at), (_, signature)] = sign_request(&beastly, "put", "/v1/asks/beastly", b"x");
+        let at: i64 = at.parse().unwrap();
+        let holds = |method: &str, path: &str, body: &[u8], at: i64| {
+            verify(&roster, &by, &signature, &request_payload(method, path, body, at))
+                == SignatureCheck::Valid
+        };
+        assert!(holds("PUT", "/v1/asks/beastly", b"x", at));
+        assert!(!holds("GET", "/v1/asks/beastly", b"x", at));
+        assert!(!holds("PUT", "/v1/asks/grouchly", b"x", at));
+        assert!(!holds("PUT", "/v1/asks/beastly", b"y", at));
+        assert!(!holds("PUT", "/v1/asks/beastly", b"x", at + 1));
+    }
+}
