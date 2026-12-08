@@ -135,6 +135,18 @@ What the lane tells a Ferryman worker that is not obvious from the outside:
 - **Radios only hear each other on the same region and channel.** A board on the wrong region answers USB normally and is silent on the air, which looks exactly like a dead peer from the recorder's side.
 - **A board plugged into another host is that host's to configure.** A worker on grouchly can transmit for a radio on grouchly; a radio on nebra or beastly has to be configured and tested there, or handed over physically.
 
+What the lane did on 2026-12-07/08 (order `o-claude-ai-josh-1796312129915`), measured on grouchly and recorded in the hone project at `_project/mesh-test-1207.md`:
+
+| step | what happened | why |
+|---|---|---|
+| mesh test | three transmissions, no delivery receipt from any peer | the two bridge endpoints the order names (`100.90.146.17:4403`, `:4404`) have no listener any more — `ss -ltnp` shows only `:4405`, and the unit's own drop-in says 4404 is retired. The one board-to-board pair on this host (`!a35c39e0` -> `!a35aa2cc`, both ANZ) came back `MAX_RETRANSMIT` after 22.6 s with the peer at 6.25 dB, 0 hops: the destination handshakes over USB then stops servicing the session, which is the firmware hang only a replug clears |
+| SenseCAP telemetry | not written | the board is on beastly's COM3 and beastly was unreachable from grouchly (no LAN route, tailnet refuses, ports 4400-4420/14400-14420 filtered). The five target values are recorded beside the order for whoever holds that host |
+| dry run | superseded by the live unit | `hone-meshtastic.service` has been running `run --readers mesh,gps,sdr,hyfix` since 2026-12-05 19:10 CST; it keeps `gps`, `hyfix` and `sdr` growing (4350 signed commits held at 00:46 UTC) and `mesh` starves against the hung board |
+| enrollment | six requests written, none submitted | `enroll` exits 2 for every sensor, leaving the two public messages in `to-sign/`; the bridge key is never copied out |
+| service | active and enabled | verified with `systemctl --user is-active/is-enabled` after the run |
+
+Two operational lessons from that run belong in the seam: the region switch on 2026-12-07 (US -> ANZ on grouchly's radios) silently split the fleet, so a US board and an ANZ board look dead to each other while both answer USB perfectly — check `lora.region` before blaming the air; and `hone-meshtastic test` has no overall deadline, so it must be wrapped in `timeout` or a silent peer hangs the job instead of returning a result.
+
 ## 4. Where the "marketplace" fits
 
 "Marketplace" is not a single thing in hone; it is several native ledgers. The integration should treat them as *demand/supply layers* on top of Ferryman, not as a replacement for Ferryman's private coordination.
