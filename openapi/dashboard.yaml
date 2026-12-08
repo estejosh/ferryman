@@ -272,6 +272,33 @@ paths:
         '403': {description: dashboard is read-only, or the signed-in person is not the master}
         '404': {description: no such question}
         '409': {description: already answered}
+  /api/phone/signer:
+    post:
+      summary: Make this phone a signer (ADR 0039)
+      description: >
+        Fleet master only. The phone sends its own public keys: a P-256 answer key, a
+        P-256 poll key and an X25519 encryption key. The answer key goes on the roster of
+        every project the master masters as `phone-<master>` (role `delegate`) with a 30-day
+        delegation (improve, review, orders, release), and the master signs the relay key
+        list into the fleet folder. Calling it again renews. A different phone already under
+        that name is refused, never replaced.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [signer_key, poll_key, encryption_key]
+              properties:
+                signer_key: {type: string, description: SEC1 P-256 point, hex}
+                poll_key: {type: string, description: SEC1 P-256 point, hex}
+                encryption_key: {type: string, description: X25519 public key, 64 hex}
+      responses:
+        '200': {description: '`key_list` (signed), `name`, `projects`, `problems`, `until`'}
+        '400': {description: a key is not what it says, or a name the relay would not take}
+        '401': {description: no active session}
+        '403': {description: the signed-in person is not the fleet's master}
+        '409': {description: another phone holds the name, or no project took the phone}
   /api/master/init:
     post:
       summary: The signed-in operator becomes this project's master
