@@ -128,3 +128,56 @@ About 4 working days with the fleet on it. A full dashboard on the phone comes l
 With beastly and grouchly both switched off, Josh approves an ask on his phone, and when
 either machine comes back the answer is in the channel, signed `josh via phone-josh`, and
 the worker acts on it.
+
+## Amendment, 8 Dec 2026: one relay for every Ferryman owner
+
+Josh, 8 Dec, question 272 (option a): "How will others get it to work on their systems?"
+`relay.ferryman.im` becomes a shared relay for every owner, not Josh's alone. Shipped so
+far (relay 1/7 to 6/7, PRs 193 to 197) is single-owner: the relay starts knowing one
+master key, and the app's fallback addresses are Josh's computers. That stays working
+until the steps below replace it.
+
+### Decision
+
+- **An owner is a key, nothing else.** A mailbox is named by the owner's id: the SHA-256
+  of their master's Ed25519 public key, in hex. The owner's first key list, signed by that
+  master key, opens the mailbox; nobody registers, and nobody but that key can change who
+  writes there. The relay still holds no key that opens anything. Routes become
+  `/v1/o/{owner}/keys|asks|answers`; the single-owner routes stay as an alias for the owner
+  the relay was started with, so beastly and Josh's phone keep working through the switch.
+- **Limits are per owner,** on top of the global ones: 100 MB, 2,000 blobs, and a request
+  rate per key, as now. New owners are rate-limited per IP address (a few a day). A
+  full owner is refused with 507, and no other owner is affected.
+- **The app files are one, not per owner.** `/v1/app` stays the official Ferry build, put
+  there only by the release owner (Josh's master key, given at start). An owner who builds
+  their own app sets their own update address.
+- **The pairing code carries the addresses.** It holds the computer's address, the relay's
+  address and the owner id. The app saves all three and builds no address from anything
+  else: the fallback list of Josh's computers (Address.kt) goes, except as a migration for
+  a phone paired before this change (it keeps what it saved).
+- **Self-hosting stays a setting.** `ferry relay serve` runs the same server for one owner
+  or many; `ferry relay sync --url` and the pairing code point at it. The default is
+  `https://relay.ferryman.im`.
+- **What the VPS can see** grows by one thing: which owner ids exist and how much each
+  uses. Still no names, no ask text, no answers.
+
+### Steps (filed as Ferryman orders, high priority)
+
+8. `ferry relay`: owner mailboxes, the alias for the starting owner, per-owner limits,
+   new-owner rate limit, release-owner-only `/v1/app`, with tests (another owner can read,
+   write or replace nothing of yours; a full owner hurts nobody else). (1 day)
+9. `ferry relay sync` and "make this phone a signer" use the owner routes; the relay
+   address comes from config, default `relay.ferryman.im`. (0.5 day, after 8)
+10. Pairing code v2 (computer, relay, owner id) and the app reading it; Address.kt's
+    fallbacks only for phones paired before. (1 day, after 9)
+11. Steward on ferryvps: the new relay binary, Josh's mailbox moved under his owner id.
+    **Tier 2**, Josh taps. (after 8)
+12. Docs: setting up the phone for a new owner, and running your own relay. (after 10)
+13. Judges: a non-technical new owner, on their own computer, pairs a phone and approves
+    with their computer off, through `relay.ferryman.im`. (after 10 and 11)
+
+### Done when
+
+Someone who is not Josh runs `ferry enable`, pairs their phone with the code, switches
+their computer off, and approves an ask on their phone; when the computer is back the
+answer is in their channel. Josh's phone and machines kept working throughout.
