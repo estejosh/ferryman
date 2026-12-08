@@ -143,20 +143,20 @@ fn question_payload(question: &Question) -> String {
 }
 
 fn answer_payload(answer: &Answer) -> String {
-    let mut payload = format!(
-        "ferryman-answer-v1\n{}\n{}\n{}\n{}\n{}",
+    let head = format!(
+        "{}\n{}\n{}\n{}",
         answer.question_id,
         answer.project_id,
         answer.by,
         answer.answered_at.to_rfc3339(),
-        answer.answer
     );
-    // Appended only when present, so every answer signed before `shown` existed still verifies.
-    if let Some(shown) = &answer.shown {
-        payload.push_str("\nshown:");
-        payload.push_str(shown);
+    // With `shown`, a v2 payload that puts it before the free-text answer: appended after
+    // it, `shown` could be moved into the answer text and dropped with the bytes unchanged.
+    // Without it, v1 as ever, so every answer signed before `shown` existed still verifies.
+    match &answer.shown {
+        Some(shown) => format!("ferryman-answer-v2\n{head}\n{shown}\n{}", answer.answer),
+        None => format!("ferryman-answer-v1\n{head}\n{}", answer.answer),
     }
-    payload
 }
 
 /// SHA-256 (hex) of what an answering screen shows for `question`: its id, its words and
@@ -620,7 +620,14 @@ mod tests {
         crate::atomic_json(&question_path(&route, "q1"), &q1).unwrap();
         assert!(answer_to(&route, &q1).is_some());
 
-        // A high-S twin of a good signature is refused: one signature, one encoding.
+        // `shown` stripped and its line folded into the answer text: the signed bytes differ.
+        let mut folded = phone_answer(&route, &phone, "q1", Some(shown_hash(&q1)));
+        folded.answer = format!("{}\nshown:{}", folded.answer, shown_hash(&q1));
+        folded.shown = None;
+        crate::atomic_json(&answer_path(&route, "q1"), &folded).unwrap();
+        assert!(answer_to(&route, &q1).is_none(), "shown cannot be moved out of the way");
+
+        // A high-S twin of a good signature is refused.
         let mut twin = phone_answer(&route, &phone, "q1", Some(shown_hash(&q1)));
         let der = hex::decode(&twin.signature).unwrap();
         let low = p256::ecdsa::Signature::from_der(&der).unwrap();

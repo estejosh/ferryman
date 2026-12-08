@@ -57,6 +57,14 @@ pub const IMPROVE_MINOR: &str = "improve:minor";
 /// Approve a release of one exact commit (ADR 0018), for the master. Granted only to a
 /// phone-held P-256 key (ADR 0039, Josh's question 257): [`grant`] refuses it to any other.
 pub const RELEASE: &str = "release";
+/// Whether a roster key (hex) is a phone's P-256 point, 33 or 65 bytes SEC1, and so not
+/// a machine's 32-byte Ed25519 key or anything else.
+#[must_use]
+pub fn is_phone_key(hex_key: &str) -> bool {
+    matches!(hex_key.len(), 66 | 130)
+        && p256::PublicKey::from_sec1_bytes(&hex::decode(hex_key).unwrap_or_default()).is_ok()
+}
+
 /// Every scope there is. Nothing outside this list can be delegated.
 pub const SCOPES: &[&str] = &[ORDERS, REVIEW, IMPROVE, IMPROVE_MINOR, RELEASE];
 
@@ -236,7 +244,7 @@ pub fn grant(
     };
     // A release is approved only from the phone's own Keystore key (P-256, a 33 or 65 byte
     // SEC1 point); an always-on bridge holding an Ed25519 file key never gets it.
-    if wanted.iter().any(|scope| scope == RELEASE) && delegate_key.len() == 64 {
+    if wanted.iter().any(|scope| scope == RELEASE) && !is_phone_key(&delegate_key) {
         bail!("'{RELEASE}' is only for a phone's own key; {delegate} holds a machine key");
     }
     let mut delegation = Delegation {
@@ -459,6 +467,11 @@ pub fn authority(
             "{signer} acts for {}, not {actor}",
             delegation.principal
         ));
+    }
+    // Checked here as well as at grant, so a delegation file made any other way cannot
+    // hand a release to a machine key.
+    if scope == RELEASE && !is_phone_key(&delegation.delegate_key) {
+        return Authority::Refused(format!("'{RELEASE}' is only for a phone's own key"));
     }
     if !delegation.scopes.iter().any(|held| held == scope) {
         return Authority::Refused(format!(

@@ -2864,18 +2864,17 @@ fn check_p256(key: &[u8], signature_hex: &str, payload: &str) -> SignatureCheck 
     let Ok(bytes) = hex::decode(signature_hex) else {
         return SignatureCheck::Invalid;
     };
-    let signature = if bytes.len() == 64 {
-        p256::ecdsa::Signature::from_slice(&bytes)
-    } else {
-        p256::ecdsa::Signature::from_der(&bytes)
-    };
-    let Ok(signature) = signature else {
-        return SignatureCheck::Invalid;
-    };
-    if signature.normalize_s().is_some() {
-        return SignatureCheck::Invalid;
-    }
-    if verifying.verify(payload.as_bytes(), &signature).is_ok() {
+    // Raw r||s or DER; a DER signature can itself be 64 bytes long, so a 64-byte one is
+    // tried both ways rather than guessed.
+    let raw = (bytes.len() == 64)
+        .then(|| p256::ecdsa::Signature::from_slice(&bytes).ok())
+        .flatten();
+    let der = p256::ecdsa::Signature::from_der(&bytes).ok();
+    let holds = [raw, der].into_iter().flatten().any(|signature| {
+        signature.normalize_s().is_none()
+            && verifying.verify(payload.as_bytes(), &signature).is_ok()
+    });
+    if holds {
         SignatureCheck::Valid
     } else {
         SignatureCheck::Invalid

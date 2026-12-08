@@ -539,9 +539,19 @@ pub fn may_sign(
             hours: REQUEST_GOES_STALE_AFTER_HOURS,
         });
     }
+    // Only the master's approval counts, once the project has one: any other roster key
+    // could otherwise approve in its own name, and its newer file would hide the master's.
+    // ponytail: a project with no declared master still takes any verified approver, as
+    // before; refuse those too once every project has run `ferry master init`.
+    let master = crate::master::read_master(route).ok().flatten();
     let approval = list_approvals(route)
         .into_iter()
-        .find(|approval| approval.version == request.version)
+        .find(|approval| {
+            approval.version == request.version
+                && master
+                    .as_ref()
+                    .is_none_or(|m| approval.approved_by.eq_ignore_ascii_case(&m.master))
+        })
         .ok_or(Refusal::NotApproved)?;
 
     // A no outranks a yes, unless the person who said no said yes afterwards.
@@ -1233,5 +1243,22 @@ mod tests {
         // And `release` is never given to a machine's Ed25519 key.
         let scopes = vec![delegation::RELEASE.to_string()];
         assert!(delegation::grant(&comms, "ferryman", &josh, "beastly", &scopes, month).is_err());
+
+        // A machine on the roster approving in its own name, signed with its own key, is not
+        // the master's approval, and its newer file does not hide the master's.
+        grant(&[delegation::RELEASE], month);
+        let mut own = approval("v0.7.0", "9ed1185");
+        own.approved_by = "beastly".into();
+        own.approved_at = Utc::now() + chrono::Duration::minutes(1);
+        write_approval(&route, &mut own, &fleet).unwrap();
+        assert_eq!(
+            may_sign(&route, &request, "9ed1185").unwrap().signed_by.as_deref(),
+            Some("phone-josh")
+        );
+        std::fs::remove_file(approval_path(&route, "phone-josh")).unwrap();
+        assert!(matches!(
+            may_sign(&route, &request, "9ed1185"),
+            Err(Refusal::NotApproved)
+        ));
     }
 }
