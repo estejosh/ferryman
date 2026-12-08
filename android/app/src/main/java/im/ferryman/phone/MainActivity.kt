@@ -190,6 +190,8 @@ object Why {
                 "This phone didn't accept your computer's security certificate."
             is java.net.SocketTimeoutException -> "Your computer took too long to answer. Try again in a minute."
             is java.net.ConnectException -> "Your computer turned the connection away. Ferry on it may be restarting; try again in a minute."
+            // The computer answered: say what it said, never "can't reach".
+            is Api.Refused -> e.message ?: "Your computer said no (${e.code})."
             else -> OFFLINE
         }
     }
@@ -400,10 +402,11 @@ class MainActivity : AppCompatActivity() {
             background {
                 val t = try {
                     Api.login(Vault.ensureBase(this), Vault.name(this), Vault.id(this), unlock)
-                } catch (e: java.io.IOException) {
-                    // The computers are off or out of reach: a signer phone carries on through
-                    // the relay, inside the 30 seconds this fingerprint opened its keys for.
-                    if (!Signer.ready(this)) throw e
+                } catch (e: Exception) {
+                    // The computers are off, out of reach or failing: a signer phone carries on
+                    // through the relay, inside the 30 seconds this fingerprint opened its keys for.
+                    val down = e is java.io.IOException || (e is Api.Refused && e.code >= 500)
+                    if (!down || !Signer.ready(this)) throw e
                     relayKey = Signer.openKey(this)
                     runOnUiThread { relayMode = true; screen = Screen.Home; refresh() }
                     return@background

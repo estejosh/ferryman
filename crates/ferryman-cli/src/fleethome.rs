@@ -385,7 +385,7 @@ fn person_identity(root: &Root, name: &str) -> Result<AgentIdentity> {
     )
 }
 
-fn master_identity(root: &Root) -> Result<AgentIdentity> {
+pub(crate) fn master_identity(root: &Root) -> Result<AgentIdentity> {
     let master = ferry::master_of(&root.fleet_dir())?
         .context("the fleet folder has no master yet; run `ferry fleet init`")?;
     person_identity(root, &master)

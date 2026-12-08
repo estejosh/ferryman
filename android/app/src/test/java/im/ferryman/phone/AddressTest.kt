@@ -52,6 +52,12 @@ class AddressTest {
         assertEquals(Address.MISSING, e!!.message)
     }
 
+    @Test fun aComputerThatAnswersNoIsNotCalledUnreachable() {
+        assertEquals("Only Josh can do that.", Why.of(Api.Refused(403, "Only Josh can do that.")))
+        assertEquals(Address.MISSING, Why.of(Api.NoAddress()))
+        assertTrue(Why.of(java.io.IOException("x")).startsWith("Can't reach"))
+    }
+
     /**
      * The real path, against the live computer: run with FERRY_LIVE=1 on a machine on the
      * tailnet. A blank address finds beastly, and the login reaches it and is turned away

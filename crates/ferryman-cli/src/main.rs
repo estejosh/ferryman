@@ -5519,8 +5519,29 @@ async fn run(cli: Cli) -> Result<()> {
             let run = async {
                 let root =
                     ferryman_channel::ferry::find_root().context("no ferry root here or above")?;
+                let list = root.fleet_dir().join(ferryman_server::relay_sync::KEY_LIST_FILE);
+                if !list.exists() {
+                    // No phone yet: the master's machine starts the relay with itself alone,
+                    // so the app's updates go up before the phone is set up.
+                    let master = crate::fleethome::master_identity(&root)?;
+                    ferryman_server::relay_sync::write_home_list(&root, &master)?;
+                }
                 let home = ferryman_server::relay_sync::home(&root)?;
-                ferryman_server::relay_sync::sync_once(&home, &url).await
+                let report = ferryman_server::relay_sync::sync_once(&home, &url).await?;
+                let app = ferryman_server::relay_sync::push_app(
+                    &home,
+                    &url,
+                    &root.fleet_dir().join("phone"),
+                    &root.fleet_local().join("relay-app-sent.json"),
+                )
+                .await;
+                match app {
+                    Ok(true) => println!("relay sync: put the newest phone build on the relay"),
+                    Ok(false) => {}
+                    // The answers above are filed; a failed upload is tried again next run.
+                    Err(error) => eprintln!("relay sync: phone build not uploaded: {error:#}"),
+                }
+                Ok::<_, anyhow::Error>(report)
             };
             match run.await {
                 Ok(report) => println!(
