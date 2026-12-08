@@ -713,6 +713,7 @@ fn an_agent_can_ask_the_human_but_never_approve() {
         answered_at: Utc::now(),
         signed_by: MEMBER.into(),
         signature: "00".repeat(64),
+        shown: None,
     };
     let path = w
         .route

@@ -2812,6 +2812,16 @@ fn check_signature(
     let Ok(key_bytes) = hex::decode(known_key) else {
         return SignatureCheck::Invalid;
     };
+    // ADR 0039: a delegate's key may be ECDSA P-256 (SEC1, 33 or 65 bytes), because Android
+    // Keystore has no Ed25519. Only a roster entry whose role is `delegate` may hold one:
+    // masters, operators and agents stay Ed25519.
+    if key_bytes.len() != 32 {
+        return if agent.role.eq_ignore_ascii_case(DELEGATE_ROLE) {
+            check_p256(&key_bytes, signature_hex, payload)
+        } else {
+            SignatureCheck::Invalid
+        };
+    }
     let Ok(key_bytes): Result<[u8; 32], _> = key_bytes.try_into() else {
         return SignatureCheck::Invalid;
     };
@@ -2833,6 +2843,38 @@ fn check_signature(
         .is_ok()
     {
         readcache::remember_good(digest);
+        SignatureCheck::Valid
+    } else {
+        SignatureCheck::Invalid
+    }
+}
+
+/// The roster role of an agent that acts only under a master's delegation, by public key
+/// (ADR 0030). The one role whose key may be P-256 (ADR 0039).
+pub const DELEGATE_ROLE: &str = "delegate";
+
+/// ECDSA P-256 over SHA-256 of `payload`, the signature DER (what Android's
+/// `SHA256withECDSA` gives) or 64 bytes r||s. High-S signatures are refused, so one
+/// signature has one encoding.
+fn check_p256(key: &[u8], signature_hex: &str, payload: &str) -> SignatureCheck {
+    use p256::ecdsa::signature::Verifier;
+    let Ok(verifying) = p256::ecdsa::VerifyingKey::from_sec1_bytes(key) else {
+        return SignatureCheck::Invalid;
+    };
+    let Ok(bytes) = hex::decode(signature_hex) else {
+        return SignatureCheck::Invalid;
+    };
+    // Raw r||s or DER; a DER signature can itself be 64 bytes long, so a 64-byte one is
+    // tried both ways rather than guessed.
+    let raw = (bytes.len() == 64)
+        .then(|| p256::ecdsa::Signature::from_slice(&bytes).ok())
+        .flatten();
+    let der = p256::ecdsa::Signature::from_der(&bytes).ok();
+    let holds = [raw, der].into_iter().flatten().any(|signature| {
+        signature.normalize_s().is_none()
+            && verifying.verify(payload.as_bytes(), &signature).is_ok()
+    });
+    if holds {
         SignatureCheck::Valid
     } else {
         SignatureCheck::Invalid
