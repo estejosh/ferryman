@@ -452,6 +452,7 @@ if ($n -and $n -ne 'explorer') { "$n.exe" }
     /// From `reg query <ConsentStore\microphone> /s`: an app whose LastUsedTimeStart is set and
     /// LastUsedTimeStop is 0 has the mic open. A start older than a day is an app that
     /// crashed with it open (Stop stays 0 for good), not a call.
+    #[cfg_attr(not(windows), allow(dead_code))] // used by the Windows call() and by tests
     pub fn mic_in_use(reg: &str, now: u64) -> bool {
         // FILETIME: 100 ns ticks since 1601.
         let day_ago = (now.saturating_sub(86_400) + 11_644_473_600) * 10_000_000;
