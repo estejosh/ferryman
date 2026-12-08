@@ -20,7 +20,19 @@ object Vault {
 
     private fun prefs(c: Context) = c.getSharedPreferences("ferry", Context.MODE_PRIVATE)
 
-    fun base(c: Context): String = prefs(c).getString("base", "")!!
+    /** The saved computer address, or "" when there is none Ferry can use. */
+    fun base(c: Context): String = Address.normalize(prefs(c).getString("base", "")) ?: ""
+
+    /**
+     * The address to use, finding one when the saved one is blank or unusable: the first of
+     * [Address.FALLBACKS] that answers is saved. Blocking (it may try the network).
+     */
+    fun ensureBase(c: Context): String {
+        base(c).takeIf { it.isNotEmpty() }?.let { return it }
+        val found = Address.find(null) { Api.answers(it) } ?: return ""
+        setBase(c, found)
+        return found
+    }
     fun setBase(c: Context, base: String) = prefs(c).edit().putString("base", base).apply()
     fun paired(c: Context) = prefs(c).contains("unlock_ct")
     fun name(c: Context) = prefs(c).getString("name", "")!!

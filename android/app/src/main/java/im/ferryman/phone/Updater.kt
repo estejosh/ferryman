@@ -18,7 +18,7 @@ import java.io.File
  */
 object Updater {
     fun check(c: Context) {
-        val base = Vault.base(c)
+        val base = Vault.ensureBase(c)
         // beastly first; the relay keeps a copy for when the home machines are off (ADR 0039).
         val fromHome = Api.latestVersion(base)
         val fromRelay = if (fromHome > BuildConfig.VERSION_CODE) 0 else Relay.latestVersion()

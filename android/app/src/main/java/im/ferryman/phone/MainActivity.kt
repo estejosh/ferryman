@@ -184,6 +184,7 @@ object Why {
         detail = ("${e.javaClass.simpleName}: ${e.message ?: ""}".trim() +
             Api.lastAddress.let { if (it.isEmpty()) "" else " (address $it)" })
         return when (e) {
+            is Api.NoAddress -> Address.MISSING
             is java.net.UnknownHostException -> "This phone can't find your computer's address. Open Tailscale and check it says Connected."
             is javax.net.ssl.SSLException, is java.security.cert.CertificateException ->
                 "This phone didn't accept your computer's security certificate."
@@ -204,6 +205,7 @@ class MainActivity : AppCompatActivity() {
     private var offlineWhy by mutableStateOf(OFFLINE)
     private var updated by mutableStateOf<Long?>(null)
     private var updateReady by mutableStateOf(false)
+    private var addressOpen by mutableStateOf(false)
     private var updateLater by mutableStateOf(false)
     private var history by mutableStateOf<List<Past>>(emptyList())
 
@@ -238,9 +240,10 @@ class MainActivity : AppCompatActivity() {
         // Ask for notifications only once the phone is set up (it means nothing before), and
         // before a fingerprint prompt: the permission dialog would cancel one.
         if (!opened(intent) && !askNotifications()) start()
-        if (Vault.base(this).isNotBlank()) {
-            Thread { updateReady = try { Api.latestVersion(Vault.base(this)) > BuildConfig.VERSION_CODE } catch (e: Exception) { false } }.start()
-        }
+        Thread {
+            val base = Vault.ensureBase(this)
+            if (base.isNotEmpty()) updateReady = try { Api.latestVersion(base) > BuildConfig.VERSION_CODE } catch (e: Exception) { false }
+        }.start()
         setContent { MaterialTheme(colorScheme = FerryColors) { App() } }
     }
 
@@ -261,13 +264,12 @@ class MainActivity : AppCompatActivity() {
     private fun opened(intent: Intent?): Boolean {
         val data = intent?.data ?: return false
         if (data.scheme != "ferry" || data.host != "pair" || Vault.paired(this)) return false
-        val base = data.getQueryParameter("base")?.trimEnd('/') ?: return false
+        val base = Address.normalize(data.getQueryParameter("base")) ?: return false
         val ticket = data.getQueryParameter("ticket") ?: return false
         return pairWith(base, ticket)
     }
 
     private fun pairWith(base: String, ticket: String): Boolean {
-        if (!base.startsWith("https://") && !base.startsWith("http://10.0.2.2")) return false
         Vault.setBase(this, base)
         incoming = ticket
         screen = Screen.Pair
@@ -397,7 +399,7 @@ class MainActivity : AppCompatActivity() {
             busy = true
             background {
                 val t = try {
-                    Api.login(Vault.base(this), Vault.name(this), Vault.id(this), unlock)
+                    Api.login(Vault.ensureBase(this), Vault.name(this), Vault.id(this), unlock)
                 } catch (e: java.io.IOException) {
                     // The computers are off or out of reach: a signer phone carries on through
                     // the relay, inside the 30 seconds this fingerprint opened its keys for.
@@ -574,7 +576,69 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
             }
+            if (addressOpen) AddressDialog { addressOpen = false }
         }
+    }
+
+    /** Settings: the computer's address, prefilled, so a blank or wrong one never strands the phone. */
+    @Composable
+    private fun AddressDialog(close: () -> Unit) {
+        var text by remember { mutableStateOf(Vault.base(this).ifEmpty { Address.FALLBACKS.first() }) }
+        var note by remember { mutableStateOf<String?>(null) }
+        var checking by remember { mutableStateOf(false) }
+        AlertDialog(
+            onDismissRequest = close,
+            title = { Text("Computer address") },
+            text = {
+                Column {
+                    OutlinedTextField(
+                        text, { text = it.trim(); note = null }, label = { Text("Computer address") }, singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Text(note ?: "Where Ferry reaches your computer. Usually https://beastly.tailbdd0ba.ts.net:8443", fontSize = 14.sp)
+                }
+            },
+            confirmButton = {
+                TextButton(enabled = !checking, onClick = {
+                    val address = Address.normalize(text)
+                    if (address == null) {
+                        note = "That doesn't look like an address. It starts with https://, like https://your-computer.ts.net:8443."
+                    } else {
+                        checking = true
+                        note = "Checking..."
+                        Thread {
+                            val ok = Api.answers(address)
+                            runOnUiThread {
+                                checking = false
+                                if (ok) {
+                                    Vault.setBase(this, address)
+                                    error = null
+                                    close()
+                                } else {
+                                    note = "Ferry couldn't reach $address. Check Tailscale says Connected, then try again."
+                                }
+                            }
+                        }.start()
+                    }
+                }) { Text(if (checking) "Checking..." else "Save") }
+            },
+            dismissButton = {
+                TextButton(onClick = {
+                    // Find it again from the known addresses.
+                    checking = true
+                    note = "Looking for your computer..."
+                    Thread {
+                        val found = Address.find(null) { Api.answers(it) }
+                        runOnUiThread {
+                            checking = false
+                            if (found != null) { text = found; note = "Found it. Tap Save." } else note = "Ferry couldn't find your computer. Check Tailscale says Connected."
+                        }
+                    }.start()
+                }, enabled = !checking) { Text("Find it") }
+            },
+        )
     }
 
     /** The ferry riding a moving sea, under a sun by day and a moon and stars by night. */
@@ -680,7 +744,11 @@ class MainActivity : AppCompatActivity() {
         LaunchedEffect(typed, withPassword) { if (typed || withPassword) runCatching { first.requestFocus() } }
         val ready = base.isNotBlank() &&
             if (withPassword) password.isNotBlank() && name.isNotBlank() else ticket.count { it.isLetterOrDigit() } == 8
-        val go = { pair(base.trim().trimEnd('/'), name, password, if (withPassword) "" else ticket) }
+        val go = {
+            val address = Address.normalize(base)
+            if (address == null) error = "That computer address doesn't look right. It starts with https://, like https://your-computer.ts.net:8443."
+            else pair(address, name, password, if (withPassword) "" else ticket)
+        }
         Column(Modifier.fillMaxSize().imePadding().verticalScroll(rememberScrollState())) {
             Sea(Modifier.fillMaxWidth().height(190.dp), horizon = 0.6f, boatSize = 0.26f)
             Column(
@@ -857,7 +925,10 @@ class MainActivity : AppCompatActivity() {
                         fontSize = 18.sp, fontWeight = FontWeight.SemiBold,
                     )
                 }
-                TextButton(onClick = { confirm = true }, modifier = Modifier.padding(top = 8.dp)) {
+                TextButton(onClick = { addressOpen = true }) {
+                    Text("Computer address", color = Muted)
+                }
+                TextButton(onClick = { confirm = true }) {
                     Text("Not $who? Sign this phone out", color = Muted)
                 }
             }
@@ -957,6 +1028,7 @@ class MainActivity : AppCompatActivity() {
                                             { menu = false; makeSigner() },
                                         )
                                         DropdownMenuItem({ Text("Check for a new version") }, { menu = false; updateLater = false; update() })
+                                        DropdownMenuItem({ Text("Computer address") }, { menu = false; addressOpen = true })
                                         DropdownMenuItem({ Text("Get help ($SUPPORT)") }, { menu = false; getHelp() })
                                         DropdownMenuItem({ Text("Sign this phone out", color = Bad) }, { menu = false; confirm = true })
                                     }
