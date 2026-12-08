@@ -173,6 +173,26 @@ private const val SUPPORT = "support@ferryman.im"
 private const val NO_INTERNET = "Your phone has no internet. Check Wi-Fi or mobile data, then try again."
 private const val OFFLINE = "Can't reach your computer. Check it is switched on, and that Tailscale is on in this phone."
 
+/**
+ * Why the last connection failed, in plain words, plus the exact error under "Details"
+ * (7 Dec: the app said "Can't reach" while Chrome on the same phone reached the computer).
+ */
+object Why {
+    @Volatile var detail: String = ""
+
+    fun of(e: Throwable): String {
+        detail = "${e.javaClass.simpleName}: ${e.message ?: ""}".trim()
+        return when (e) {
+            is java.net.UnknownHostException -> "This phone can't find your computer's address. Open Tailscale and check it says Connected."
+            is javax.net.ssl.SSLException, is java.security.cert.CertificateException ->
+                "This phone didn't accept your computer's security certificate."
+            is java.net.SocketTimeoutException -> "Your computer took too long to answer. Try again in a minute."
+            is java.net.ConnectException -> "Your computer turned the connection away. Ferry on it may be restarting; try again in a minute."
+            else -> OFFLINE
+        }
+    }
+}
+
 class MainActivity : AppCompatActivity() {
     private var screen by mutableStateOf<Screen>(Screen.Pair)
     private var token by mutableStateOf<String?>(null)
@@ -180,6 +200,7 @@ class MainActivity : AppCompatActivity() {
     private var busy by mutableStateOf(false)
     private var error by mutableStateOf<String?>(null)
     private var offline by mutableStateOf(false)
+    private var offlineWhy by mutableStateOf(OFFLINE)
     private var updated by mutableStateOf<Long?>(null)
     private var updateReady by mutableStateOf(false)
     private var updateLater by mutableStateOf(false)
@@ -555,6 +576,13 @@ class MainActivity : AppCompatActivity() {
                     Spacer(Modifier.width(12.dp))
                     Text(text, Modifier.weight(1f), color = Color.White, fontSize = 15.sp, lineHeight = 21.sp)
                 }
+                // The exact error, for support: one tap, never in the way.
+                val detail = Why.detail
+                if (detail.isNotBlank()) {
+                    var open by remember { mutableStateOf(false) }
+                    TextButton(onClick = { open = !open }) { Text(if (open) "Hide details" else "Details") }
+                    if (open) Text(detail, color = Body, fontSize = 13.sp, lineHeight = 18.sp)
+                }
                 // One tap to the app that links the phone to the computer, when it is installed.
                 val mentions = text.contains("Tailscale")
                 val tailscale = if (mentions) packageManager.getLaunchIntentForPackage(TAILSCALE) else null
@@ -867,7 +895,7 @@ class MainActivity : AppCompatActivity() {
                         Box(side) {
                             ErrorBox(
                                 error ?: if (noInternet()) NO_INTERNET
-                                else OFFLINE,
+                                else offlineWhy,
                             ) { refresh() }
                         }
                     }
@@ -1137,7 +1165,16 @@ class MainActivity : AppCompatActivity() {
                         var injected = false
                         webViewClient = object : WebViewClient() {
                             override fun onReceivedError(view: WebView, req: android.webkit.WebResourceRequest, err: android.webkit.WebResourceError) {
-                                if (req.isForMainFrame) { failed = true; loading = false }
+                                if (req.isForMainFrame) {
+                                    Why.detail = "WebView ${err.errorCode}: ${err.description}"
+                                    failed = true; loading = false
+                                }
+                            }
+
+                            override fun onReceivedSslError(view: WebView, handler: android.webkit.SslErrorHandler, err: android.net.http.SslError) {
+                                Why.detail = "WebView certificate: ${err}"
+                                handler.cancel()
+                                failed = true; loading = false
                             }
 
                             override fun onPageFinished(view: WebView, url: String) {
@@ -1186,7 +1223,7 @@ class MainActivity : AppCompatActivity() {
                 } catch (e: Api.Refused) {
                     Triple(null, "failed", e.message ?: "")
                 } catch (e: Exception) {
-                    Triple(null, "failed", if (noInternet()) NO_INTERNET else OFFLINE)
+                    Triple(null, "failed", if (noInternet()) NO_INTERNET else Why.of(e))
                 }
                 runOnUiThread { data = d; state = s; why = w }
             }.start()
@@ -1322,12 +1359,14 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         } catch (e: java.io.IOException) {
+            val why = if (noInternet()) NO_INTERNET else Why.of(e)
             runOnUiThread {
                 busy = false
                 if (screen == Screen.Home) {
                     offline = true
+                    offlineWhy = why
                 } else {
-                    error = if (noInternet()) NO_INTERNET else OFFLINE
+                    error = why
                 }
             }
         } catch (e: Exception) {
