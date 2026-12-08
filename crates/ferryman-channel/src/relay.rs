@@ -376,3 +376,19 @@ mod tests {
         assert!(seal(b"x", &[]).is_err());
     }
 }
+
+#[cfg(test)]
+mod vectors {
+    //! Fixed inputs the phone app's own test checks against (android `SealTest`).
+    use super::*;
+
+    /// Run with `--ignored --nocapture` to print a fresh sealed vector for the phone test.
+    #[test]
+    #[ignore = "prints vectors"]
+    fn print_vectors_for_the_phone() {
+        let phone = crate::secrets::EncryptionIdentity::from_seed("phone", [7; 32]);
+        println!("phone public {}", phone.public_key_hex());
+        let sealed = seal(b"hello phone", &[phone.public_key_hex()]).unwrap();
+        println!("sealed {}", serde_json::to_string(&sealed).unwrap());
+    }
+}
