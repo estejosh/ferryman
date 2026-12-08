@@ -117,11 +117,20 @@ pub fn key_list_holds(list: &KeyList, master: &str, master_key: &str) -> bool {
         public_key: Some(master_key.to_string()),
         encryption_key: None,
     }];
+    let mut names: Vec<&str> = list.keys.iter().map(|key| key.name.as_str()).collect();
+    names.sort_unstable();
+    names.dedup();
     list.signed_by.eq_ignore_ascii_case(master)
-        && list
-            .keys
-            .iter()
-            .all(|key| key.role == ROLE_HOME || key.role == ROLE_PHONE)
+        && names.len() == list.keys.len()
+        && list.keys.iter().all(|key| {
+            (key.role == ROLE_HOME || key.role == ROLE_PHONE)
+                && !key.name.is_empty()
+                && key
+                    .name
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+                && key.public_key.bytes().all(|b| b.is_ascii_hexdigit())
+        })
         && verify(
             &roster,
             &list.signed_by,

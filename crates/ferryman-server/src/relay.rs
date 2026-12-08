@@ -32,6 +32,8 @@ use sha2::{Digest, Sha256};
 pub const MAX_BLOB: usize = 1024 * 1024;
 pub const MAX_APP_FILE: usize = 64 * 1024 * 1024;
 pub const MAX_BLOBS: usize = 10_000;
+/// And at most this many bytes of them: 10,000 full blobs would be 10 GB on a small VPS.
+pub const MAX_BYTES: u64 = 1024 * 1024 * 1024;
 pub const KEEP_DAYS: i64 = 30;
 /// Requests a minute per key. The phone polls every 15 minutes and a home machine syncs
 /// once a minute with a handful of requests, so this only stops a runaway or a thief.
@@ -81,15 +83,31 @@ impl RelayState {
             })),
         };
         // A list on disk is checked again: the folder is not trusted more than the network.
-        if let Ok(bytes) = std::fs::read(dir.join("keys.json"))
-            && let Ok(list) = serde_json::from_slice::<KeyList>(&bytes)
-            && relay::key_list_holds(&list, master, master_key)
-        {
-            let mut inner = state.inner.lock().unwrap();
+        // One that does not hold stops the relay rather than starting it empty, because an
+        // empty relay takes any master-signed list, an old one too, and that would bring
+        // back a revoked phone.
+        // ponytail: a deleted keys.json still starts empty; pass a minimum issue time at
+        // startup if that matters.
+        let path = dir.join("keys.json");
+        if path.exists() {
+            let list = std::fs::read(&path)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<KeyList>(&bytes).ok())
+                .filter(|list| relay::key_list_holds(list, master, master_key))
+                .with_context(|| {
+                    format!("{} is not a key list signed by {master}", path.display())
+                })?;
+            let mut inner = state.lock();
             inner.roster = relay::roster_of(&list);
             inner.issued_at = Some(list.issued_at);
         }
         Ok(state)
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
 
@@ -113,25 +131,20 @@ fn authorize(
         .parse()
         .map_err(|_| (StatusCode::UNAUTHORIZED, "bad request time"))?;
     let now = Utc::now().timestamp();
-    if (now - at).abs() > MAX_SKEW_SECS {
+    if now.abs_diff(at) > MAX_SKEW_SECS.unsigned_abs() {
         return Err((StatusCode::UNAUTHORIZED, "request time is more than 5 minutes off"));
     }
     let path = uri.path_and_query().map_or(uri.path(), |p| p.as_str());
     let payload = relay::request_payload(method.as_str(), path, body, at);
-    let mut inner = state.inner.lock().unwrap();
-    if relay::verify(&inner.roster, by, signature, &payload) != SignatureCheck::Valid {
+    // Verified outside the lock, so a flood of bad signatures does not queue good requests.
+    let roster = state.lock().roster.clone();
+    let Some(agent) = roster.iter().find(|a| a.name.eq_ignore_ascii_case(by)).cloned() else {
+        return Err((StatusCode::UNAUTHORIZED, "unknown key"));
+    };
+    if relay::verify(&roster, by, signature, &payload) != SignatureCheck::Valid {
         return Err((StatusCode::UNAUTHORIZED, "signature does not verify"));
     }
-    inner.seen.retain(|_, seen_at| now - *seen_at <= 2 * MAX_SKEW_SECS);
-    if inner.seen.insert(signature.to_string(), at).is_some() {
-        return Err((StatusCode::UNAUTHORIZED, "request already used"));
-    }
-    let agent = inner
-        .roster
-        .iter()
-        .find(|a| a.name.eq_ignore_ascii_case(by))
-        .cloned()
-        .ok_or((StatusCode::UNAUTHORIZED, "unknown key"))?;
+    let mut inner = state.lock();
     let minute = now / 60;
     let slot = inner.rate.entry(agent.name.clone()).or_insert((minute, 0));
     if slot.0 != minute {
@@ -140,6 +153,15 @@ fn authorize(
     slot.1 += 1;
     if slot.1 > RATE_PER_MINUTE {
         return Err((StatusCode::TOO_MANY_REQUESTS, "too many requests"));
+    }
+    // Keyed on what was signed, not on the signature's spelling: hex case and P-256's two
+    // encodings give one request several valid signatures.
+    let request = hex::encode(Sha256::digest(
+        format!("{}\n{payload}", agent.name.to_ascii_lowercase()).as_bytes(),
+    ));
+    inner.seen.retain(|_, seen_at| now.abs_diff(*seen_at) <= 2 * MAX_SKEW_SECS.unsigned_abs());
+    if inner.seen.insert(request, at).is_some() {
+        return Err((StatusCode::UNAUTHORIZED, "request already used"));
     }
     Ok(agent)
 }
@@ -170,7 +192,7 @@ fn plain_name(name: &str) -> Result<(), Refusal> {
 fn make_room(dir: &Path) -> Result<(), Refusal> {
     let old = std::time::SystemTime::now()
         - std::time::Duration::from_secs(u64::try_from(KEEP_DAYS).unwrap_or(30) * 86_400);
-    let mut count = 0;
+    let (mut count, mut bytes) = (0, 0u64);
     for mailbox in ["asks", "answers"] {
         for entry in std::fs::read_dir(dir.join(mailbox)).into_iter().flatten().flatten() {
             let aged = entry
@@ -181,17 +203,18 @@ fn make_room(dir: &Path) -> Result<(), Refusal> {
                 let _ = std::fs::remove_file(entry.path());
             } else {
                 count += 1;
+                bytes += entry.metadata().map_or(0, |m| m.len());
             }
         }
     }
-    if count >= MAX_BLOBS {
+    if count >= MAX_BLOBS || bytes >= MAX_BYTES {
         return Err((StatusCode::INSUFFICIENT_STORAGE, "the relay is full"));
     }
     Ok(())
 }
 
 fn store(path: &Path, body: &[u8]) -> Result<(), Refusal> {
-    let tmp = path.with_extension("part");
+    let tmp = path.with_extension(format!("{}.part", uuid::Uuid::new_v4().simple()));
     std::fs::write(&tmp, body)
         .and_then(|()| std::fs::rename(&tmp, path))
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "could not store"))
@@ -243,7 +266,7 @@ async fn put_keys(State(state): State<RelayState>, body: Bytes) -> Response {
     if !relay::key_list_holds(&list, &state.master, &state.master_key) {
         return refused((StatusCode::UNAUTHORIZED, "the key list is not the master's"));
     }
-    let mut inner = state.inner.lock().unwrap();
+    let mut inner = state.lock();
     if inner.issued_at.is_some_and(|held| list.issued_at <= held) {
         return refused((StatusCode::CONFLICT, "an older key list than the one held"));
     }
@@ -287,10 +310,11 @@ async fn list_asks(
     uri: Uri,
     headers: HeaderMap,
 ) -> Response {
-    match authorize(&state, &method, &uri, &headers, &[]) {
-        Ok(_) => listing(&state.dir.join("asks")),
-        Err(refusal) => refused(refusal),
-    }
+    let run = || -> Result<Response, Refusal> {
+        require(&authorize(&state, &method, &uri, &headers, &[])?, ROLE_PHONE)?;
+        Ok(listing(&state.dir.join("asks")))
+    };
+    run().unwrap_or_else(refused)
 }
 
 async fn get_ask(
@@ -302,7 +326,7 @@ async fn get_ask(
 ) -> Response {
     let run = || -> Result<Response, Refusal> {
         plain_name(&writer)?;
-        authorize(&state, &method, &uri, &headers, &[])?;
+        require(&authorize(&state, &method, &uri, &headers, &[])?, ROLE_PHONE)?;
         Ok(read_blob(&state.dir.join("asks").join(&writer)))
     };
     run().unwrap_or_else(refused)
@@ -398,9 +422,15 @@ pub fn router(state: RelayState) -> Router {
         .route("/v1/asks/{writer}", put(put_ask).get(get_ask))
         .route("/v1/answers", post(post_answer).get(list_answers))
         .route("/v1/answers/{id}", get(get_answer))
-        .route("/v1/app/{file}", put(put_app).get(get_app))
+        .route(
+            "/v1/app/{file}",
+            put(put_app)
+                .layer(DefaultBodyLimit::max(MAX_APP_FILE))
+                .get(get_app),
+        )
         .route("/healthz", get(|| async { "ok" }))
-        .layer(DefaultBodyLimit::max(MAX_APP_FILE))
+        // Bodies past this are refused while being read, before any handler runs.
+        .layer(DefaultBodyLimit::max(MAX_BLOB))
         .with_state(state)
 }
 
@@ -564,6 +594,10 @@ mod tests {
         let headers = sign_request(&f.phone, "POST", "/v1/answers", b"yes");
         assert_eq!(send(s, "POST", "/v1/answers", b"yes", &headers).await.0, StatusCode::CREATED);
         assert_eq!(send(s, "POST", "/v1/answers", b"yes", &headers).await.0, StatusCode::UNAUTHORIZED);
+        // ...and of the same request with its signature spelled in capitals.
+        let mut loud = headers.clone();
+        loud[2].1 = loud[2].1.to_ascii_uppercase();
+        assert_eq!(send(s, "POST", "/v1/answers", b"yes", &loud).await.0, StatusCode::UNAUTHORIZED);
 
         // Roles: the phone cannot write asks; a machine cannot answer or read another's slot
         // as its own; the phone cannot read answers.
@@ -571,6 +605,7 @@ mod tests {
         assert_eq!(signed(s, &f.beastly, "POST", "/v1/answers", b"yes").await.0, StatusCode::FORBIDDEN);
         assert_eq!(signed(s, &f.beastly, "PUT", "/v1/asks/grouchly", b"a").await.0, StatusCode::FORBIDDEN);
         assert_eq!(signed(s, &f.phone, "GET", "/v1/answers", b"").await.0, StatusCode::FORBIDDEN);
+        assert_eq!(signed(s, &f.grouchly, "GET", "/v1/asks", b"").await.0, StatusCode::FORBIDDEN);
 
         // Names that would leave the mailbox.
         assert_eq!(signed(s, &f.grouchly, "GET", "/v1/answers/..", b"").await.0, StatusCode::BAD_REQUEST);
@@ -609,9 +644,9 @@ mod tests {
         let again = RelayState::open(&f.state.dir, "josh", &f.josh.public_key_hex()).unwrap();
         assert_eq!(signed(&again, &f.beastly, "PUT", "/v1/asks/beastly", b"a").await.0, StatusCode::NO_CONTENT);
         assert_eq!(signed(&again, &f.phone, "POST", "/v1/answers", b"yes").await.0, StatusCode::UNAUTHORIZED);
+        // A held list that does not verify stops the relay instead of starting it empty.
         let other_master = AgentIdentity::from_seed("josh", [8; 32]);
-        let wrong = RelayState::open(&f.state.dir, "josh", &other_master.public_key_hex()).unwrap();
-        assert_eq!(signed(&wrong, &f.beastly, "PUT", "/v1/asks/beastly", b"b").await.0, StatusCode::UNAUTHORIZED);
+        assert!(RelayState::open(&f.state.dir, "josh", &other_master.public_key_hex()).is_err());
     }
 
     #[tokio::test]
