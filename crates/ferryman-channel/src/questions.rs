@@ -167,9 +167,16 @@ pub fn answer_payload(answer: &Answer) -> String {
 /// if the question no longer hashes the same.
 #[must_use]
 pub fn shown_hash(question: &Question) -> String {
-    let body = serde_json::to_string(&(&question.id, &question.text, &question.options))
-        .unwrap_or_default();
-    hex::encode(Sha256::digest(format!("ferryman-shown-v1\n{body}").as_bytes()))
+    // Hashes of each part rather than JSON, so the phone recomputes it from what it shows
+    // without matching any JSON encoder: SHA-256 of "ferryman-shown-v2\n{id}\n" followed by
+    // the hex SHA-256 of the text and of each option, each ending in "\n".
+    let part = |s: &str| hex::encode(Sha256::digest(s.as_bytes()));
+    let mut body = format!("ferryman-shown-v2\n{}\n{}\n", question.id, part(&question.text));
+    for option in &question.options {
+        body.push_str(&part(option));
+        body.push('\n');
+    }
+    hex::encode(Sha256::digest(body.as_bytes()))
 }
 
 fn dir(route: &ProjectRoute) -> PathBuf {
@@ -407,22 +414,44 @@ pub fn answer(
 ///
 /// # Errors
 /// No such question, or the answer does not hold for it.
-pub fn accept_signed(route: &ProjectRoute, answer: &Answer) -> Result<bool> {
+pub fn accept_signed(route: &ProjectRoute, answer: &Answer) -> Result<Accepted> {
+    if !crate::is_safe_component(&answer.question_id) {
+        return Ok(Accepted::Refused("the question id is not a plain name".into()));
+    }
     let Some(question) = read(route, &answer.question_id) else {
+        // Perhaps not synced here yet: the caller may try again later.
         bail!("there is no question {} in {}", answer.question_id, route.project_id);
     };
     if answer_to(route, &question).is_some() {
-        return Ok(false);
+        return Ok(Accepted::Already);
+    }
+    // Through the relay an answer must say what it was shown, and come after the ask: an
+    // older answer, or one bound only to an id, could be replayed onto a question asked
+    // again under the same id.
+    if answer.shown.is_none() || answer.answered_at < question.asked_at {
+        return Ok(Accepted::Refused(format!(
+            "the answer to {} does not name what it was shown, or predates the ask",
+            answer.question_id
+        )));
     }
     if !answer_holds(route, &question, answer) {
-        bail!(
+        return Ok(Accepted::Refused(format!(
             "the answer to {} from {} does not hold (key, delegation, or the ask changed)",
-            answer.question_id,
-            answer.signed_by
-        );
+            answer.question_id, answer.signed_by
+        )));
     }
     crate::atomic_json(&answer_path(route, &question.id), answer)?;
-    Ok(true)
+    Ok(Accepted::Filed)
+}
+
+/// What [`accept_signed`] did with an answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Accepted {
+    Filed,
+    /// The question already had an answer; the first one stands.
+    Already,
+    /// It will never hold, and why.
+    Refused(String),
 }
 
 #[cfg(test)]
@@ -682,17 +711,30 @@ mod tests {
         // Through the relay: a revoked phone's answer is refused, a delegated one filed once.
         let stray = phone_answer(&route, &phone, "q2", Some(shown_hash(&q2)));
         fs::remove_file(answer_path(&route, "q2")).unwrap();
-        assert!(accept_signed(&route, &stray).is_err());
+        assert!(matches!(accept_signed(&route, &stray).unwrap(), Accepted::Refused(_)));
         delegation::grant(&route.communications, "demo", &josh, "phone-josh", &improve, month)
             .unwrap();
+        // Without `shown`, or dated before the ask, it is refused through this door.
+        let bare = phone_answer(&route, &phone, "q2", None);
+        fs::remove_file(answer_path(&route, "q2")).unwrap();
+        assert!(matches!(accept_signed(&route, &bare).unwrap(), Accepted::Refused(_)));
         let mut late = phone_answer(&route, &phone, "q2", Some(shown_hash(&q2)));
         fs::remove_file(answer_path(&route, "q2")).unwrap();
-        assert!(accept_signed(&route, &late).unwrap());
+        let mut early = late.clone();
+        early.answered_at = q2.asked_at - chrono::Duration::seconds(1);
+        early.signature = phone_sign(&phone, &answer_payload(&early));
+        assert!(matches!(accept_signed(&route, &early).unwrap(), Accepted::Refused(_)));
+        assert_eq!(accept_signed(&route, &late).unwrap(), Accepted::Filed);
         assert_eq!(answer_to(&route, &q2).unwrap().from(), "josh via phone-josh");
-        assert!(!accept_signed(&route, &late).unwrap(), "the first answer wins");
+        assert_eq!(accept_signed(&route, &late).unwrap(), Accepted::Already, "the first answer wins");
         late.question_id = "q1".into();
         fs::remove_file(answer_path(&route, "q1")).unwrap();
-        assert!(accept_signed(&route, &late).is_err(), "not moved onto another question");
+        assert!(
+            matches!(accept_signed(&route, &late).unwrap(), Accepted::Refused(_)),
+            "not moved onto another question"
+        );
+        late.question_id = "../q1".into();
+        assert!(matches!(accept_signed(&route, &late).unwrap(), Accepted::Refused(_)));
     }
 
     #[test]

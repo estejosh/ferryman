@@ -33,10 +33,10 @@ pub struct Ask {
     pub options: Vec<String>,
     pub asked_by: String,
     pub asked_at: DateTime<Utc>,
-    /// [`questions::shown_hash`] of this ask. The phone puts it in its answer unchanged; an
-    /// answer whose ask has changed since is refused.
-    pub shown: String,
 }
+// No `shown` here on purpose: the phone computes [`questions::shown_hash`] itself from the
+// id, text and options it displays, so a relay that rewrote the list cannot make the phone
+// sign for words it never showed.
 
 /// What a home machine seals to the phone.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -102,10 +102,31 @@ pub fn home(root: &ferryman_channel::ferry::Root) -> Result<Home> {
     if !relay::key_list_holds(&list, &master.master, &master_key) {
         bail!("{} is not signed by the fleet's master, {}", path.display(), master.master);
     }
+    // A list older than one this machine has already used is refused: anyone who can write
+    // the synced fleet folder could otherwise put back the list from before a phone was revoked.
+    let mark = root.fleet_local().join("relay-issued.txt");
+    let held = std::fs::read_to_string(&mark)
+        .ok()
+        .and_then(|s| DateTime::parse_from_rfc3339(s.trim()).ok())
+        .map(|t| t.with_timezone(&Utc));
+    if held.is_some_and(|held| list.issued_at < held) {
+        bail!("{} is older than the relay key list this machine already used", path.display());
+    }
+    if held != Some(list.issued_at) {
+        std::fs::create_dir_all(root.fleet_local())?;
+        std::fs::write(&mark, list.issued_at.to_rfc3339())?;
+    }
+    // Only projects this master masters: another master's ask text never goes to the phone.
     let routes = root
         .projects()
         .iter()
         .filter_map(|entry| entry.route(root).ok().map(|(route, _)| route))
+        .filter(|route| {
+            ferryman_channel::master::read_master(route)
+                .ok()
+                .flatten()
+                .is_some_and(|m| m.master.eq_ignore_ascii_case(&master.master))
+        })
         .collect();
     Ok(Home {
         identity,
@@ -127,7 +148,6 @@ pub fn ask_list(machine: &str, routes: &[ProjectRoute]) -> AskList {
                 .filter(|q| q.kind != questions::DIGEST)
                 .map(|q| Ask {
                     project: route.project_id.clone(),
-                    shown: questions::shown_hash(&q),
                     id: q.id,
                     kind: q.kind,
                     text: q.text,
@@ -185,6 +205,9 @@ fn read_seen(path: &Path) -> BTreeMap<String, i64> {
         .unwrap_or_default()
 }
 
+/// Answers fetched in one run at most, so a hostile listing cannot make a run endless.
+const MAX_PER_RUN: usize = 500;
+
 /// One run against the relay at `base` (no trailing slash).
 ///
 /// # Errors
@@ -238,47 +261,60 @@ pub async fn sync_once(home: &Home, base: &str) -> Result<Report> {
     #[derive(Deserialize)]
     struct Item {
         name: String,
-        at: i64,
     }
     let items: Vec<Item> = serde_json::from_slice(&listing)?;
+    // Times are this machine's, never the relay's, so a hostile listing cannot pin entries.
+    let now = Utc::now().timestamp();
     let mut seen = read_seen(&home.seen_file);
-    let cutoff = Utc::now().timestamp() - 31 * 86_400;
-    seen.retain(|_, at| *at >= cutoff);
-    for item in items {
-        if seen.contains_key(&item.name) {
-            continue;
-        }
-        let (status, blob) = client
+    seen.retain(|_, at| now - *at <= 31 * 86_400);
+    let fresh = items
+        .into_iter()
+        .filter(|item| ferryman_channel::is_safe_component(&item.name) && !seen.contains_key(&item.name))
+        .take(MAX_PER_RUN);
+    for item in fresh {
+        // One blob that fails to arrive does not stop the rest; it is tried next run.
+        let Ok((200, blob)) = client
             .send("GET", &format!("/v1/answers/{}", item.name), Vec::new())
-            .await?;
-        if status != 200 {
+            .await
+        else {
             continue;
+        };
+        // A blob that is not for this machine, or never opens, is done with; an answer whose
+        // project or question is not here yet is tried again next run.
+        let opened = (blob.len() <= crate::relay::MAX_BLOB)
+            .then(|| serde_json::from_slice::<Sealed>(&blob).ok())
+            .flatten()
+            .and_then(|sealed| relay::open(&sealed, &home.encryption).ok())
+            .and_then(|plain| serde_json::from_slice::<AnswerEnvelope>(&plain).ok());
+        let Some(envelope) = opened else {
+            seen.insert(item.name, now);
+            continue;
+        };
+        let Some(route) = home
+            .routes
+            .iter()
+            .find(|r| r.project_id == envelope.answer.project_id)
+        else {
+            report.refused.push(format!("{}: no project {} here yet", item.name, envelope.answer.project_id));
+            continue;
+        };
+        match questions::accept_signed(route, &envelope.answer) {
+            Ok(questions::Accepted::Filed) => report.filed += 1,
+            Ok(questions::Accepted::Already) => report.already += 1,
+            Ok(questions::Accepted::Refused(why)) => report.refused.push(format!("{}: {why}", item.name)),
+            Err(error) => {
+                report.refused.push(format!("{}: {error:#} (will retry)", item.name));
+                continue;
+            }
         }
-        seen.insert(item.name.clone(), item.at);
-        let outcome = serde_json::from_slice::<Sealed>(&blob)
-            .context("not a sealed blob")
-            .and_then(|sealed| relay::open(&sealed, &home.encryption))
-            .and_then(|plain| {
-                serde_json::from_slice::<AnswerEnvelope>(&plain).context("not an answer")
-            })
-            .and_then(|envelope| {
-                let route = home
-                    .routes
-                    .iter()
-                    .find(|r| r.project_id == envelope.answer.project_id)
-                    .with_context(|| format!("no project {}", envelope.answer.project_id))?;
-                questions::accept_signed(route, &envelope.answer)
-            });
-        match outcome {
-            Ok(true) => report.filed += 1,
-            Ok(false) => report.already += 1,
-            Err(error) => report.refused.push(format!("{}: {error:#}", item.name)),
-        }
+        seen.insert(item.name, now);
     }
     if let Some(parent) = home.seen_file.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(&home.seen_file, serde_json::to_vec(&seen)?)?;
+    let tmp = home.seen_file.with_extension("tmp");
+    std::fs::write(&tmp, serde_json::to_vec(&seen)?)?;
+    std::fs::rename(&tmp, &home.seen_file)?;
     Ok(report)
 }
 
@@ -416,7 +452,8 @@ mod tests {
             answered_at,
             signed_by: "phone-josh".into(),
             signature: String::new(),
-            shown: Some(ask.shown.clone()),
+            // The phone's own hash of what it showed.
+            shown: Some(questions::shown_hash(&questions::read(&route, &ask.id).unwrap())),
         };
         {
             use p256::ecdsa::signature::Signer as _;
@@ -437,6 +474,14 @@ mod tests {
         assert_eq!(questions::answer_to(&route, &q1).unwrap().from(), "josh via phone-josh");
         let third = sync_once(&home, &base).await.unwrap();
         assert_eq!((third.asks, third.filed, third.already), (0, 0, 0));
+
+        // A blob sealed only to another machine is skipped quietly.
+        let other = EncryptionIdentity::from_seed("grouchly", [6; 32]);
+        let not_mine = relay::seal(b"{}", &[other.public_key_hex()]).unwrap();
+        let body = serde_json::to_vec(&not_mine).unwrap();
+        assert_eq!(phone_request(&base, &phone, "POST", "/v1/answers", body).await.0, 201);
+        let quiet = sync_once(&home, &base).await.unwrap();
+        assert_eq!((quiet.filed, quiet.refused.len()), (0, 0));
 
         // A forged answer (not the phone's key) is refused, not filed.
         questions::ask(&route, &home.identity, "q2", "license", "Ship under GPL?", &options, None)
@@ -466,5 +511,8 @@ mod tests {
         let fourth = sync_once(&home, &base).await.unwrap();
         assert_eq!((fourth.filed, fourth.refused.len()), (0, 1));
         assert!(questions::answer_to(&route, &q2).is_none());
+        // Refused for good: not reported again.
+        let fifth = sync_once(&home, &base).await.unwrap();
+        assert_eq!(fifth.refused.len(), 0);
     }
 }
