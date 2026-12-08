@@ -22,7 +22,16 @@ object Api {
             headers.forEach { (k, v) -> setRequestProperty(k, v) }
         }
 
-    private fun call(url: String, body: JSONObject?, headers: Map<String, String>): JSONObject {
+    private fun call(url: String, body: JSONObject?, headers: Map<String, String>): JSONObject =
+        try {
+            callOnce(url, body, headers)
+        } catch (e: java.net.UnknownHostException) {
+            // Tailscale's name lookup on the phone drops for a moment now and then: one more try.
+            Thread.sleep(1_000)
+            callOnce(url, body, headers)
+        }
+
+    private fun callOnce(url: String, body: JSONObject?, headers: Map<String, String>): JSONObject {
         val conn = open(url, headers)
         if (body != null) {
             conn.requestMethod = "POST"

@@ -171,6 +171,7 @@ private const val UNDO_MS = 10000L
 private const val TAILSCALE = "com.tailscale.ipn"
 private const val SUPPORT = "support@ferryman.im"
 private const val NO_INTERNET = "Your phone has no internet. Check Wi-Fi or mobile data, then try again."
+private const val AWAY = "Your home computer isn't reachable right now, so Ferry is using ferryvps. Answers apply when it's back."
 private const val OFFLINE = "Can't reach your computer. Check it is switched on, and that Tailscale is on in this phone."
 
 /**
@@ -205,6 +206,8 @@ class MainActivity : AppCompatActivity() {
     private var error by mutableStateOf<String?>(null)
     private var offline by mutableStateOf(false)
     private var offlineWhy by mutableStateOf(OFFLINE)
+    /** Good news or a calm status line: never shown in the red box. */
+    private var notice by mutableStateOf<String?>(null)
     private var updated by mutableStateOf<Long?>(null)
     private var updateReady by mutableStateOf(false)
     private var addressOpen by mutableStateOf(false)
@@ -411,8 +414,12 @@ class MainActivity : AppCompatActivity() {
                     runOnUiThread { relayMode = true; screen = Screen.Home; refresh() }
                     return@background
                 }
+                // Opened now, inside this fingerprint's 30 seconds: if beastly drops out later
+                // in this session, Ferry carries on through ferryvps without asking again.
+                val key = if (Signer.ready(this)) runCatching { Signer.openKey(this) }.getOrNull() else null
                 runOnUiThread {
                     relayMode = false
+                    relayKey = key
                     token = t
                     screen = Screen.Home
                     refresh()
@@ -426,7 +433,14 @@ class MainActivity : AppCompatActivity() {
         val t = token ?: return
         busy = true
         background {
-            val arr = Api.approvals(Vault.base(this), t)
+            val arr = try {
+                Api.approvals(Vault.base(this), t)
+            } catch (e: java.io.IOException) {
+                // Home computer out of reach, but this phone is a signer: carry on through ferryvps, calmly.
+                if (relayKey == null) throw e
+                runOnUiThread { relayMode = true; offline = false; notice = AWAY; refreshFromRelay() }
+                return@background
+            }
             val list = (0 until arr.length()).map { n ->
                 val o = arr.getJSONObject(n)
                 val opts = o.optJSONArray("options")
@@ -435,7 +449,7 @@ class MainActivity : AppCompatActivity() {
                     (0 until (opts?.length() ?: 0)).map { opts!!.getString(it) }.ifEmpty { listOf("Approve", "Decline") },
                 )
             }
-            runOnUiThread { items = list; busy = false; offline = false; error = null; updated = System.currentTimeMillis() }
+            runOnUiThread { items = list; busy = false; offline = false; error = null; Why.detail = ""; updated = System.currentTimeMillis() }
         }
     }
 
@@ -447,7 +461,7 @@ class MainActivity : AppCompatActivity() {
             runOnUiThread {
                 relayAsks = asks.associateBy { "${it.project}/${it.id}" }
                 items = asks.map { Item(it.project, it.id, it.text, "", it.options.ifEmpty { listOf("Approve", "Decline") }) }
-                busy = false; offline = false; error = null; updated = System.currentTimeMillis()
+                busy = false; offline = false; error = null; Why.detail = ""; updated = System.currentTimeMillis()
             }
         }
     }
@@ -461,7 +475,12 @@ class MainActivity : AppCompatActivity() {
                 Signer.create(this)
                 val list = Api.makeSigner(Vault.base(this), t, Signer.signerKey(), Signer.pollKey(), Signer.encryptionKey(this))
                 Signer.setKeyList(this, list)
-                runOnUiThread { busy = false; error = "This phone is now a signer. When your computers are off, open Ferry as usual: questions come through the relay." }
+                val key = runCatching { Signer.openKey(this) }.getOrNull()
+                runOnUiThread {
+                    // The computer just answered, so any older "can't reach" is stale.
+                    busy = false; offline = false; error = null; Why.detail = ""; relayKey = key
+                    notice = "This phone is now a signer. When your computers are off, open Ferry as usual: questions come through ferryvps."
+                }
             }
         }
     }
@@ -518,7 +537,7 @@ class MainActivity : AppCompatActivity() {
                     history = (listOf(Past(item.who, item.title, answer, System.currentTimeMillis(), "Sent through the relay; it applies when a computer is on.")) + history).take(20)
                     saveHistory(history)
                     items = items.filter { it.key != item.key }
-                    error = "Sent. It applies as soon as one of your computers is on."
+                    notice = "Sent. It applies as soon as one of your computers is on."
                 }
             }
         }
@@ -696,6 +715,19 @@ class MainActivity : AppCompatActivity() {
             }
             wave(bm, am, 1f, 0f, if (night) Color(0xFF122B4C) else Color(0xFF1A4775))
             wave(h * minOf(horizon + 0.24f, 0.92f), h * 0.02f, 1.5f, 4f, Navy)
+        }
+    }
+
+    @Composable
+    private fun NoticeBox(text: String, close: () -> Unit) {
+        Card(
+            Modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp),
+            colors = CardDefaults.cardColors(containerColor = Color(0xFF1D2B3B)),
+        ) {
+            Row(Modifier.padding(start = 16.dp, top = 8.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text(text, Modifier.weight(1f), color = Color.White, fontSize = 15.sp, lineHeight = 21.sp)
+                TextButton(onClick = close) { Text("OK") }
+            }
         }
     }
 
@@ -1010,6 +1042,7 @@ class MainActivity : AppCompatActivity() {
                                     when {
                                         offline && at != null -> "Offline. Last heard at $at"
                                         offline -> "Offline"
+                                        relayMode && at != null -> "Through ferryvps at $at"
                                         at != null -> "Connected at $at"
                                         else -> "Connecting to your computer..."
                                     },
@@ -1039,6 +1072,7 @@ class MainActivity : AppCompatActivity() {
                             }
                         }
                     }
+                    notice?.let { text -> item { Box(side) { NoticeBox(text) { notice = null } } } }
                     if (offline || error != null) item {
                         Box(side) {
                             ErrorBox(

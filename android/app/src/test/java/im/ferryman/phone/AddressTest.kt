@@ -52,6 +52,13 @@ class AddressTest {
         assertEquals(Address.MISSING, e!!.message)
     }
 
+    @Test fun aNameThatDoesNotResolveIsTriedOnceMore() {
+        val start = System.currentTimeMillis()
+        val e = runCatching { Api.login("https://ferry-missing.invalid", "josh", "id", "unlock") }.exceptionOrNull()
+        assertTrue("$e", e is java.net.UnknownHostException)
+        assertTrue("retried after a pause", System.currentTimeMillis() - start >= 1_000)
+    }
+
     @Test fun aComputerThatAnswersNoIsNotCalledUnreachable() {
         assertEquals("Only Josh can do that.", Why.of(Api.Refused(403, "Only Josh can do that.")))
         assertEquals(Address.MISSING, Why.of(Api.NoAddress()))
