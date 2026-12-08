@@ -2369,7 +2369,8 @@ fn phone_signer(
         .and_then(|bytes| serde_json::from_slice::<ferryman_channel::relay::KeyList>(&bytes).ok())
         .filter(|list| list.signed_by.eq_ignore_ascii_case(current.name()))
     {
-        keys.extend(held.keys.into_iter().filter(|k| k.role == ROLE_HOME && !keys.iter().any(|m| m.name == k.name)));
+        let me = keys[0].name.clone();
+        keys.extend(held.keys.into_iter().filter(|k| k.role == ROLE_HOME && k.name != me));
     }
     keys.push(RelayKey {
         name: phone.clone(),
