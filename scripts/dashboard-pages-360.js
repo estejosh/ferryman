@@ -14,6 +14,7 @@ const tasks = [
   { id: 'o2', title: 'Open', state: { status: 'open' }, sig: 'valid', task: 'two', stage: 'pending' },
   { id: 'o3', title: 'Waiting', state: { status: 'awaiting_review', by: 'w', revision: 1 }, sig: 'valid', task: 'three' },
   { id: 'o4', title: 'Unsigned', state: { status: 'open' }, sig: 'unsigned', task: 'four' },
+  { id: 'o5', title: 'Unsigned, killed', state: { status: 'killed', by: 'h', at: '2026-12-08T00:00:00Z' }, sig: 'unsigned', task: 'five' },
 ];
 const items = [{ project: 'ferryman', id: 'engine-down-x', kind: 'engine-policy', title: 'Engine down ' + long, why: 'w', asked_by: 'a', asked_at: now, options: ['Block x', 'Retry now x', 'Keep re-routing', 'Leave all 37 as they are'] }];
 const body = (path) => {
@@ -54,6 +55,8 @@ const body = (path) => {
   await page.waitForTimeout(700);
   const counts = await page.evaluate(() => [...document.querySelectorAll('.card .v')].map((e) => e.textContent.trim()));
   console.log('home counts', counts.join(' '));
+  const banner = await page.evaluate(() => (document.querySelector('.notice') || {}).textContent || '');
+  if (!/1\s+record does not/.test(banner)) { bad++; console.log('BAD banner should count only the live unsigned record:', banner.trim().slice(0, 80)); }
   if (counts[0] !== '1' || counts[2] !== '2') { bad++; console.log('BAD home counts: want being worked 1, unclaimed 2'); }
   await page.click('#menu');
   const menu = await page.evaluate(() => getComputedStyle(document.querySelector('.side')).display !== 'none');
