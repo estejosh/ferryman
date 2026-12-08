@@ -33,7 +33,7 @@ class ApprovalsWorker(ctx: Context, params: WorkerParameters) : Worker(ctx, para
             NotificationChannel(CHANNEL, "Waiting for your approval", NotificationManager.IMPORTANCE_HIGH)
         )
         val items = try {
-            Api.approvalsForNotify(Vault.base(c), header)
+            Api.approvalsForNotify(Vault.ensureBase(c), header)
         } catch (e: Exception) {
             // Home is off: the relay still says whether a home machine left new asks. The
             // asks stay sealed until Josh opens the app with his fingerprint.
