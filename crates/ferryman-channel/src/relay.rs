@@ -382,6 +382,26 @@ mod vectors {
     //! Fixed inputs the phone app's own test checks against (android `SealTest`).
     use super::*;
 
+    #[test]
+    fn the_shown_hash_is_the_one_the_phone_computes() {
+        let q = crate::questions::Question {
+            id: "q1".into(),
+            text: "Ship under MIT?".into(),
+            options: vec!["Yes".into(), "No".into()],
+            project_id: "demo".into(),
+            kind: "license".into(),
+            order_id: None,
+            asked_by: "wisp".into(),
+            asked_at: Utc::now(),
+            signed_by: "wisp".into(),
+            signature: String::new(),
+        };
+        assert_eq!(
+            crate::questions::shown_hash(&q),
+            "262a768f96106c35400423f697006be38f19cdac95e7fdd0978ac16f7a4a271a"
+        );
+    }
+
     /// Run with `--ignored --nocapture` to print a fresh sealed vector for the phone test.
     #[test]
     #[ignore = "prints vectors"]
