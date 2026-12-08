@@ -12,9 +12,12 @@ object Api {
     /** The computer address of the last call, for the Details line. */
     @Volatile var lastAddress: String = ""
 
-    private fun open(url: String, headers: Map<String, String>): HttpURLConnection =
-        (URL(url).also { lastAddress = "${it.protocol}://${it.authority}" }.openConnection() as HttpURLConnection).apply {
-            connectTimeout = 15_000
+    /** No usable computer address: said plainly, and an IOException so the relay can take over. */
+    class NoAddress : java.io.IOException(Address.MISSING)
+
+    private fun open(url: String, headers: Map<String, String>, timeout: Int = 15_000): HttpURLConnection =
+        (URL(url.also { if (!Address.usable(it)) throw NoAddress() }).also { lastAddress = "${it.protocol}://${it.authority}" }.openConnection() as HttpURLConnection).apply {
+            connectTimeout = timeout
             readTimeout = 60_000
             headers.forEach { (k, v) -> setRequestProperty(k, v) }
         }
@@ -111,6 +114,15 @@ object Api {
             call("$base/phone/version.json", null, emptyMap()).optInt("versionCode", 0)
         } catch (e: Exception) {
             0
+        }
+
+    /** Whether [base] is a Ferry computer: it answers its app's version.json, quickly. */
+    fun answers(base: String): Boolean =
+        try {
+            val conn = open("$base/phone/version.json", emptyMap(), timeout = 5_000).apply { readTimeout = 8_000 }
+            conn.responseCode == 200 && JSONObject(conn.inputStream.bufferedReader().use { it.readText() }).has("versionCode")
+        } catch (e: Exception) {
+            false
         }
 
     fun download(base: String, to: File) {

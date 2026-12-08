@@ -20,7 +20,12 @@ fi
 GRADLE="$(ls -d "$HOME"/.gradle/wrapper/dists/gradle-8.9-bin/*/gradle-8.9 | head -1)/bin/gradle"
 # Build number: commits that touched android/, plus 3 (v1 shipped as 1).
 export FERRY_PHONE_VERSION=$(( $(git rev-list --count HEAD -- .) + 3 ))
-"$GRADLE" -q assembleRelease
+# Compile in-process with scratch on nvme: grouchly's /tmp is a quota'd tmpfs that other work
+# fills, and the Kotlin daemon failed there with "Disk quota exceeded" (8 Dec).
+SCRATCH=/mnt/nvme-storage/ferrytest-tmp/phone-build
+mkdir -p "$SCRATCH"
+export TMPDIR="$SCRATCH"
+"$GRADLE" -q -Djava.io.tmpdir="$SCRATCH" -Pkotlin.compiler.execution.strategy=in-process assembleRelease
 OUT="$PWD/app/build/outputs/apk/release"
 printf '{"versionCode": %s}\n' "$FERRY_PHONE_VERSION" > "$OUT/version.json"
 echo "$OUT/app-release.apk"
