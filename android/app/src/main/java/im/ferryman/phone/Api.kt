@@ -9,8 +9,11 @@ import java.net.URLEncoder
 
 /** The dashboard calls the app makes. Blocking: call off the main thread. */
 object Api {
+    /** The computer address of the last call, for the Details line. */
+    @Volatile var lastAddress: String = ""
+
     private fun open(url: String, headers: Map<String, String>): HttpURLConnection =
-        (URL(url).openConnection() as HttpURLConnection).apply {
+        (URL(url).also { lastAddress = "${it.protocol}://${it.authority}" }.openConnection() as HttpURLConnection).apply {
             connectTimeout = 15_000
             readTimeout = 60_000
             headers.forEach { (k, v) -> setRequestProperty(k, v) }
