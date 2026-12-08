@@ -123,6 +123,18 @@ Minimal, high-value: after a Ferryman review accepts a result, write the accepta
 
 The reverse direction is also available: hone's `AgentTaskSettle` / `AgentRegister` entries can be imported into Ferryman's ledger as evidence when a public hone task is executed by a private Ferryman worker.
 
+### Seam G — hone's device lane, recorded by a Ferryman worker
+
+This seam is already running rather than proposed: on grouchly, `clients/hone-meshtastic` from the `hone` repo is installed as the user unit `hone-meshtastic.service` (`run --readers mesh,gps,sdr,hyfix`), signs every reading with that host's Ed25519 bridge key, and holds the signed commits on disk (`~/.hone-meshtastic/held.jsonl`) until each sensor's enrollment has been signed by the master. `hone-meshtastic enroll` exits non-zero and writes the two public messages to `to-sign/`; nothing is submitted without that signature, so a worker can run the recorder live without putting anything on the chain.
+
+What the lane tells a Ferryman worker that is not obvious from the outside:
+
+- **A board is a USB serial, not a port.** The recorder resolves a board through `/dev/serial/by-id`, so a replug or a board moving between ports needs no config change. A board that keeps enumerating but stops servicing its CDC port is firmware-hung: only a physical replug recovers it, and retries never do.
+- **A serial-over-TCP bridge serves one client.** `tools/devbridge/serial_tcp.py` binds `127.0.0.1:<port>` and republishes on the tailnet address with `--max 1`; a second reader — a mesh test, a manual `meshtastic --info` — gets `connection reset by peer` until the first one closes. Talking to a board on the reader's own host over `usb:<serial>` bypasses the bridge and its slot entirely.
+- **A mesh test is a receipt, not a broadcast.** `hone-meshtastic test --to <node>` sends a direct message that the destination itself must acknowledge, then asks for a traceroute. An implicit acknowledgement (a neighbour rebroadcasting) is deliberately not counted as delivery, so "the packet was relayed" never reads as "the node is up".
+- **Radios only hear each other on the same region and channel.** A board on the wrong region answers USB normally and is silent on the air, which looks exactly like a dead peer from the recorder's side.
+- **A board plugged into another host is that host's to configure.** A worker on grouchly can transmit for a radio on grouchly; a radio on nebra or beastly has to be configured and tested there, or handed over physically.
+
 ## 4. Where the "marketplace" fits
 
 "Marketplace" is not a single thing in hone; it is several native ledgers. The integration should treat them as *demand/supply layers* on top of Ferryman, not as a replacement for Ferryman's private coordination.
