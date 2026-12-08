@@ -2316,58 +2316,20 @@ fn phone_signer(
         return Err((StatusCode::FORBIDDEN, "only the fleet's master makes a phone a signer".to_string()));
     }
     let phone = ferryman_channel::canonical_agent_name(&format!("phone-{}", current.name()));
-    let until = Some(chrono::Utc::now() + chrono::Duration::days(PHONE_DAYS));
-    let scopes: Vec<String> = PHONE_SCOPES.iter().map(|s| (*s).to_string()).collect();
-    let mut projects = 0;
-    let mut problems = Vec::new();
-    for entry in root.projects() {
-        let Ok((route, _)) = entry.route(root) else { continue };
-        let mastered = ferryman_channel::ferry::master_of(&route.communications)
-            .ok()
-            .flatten()
-            .is_some_and(|m| m.eq_ignore_ascii_case(current.name()));
-        if !mastered {
-            continue;
-        }
-        // A different answer key already under this name is a different phone: it is
-        // revoked on the Teammates page first, never replaced quietly.
-        if let Some(existing) = route.agents.iter().find(|a| a.name.eq_ignore_ascii_case(&phone))
-            && existing.public_key.as_deref().is_some_and(|k| !k.is_empty() && k != body.signer_key)
-        {
-            problems.push(format!("{}: another phone is already {phone}", route.project_id));
-            continue;
-        }
-        let agent = ferryman_channel::AgentRoute {
-            name: phone.clone(),
-            role: ferryman_channel::DELEGATE_ROLE.into(),
-            capabilities: Vec::new(),
-            public_key: Some(body.signer_key.clone()),
-            encryption_key: Some(body.encryption_key.clone()),
-        };
-        let done = ferryman_channel::register_agent(&route, &agent).and_then(|_| {
-            delegation::grant(&route.communications, &route.project_id, current, &phone, &scopes, until)
-        });
-        match done {
-            Ok(_) => projects += 1,
-            Err(error) => problems.push(format!("{}: {error:#}", route.project_id)),
-        }
-    }
-    if projects == 0 {
-        return Err((StatusCode::CONFLICT, format!("no project took the phone: {}", problems.join("; "))));
-    }
-    // The relay key list: this machine as home, the phone's two keys.
+    let master_key = current.public_key_hex();
+    // The relay key list: this machine as home, other homes from the held list (only if
+    // the master's own signature holds on it: the fleet folder syncs), the phone's two keys.
     let mut keys = vec![RelayKey {
         name: ferryman_channel::canonical_agent_name(machine.name()),
         public_key: machine.public_key_hex(),
         role: ROLE_HOME.into(),
         encryption_key: Some(machine_enc.to_string()),
     }];
-    // Other home machines already on the held list stay on it.
     let path = root.fleet_dir().join(crate::relay_sync::KEY_LIST_FILE);
     if let Some(held) = std::fs::read(&path)
         .ok()
         .and_then(|bytes| serde_json::from_slice::<ferryman_channel::relay::KeyList>(&bytes).ok())
-        .filter(|list| list.signed_by.eq_ignore_ascii_case(current.name()))
+        .filter(|list| ferryman_channel::relay::key_list_holds(list, current.name(), &master_key))
     {
         let me = keys[0].name.clone();
         keys.extend(held.keys.into_iter().filter(|k| k.role == ROLE_HOME && k.name != me));
@@ -2385,6 +2347,64 @@ fn phone_signer(
         encryption_key: None,
     });
     let list = sign_key_list(current, keys);
+    // Names the relay and the home machines would refuse (they take only [a-z0-9-]).
+    if !ferryman_channel::relay::key_list_holds(&list, current.name(), &master_key) {
+        return Err(bad("this machine's or the master's name is not one the relay takes"));
+    }
+
+    let routes: Vec<ProjectRoute> = root
+        .projects()
+        .into_iter()
+        .filter_map(|entry| entry.route(root).ok().map(|(route, _)| route))
+        .filter(|route| {
+            ferryman_channel::ferry::master_of(&route.communications)
+                .ok()
+                .flatten()
+                .is_some_and(|m| m.eq_ignore_ascii_case(current.name()))
+        })
+        .collect();
+    // A different answer key already under this name is a different phone: it is revoked
+    // on the Teammates page first, never replaced quietly, so nothing changes anywhere.
+    // ponytail: compares the hex as sent; the app always sends uncompressed points.
+    let taken: Vec<&str> = routes
+        .iter()
+        .filter(|route| {
+            route.agents.iter().any(|a| {
+                a.name.eq_ignore_ascii_case(&phone)
+                    && a.public_key.as_deref().is_some_and(|k| !k.is_empty() && k != body.signer_key)
+            })
+        })
+        .map(|route| route.project_id.as_str())
+        .collect();
+    if !taken.is_empty() {
+        return Err((
+            StatusCode::CONFLICT,
+            format!("another phone is already {phone} in {}; revoke it first", taken.join(", ")),
+        ));
+    }
+    let until = Some(chrono::Utc::now() + chrono::Duration::days(PHONE_DAYS));
+    let scopes: Vec<String> = PHONE_SCOPES.iter().map(|s| (*s).to_string()).collect();
+    let mut projects = 0;
+    let mut problems = Vec::new();
+    for route in &routes {
+        let agent = ferryman_channel::AgentRoute {
+            name: phone.clone(),
+            role: ferryman_channel::DELEGATE_ROLE.into(),
+            capabilities: Vec::new(),
+            public_key: Some(body.signer_key.clone()),
+            encryption_key: Some(body.encryption_key.clone()),
+        };
+        let done = ferryman_channel::register_agent(route, &agent).and_then(|_| {
+            delegation::grant(&route.communications, &route.project_id, current, &phone, &scopes, until)
+        });
+        match done {
+            Ok(_) => projects += 1,
+            Err(error) => problems.push(format!("{}: {error:#}", route.project_id)),
+        }
+    }
+    if projects == 0 {
+        return Err((StatusCode::CONFLICT, format!("no project took the phone: {}", problems.join("; "))));
+    }
     let tmp = path.with_extension("json.tmp");
     std::fs::write(&tmp, serde_json::to_vec_pretty(&list).unwrap_or_default())
         .and_then(|()| std::fs::rename(&tmp, &path))
@@ -2678,6 +2698,9 @@ fn catch_up_policy_answers(state: &DashboardState, master: &ferryman_channel::Ag
                 && question.kind == ferryman_channel::questions::POLICY
                 && answer.answered_at > since
                 && answer.by.eq_ignore_ascii_case(master.name())
+                // The master's own key: a delegate's answer (the phone's) never sets
+                // policy, even if the question was re-signed as a policy one afterwards.
+                && answer.signed_by.eq_ignore_ascii_case(master.name())
             {
                 apply_policy_answer(&route, master, &answer.answer);
             }
@@ -11190,6 +11213,28 @@ mod tests {
         let channel = |id: &str| dir.path().join("comms").join(format!("{id}-ferryman"));
         assert!(!channel("demo").join("agents").join("phone-josh.json").exists());
 
+        // A machine name the relay would refuse is refused here, before anything changes.
+        let odd = AgentIdentity::from_seed("odd_name", [3; 32]);
+        assert_eq!(
+            phone_signer(&root, &josh, &odd, &"cd".repeat(32), &body).unwrap_err().0,
+            StatusCode::BAD_REQUEST
+        );
+        assert!(!channel("demo").join("agents").join("phone-josh.json").exists());
+        // A list in the fleet folder that names josh but is not signed by josh's key: its
+        // homes are not carried into the list josh signs.
+        let forger = AgentIdentity::from_seed("josh", [9; 32]);
+        let forged = relay::sign_key_list(
+            &forger,
+            vec![relay::RelayKey {
+                name: "mallory".into(),
+                public_key: eve.public_key_hex(),
+                role: relay::ROLE_HOME.into(),
+                encryption_key: Some("ee".repeat(32)),
+            }],
+        );
+        let list_file = root.fleet_dir().join(crate::relay_sync::KEY_LIST_FILE);
+        std::fs::write(&list_file, serde_json::to_vec(&forged).unwrap()).unwrap();
+
         let made = phone_signer(&root, &josh, &beastly, &"cd".repeat(32), &body).unwrap();
         assert_eq!(made["projects"], 1);
         assert_eq!(made["name"], "phone-josh");
@@ -11218,5 +11263,8 @@ mod tests {
         assert_eq!(phone_signer(&root, &josh, &beastly, &"cd".repeat(32), &body).unwrap()["projects"], 1);
         let other_phone = SignerBody { signer_key: point(6), ..body.clone() };
         assert_eq!(refused(&josh, &other_phone), StatusCode::CONFLICT);
+        let after: relay::KeyList =
+            serde_json::from_slice(&std::fs::read(&list_file).unwrap()).unwrap();
+        assert_eq!(after.keys[1].public_key, body.signer_key, "the old phone stays on the list");
     }
 }
