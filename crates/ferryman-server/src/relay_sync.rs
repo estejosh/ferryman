@@ -87,7 +87,7 @@ pub fn home(root: &ferryman_channel::ferry::Root) -> Result<Home> {
     let path = root.fleet_dir().join(KEY_LIST_FILE);
     let list: KeyList = serde_json::from_slice(&std::fs::read(&path).with_context(|| {
         format!(
-            "no relay key list at {}: make the phone a signer first",
+            "no relay key list at {} yet: Josh signs in once (app or dashboard) on the master's machine to start it",
             path.display()
         )
     })?)
@@ -349,23 +349,40 @@ pub async fn sync_once(home: &Home, base: &str) -> Result<Report> {
 /// phone through the relay before the phone is set up (ADR 0039). Written only where no list
 /// was ever used, so a deleted `relay.json` never quietly drops an admitted phone.
 ///
+/// Called at the master's sign-in (the only time their key is open). Returns whether it wrote.
+///
 /// # Errors
-/// A list was used here before, or the file cannot be written.
-pub fn write_home_list(root: &ferryman_channel::ferry::Root, master: &AgentIdentity) -> Result<()> {
-    if root.fleet_local().join("relay-issued.txt").exists() {
-        bail!(
-            "{} is missing but this machine used one before: make the phone a signer again",
-            root.fleet_dir().join(KEY_LIST_FILE).display()
-        );
+/// The fleet folder or this machine's keys cannot be read, or the file cannot be written.
+pub fn write_home_list(
+    root: &ferryman_channel::ferry::Root,
+    master: &AgentIdentity,
+) -> Result<bool> {
+    let path = root.fleet_dir().join(KEY_LIST_FILE);
+    if path.exists() || root.fleet_local().join("relay-issued.txt").exists() {
+        return Ok(false);
+    }
+    // Only the fleet's master, by name and by the key on the roster: the list is theirs.
+    let fleet = ferryman_channel::fleethome::route(root);
+    let Some(named) = ferryman_channel::master::read_master(&fleet)?.map(|m| m.master) else {
+        return Ok(false);
+    };
+    let on_roster = fleet
+        .agents
+        .iter()
+        .find(|a| a.name.eq_ignore_ascii_case(&named))
+        .and_then(|a| a.public_key.clone());
+    if !named.eq_ignore_ascii_case(master.name())
+        || on_roster.as_deref() != Some(master.public_key_hex().as_str())
+    {
+        return Ok(false);
     }
     let machine = ferryman_ops::fleethome::machine_identity(root)?;
     let encryption = EncryptionIdentity::load_or_create(machine.name(), &root.fleet_local())?;
     let list = home_list(master, &machine, &encryption.public_key_hex());
-    let path = root.fleet_dir().join(KEY_LIST_FILE);
     let tmp = path.with_extension("tmp");
     std::fs::write(&tmp, serde_json::to_vec_pretty(&list)?)?;
     std::fs::rename(&tmp, &path)?;
-    Ok(())
+    Ok(true)
 }
 
 fn home_list(master: &AgentIdentity, machine: &AgentIdentity, machine_enc: &str) -> KeyList {
@@ -777,5 +794,38 @@ mod tests {
             get("version.json").await.unwrap().text().await.unwrap(),
             r#"{"versionCode": 43}"#
         );
+    }
+
+    #[test]
+    fn only_the_fleet_master_starts_the_key_list_and_only_once() {
+        let dir = tempfile::tempdir().unwrap();
+        ferryman_channel::licensing::use_machine_state_dir_per_thread(dir.path().join("state"));
+        let root = ferryman_channel::ferry::Root::create(&dir.path().join("ferry")).unwrap();
+        let josh = AgentIdentity::from_seed("josh", [1; 32]);
+        std::fs::create_dir_all(root.fleet_dir()).unwrap();
+        let mut fleet = ferryman_channel::fleethome::route(&root);
+        member(&mut fleet, "josh", "operator", josh.public_key_hex());
+        ferryman_channel::master::initialize_master(&fleet, &josh, "josh").unwrap();
+        let path = root.fleet_dir().join(KEY_LIST_FILE);
+
+        // Someone else, or "josh" with another key: nothing written.
+        let eve = AgentIdentity::from_seed("eve", [9; 32]);
+        let fake = AgentIdentity::from_seed("josh", [8; 32]);
+        assert!(!write_home_list(&root, &eve).unwrap());
+        assert!(!write_home_list(&root, &fake).unwrap());
+        assert!(!path.exists());
+
+        // The master: a home-only list this machine's sync accepts.
+        assert!(write_home_list(&root, &josh).unwrap());
+        let home = home(&root).unwrap();
+        assert_eq!(home.list.keys.len(), 1);
+        assert_eq!(home.list.keys[0].role, ROLE_HOME);
+        // Never over a list in place, nor where one was used before.
+        let first = std::fs::read(&path).unwrap();
+        assert!(!write_home_list(&root, &josh).unwrap());
+        std::fs::remove_file(&path).unwrap();
+        assert!(!write_home_list(&root, &josh).unwrap());
+        assert!(!path.exists());
+        assert!(!first.is_empty());
     }
 }

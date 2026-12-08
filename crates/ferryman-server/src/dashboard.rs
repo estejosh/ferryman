@@ -256,6 +256,14 @@ impl Sessions {
 
     /// Start a session for an unlocked identity and return its bearer token.
     fn insert(&self, identity: AgentIdentity) -> String {
+        // The master's key is open only now: start the relay's key list if there is none,
+        // so beastly can put the app and the asks there before any phone is set up.
+        #[cfg(not(test))]
+        if let Some(root) = ferryman_channel::ferry::find_root()
+            && let Err(error) = crate::relay_sync::write_home_list(&root, &identity)
+        {
+            eprintln!("relay key list not started: {error:#}");
+        }
         let mut bytes = [0u8; 32];
         rand::Rng::fill_bytes(&mut rand::rng(), &mut bytes);
         let token = hex::encode(bytes);
