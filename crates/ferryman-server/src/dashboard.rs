@@ -2280,6 +2280,9 @@ async fn answer_question(
         ));
     }
     let answer = body.answer.trim();
+    if question.kind == ferryman_channel::questions::POLICY && answer.starts_with(LEAVE_ALL) {
+        return leave_all_holds(&route, &current);
+    }
     if !question.options.iter().any(|option| option == answer) {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -2533,6 +2536,42 @@ fn catch_up_policy_answers(state: &DashboardState, master: &ferryman_channel::Ag
     }
 }
 
+/// The extra button on a folded engine-policy card: one tap answers every waiting hold in
+/// that project with its own "Keep ..." option, which changes no policy (7 Dec: Josh tapped
+/// through 86 of them one by one, the card always saying 1).
+const LEAVE_ALL: &str = "Leave all ";
+
+/// Answer every pending engine-policy hold in `route` with its "Keep ..." option, signed by
+/// the master. Holds without such an option are left for a real decision.
+fn leave_all_holds(
+    route: &ProjectRoute,
+    current: &ferryman_channel::AgentIdentity,
+) -> Result<Json<Value>, DashboardError> {
+    let is_master = ferryman_channel::ferry::master_of(&route.communications)
+        .ok()
+        .flatten()
+        .is_some_and(|master| master.eq_ignore_ascii_case(current.name()));
+    if !is_master {
+        return Err((StatusCode::FORBIDDEN, "only the master answers this".to_string()));
+    }
+    let mut answered = 0;
+    let mut left = 0;
+    for question in ferryman_channel::questions::pending(route) {
+        if question.kind != ferryman_channel::questions::POLICY {
+            continue;
+        }
+        let Some(keep) = question.options.iter().find(|o| o.starts_with("Keep")) else {
+            left += 1;
+            continue;
+        };
+        match ferryman_channel::questions::answer(route, &question.id, keep, current.name(), current) {
+            Ok(_) => answered += 1,
+            Err(_) => left += 1,
+        }
+    }
+    Ok(Json(json!({ "answered": answered, "left": left })))
+}
+
 /// Whether the dashboard's buttons answer a question of this kind: every kind but the
 /// daily digest, which is news, not a question. One list (M2): an agent's `ask`, an access
 /// or seat request, a clarifying question, an adversary block and an engine-policy hold all
@@ -2621,11 +2660,17 @@ async fn approvals(State(state): State<DashboardState>) -> Json<Value> {
                 json!({
                     "project": project,
                     "id": question.id,
-                    "title": title,
+                    "title": if older == 0 { title } else { format!("{title} (and {older} more like it)") },
                     "why": if older == 0 { why } else { format!("{why} ({older} older hold(s) like it in {project} are folded into this one.)") },
                     "asked_by": question.asked_by,
                     "asked_at": question.asked_at.to_rfc3339(),
-                    "options": question.options,
+                    "options": if older == 0 {
+                        question.options.clone()
+                    } else {
+                        let mut options = question.options.clone();
+                        options.push(format!("{LEAVE_ALL}{} as they are", older + 1));
+                        options
+                    },
                     "kind": question.kind,
                     "older": older,
                 }),
@@ -10664,6 +10709,54 @@ mod tests {
             "{:?}",
             policy.never
         );
+    }
+
+    #[tokio::test]
+    async fn one_tap_leaves_every_folded_hold_as_it_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let team = team_with_master(dir.path()).await;
+        let live = route_with_live_roster(&team.route);
+        for (id, keep) in [("engine-down-a", "Keep re-routing"), ("order-stuck-b", "Keep waiting")] {
+            ferryman_channel::questions::ask(
+                &live,
+                &team.alice,
+                id,
+                ferryman_channel::questions::POLICY,
+                "Held.",
+                &["Block a".to_string(), keep.to_string()],
+                None,
+            )
+            .unwrap();
+        }
+        let view = get_json(&team.app, "/api/approvals", Some(&team.token)).await;
+        let card = view["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["kind"] == ferryman_channel::questions::POLICY)
+            .unwrap()
+            .clone();
+        let leave = card["options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|o| o.as_str())
+            .find(|o| o.starts_with(LEAVE_ALL))
+            .unwrap()
+            .to_string();
+        assert_eq!(leave, "Leave all 2 as they are");
+        let done = post(
+            &team.app,
+            &format!("/api/questions/{}/answer", card["id"].as_str().unwrap()),
+            &json!({ "answer": leave }).to_string(),
+            Some(&team.token),
+        )
+        .await;
+        assert_eq!(done.status(), StatusCode::OK);
+        assert!(ferryman_channel::questions::pending(&live).is_empty());
+        let (policy, _) =
+            ferryman_channel::policy::effective(&live.communications, &live.project_id);
+        assert!(!policy.never.iter().any(|s| s == "name:a"), "{:?}", policy.never);
     }
 
     #[tokio::test]
