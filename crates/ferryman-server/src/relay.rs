@@ -122,9 +122,11 @@ fn authorize(
     body: &[u8],
 ) -> Result<AgentRoute, Refusal> {
     let header = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
-    let (Some(by), Some(at), Some(signature)) =
-        (header(HEADER_BY), header(HEADER_AT), header(HEADER_SIGNATURE))
-    else {
+    let (Some(by), Some(at), Some(signature)) = (
+        header(HEADER_BY),
+        header(HEADER_AT),
+        header(HEADER_SIGNATURE),
+    ) else {
         return Err((StatusCode::UNAUTHORIZED, "unsigned request"));
     };
     let at: i64 = at
@@ -132,13 +134,20 @@ fn authorize(
         .map_err(|_| (StatusCode::UNAUTHORIZED, "bad request time"))?;
     let now = Utc::now().timestamp();
     if now.abs_diff(at) > MAX_SKEW_SECS.unsigned_abs() {
-        return Err((StatusCode::UNAUTHORIZED, "request time is more than 5 minutes off"));
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            "request time is more than 5 minutes off",
+        ));
     }
     let path = uri.path_and_query().map_or(uri.path(), |p| p.as_str());
     let payload = relay::request_payload(method.as_str(), path, body, at);
     // Verified outside the lock, so a flood of bad signatures does not queue good requests.
     let roster = state.lock().roster.clone();
-    let Some(agent) = roster.iter().find(|a| a.name.eq_ignore_ascii_case(by)).cloned() else {
+    let Some(agent) = roster
+        .iter()
+        .find(|a| a.name.eq_ignore_ascii_case(by))
+        .cloned()
+    else {
         return Err((StatusCode::UNAUTHORIZED, "unknown key"));
     };
     if relay::verify(&roster, by, signature, &payload) != SignatureCheck::Valid {
@@ -159,7 +168,9 @@ fn authorize(
     let request = hex::encode(Sha256::digest(
         format!("{}\n{payload}", agent.name.to_ascii_lowercase()).as_bytes(),
     ));
-    inner.seen.retain(|_, seen_at| now.abs_diff(*seen_at) <= 2 * MAX_SKEW_SECS.unsigned_abs());
+    inner
+        .seen
+        .retain(|_, seen_at| now.abs_diff(*seen_at) <= 2 * MAX_SKEW_SECS.unsigned_abs());
     if inner.seen.insert(request, at).is_some() {
         return Err((StatusCode::UNAUTHORIZED, "request already used"));
     }
@@ -194,7 +205,11 @@ fn make_room(dir: &Path) -> Result<(), Refusal> {
         - std::time::Duration::from_secs(u64::try_from(KEEP_DAYS).unwrap_or(30) * 86_400);
     let (mut count, mut bytes) = (0, 0u64);
     for mailbox in ["asks", "answers"] {
-        for entry in std::fs::read_dir(dir.join(mailbox)).into_iter().flatten().flatten() {
+        for entry in std::fs::read_dir(dir.join(mailbox))
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
             let aged = entry
                 .metadata()
                 .and_then(|m| m.modified())
@@ -311,7 +326,10 @@ async fn list_asks(
     headers: HeaderMap,
 ) -> Response {
     let run = || -> Result<Response, Refusal> {
-        require(&authorize(&state, &method, &uri, &headers, &[])?, ROLE_PHONE)?;
+        require(
+            &authorize(&state, &method, &uri, &headers, &[])?,
+            ROLE_PHONE,
+        )?;
         Ok(listing(&state.dir.join("asks")))
     };
     run().unwrap_or_else(refused)
@@ -326,7 +344,10 @@ async fn get_ask(
 ) -> Response {
     let run = || -> Result<Response, Refusal> {
         plain_name(&writer)?;
-        require(&authorize(&state, &method, &uri, &headers, &[])?, ROLE_PHONE)?;
+        require(
+            &authorize(&state, &method, &uri, &headers, &[])?,
+            ROLE_PHONE,
+        )?;
         Ok(read_blob(&state.dir.join("asks").join(&writer)))
     };
     run().unwrap_or_else(refused)
@@ -400,7 +421,10 @@ async fn put_app(
         if body.len() > MAX_APP_FILE {
             return Err((StatusCode::PAYLOAD_TOO_LARGE, "the app is at most 64 MB"));
         }
-        require(&authorize(&state, &method, &uri, &headers, &body)?, ROLE_HOME)?;
+        require(
+            &authorize(&state, &method, &uri, &headers, &body)?,
+            ROLE_HOME,
+        )?;
         store(&state.dir.join("app").join(&file), &body)?;
         Ok(StatusCode::NO_CONTENT.into_response())
     };
@@ -530,7 +554,10 @@ mod tests {
             ],
         );
         let body = serde_json::to_vec(&list).unwrap();
-        assert_eq!(send(&f.state, "PUT", "/v1/keys", &body, &[]).await.0, StatusCode::NO_CONTENT);
+        assert_eq!(
+            send(&f.state, "PUT", "/v1/keys", &body, &[]).await.0,
+            StatusCode::NO_CONTENT
+        );
     }
 
     #[tokio::test]
@@ -538,12 +565,20 @@ mod tests {
         let f = fixture();
         admit(&f).await;
         let s = &f.state;
-        assert_eq!(signed(s, &f.beastly, "PUT", "/v1/asks/beastly", b"sealed asks").await.0, StatusCode::NO_CONTENT);
+        assert_eq!(
+            signed(s, &f.beastly, "PUT", "/v1/asks/beastly", b"sealed asks")
+                .await
+                .0,
+            StatusCode::NO_CONTENT
+        );
         let (status, list) = signed(s, &f.phone, "GET", "/v1/asks", b"").await;
         assert_eq!(status, StatusCode::OK);
         assert!(String::from_utf8(list).unwrap().contains("\"beastly\""));
         let (status, blob) = signed(s, &f.phone, "GET", "/v1/asks/beastly", b"").await;
-        assert_eq!((status, blob.as_slice()), (StatusCode::OK, &b"sealed asks"[..]));
+        assert_eq!(
+            (status, blob.as_slice()),
+            (StatusCode::OK, &b"sealed asks"[..])
+        );
 
         let (status, id) = signed(s, &f.phone, "POST", "/v1/answers", b"sealed answer").await;
         assert_eq!(status, StatusCode::CREATED);
@@ -552,13 +587,32 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert!(String::from_utf8(list).unwrap().contains(&id));
         let (status, blob) = signed(s, &f.grouchly, "GET", &format!("/v1/answers/{id}"), b"").await;
-        assert_eq!((status, blob.as_slice()), (StatusCode::OK, &b"sealed answer"[..]));
+        assert_eq!(
+            (status, blob.as_slice()),
+            (StatusCode::OK, &b"sealed answer"[..])
+        );
 
         // The app is public to read, home-only to write.
-        assert_eq!(signed(s, &f.beastly, "PUT", "/v1/app/version.json", b"{}").await.0, StatusCode::NO_CONTENT);
-        assert_eq!(send(s, "GET", "/v1/app/version.json", b"", &[]).await, (StatusCode::OK, b"{}".to_vec()));
-        assert_eq!(signed(s, &f.phone, "PUT", "/v1/app/ferryman.apk", b"x").await.0, StatusCode::FORBIDDEN);
-        assert_eq!(send(s, "GET", "/v1/app/keys.json", b"", &[]).await.0, StatusCode::NOT_FOUND);
+        assert_eq!(
+            signed(s, &f.beastly, "PUT", "/v1/app/version.json", b"{}")
+                .await
+                .0,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            send(s, "GET", "/v1/app/version.json", b"", &[]).await,
+            (StatusCode::OK, b"{}".to_vec())
+        );
+        assert_eq!(
+            signed(s, &f.phone, "PUT", "/v1/app/ferryman.apk", b"x")
+                .await
+                .0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            send(s, "GET", "/v1/app/keys.json", b"", &[]).await.0,
+            StatusCode::NOT_FOUND
+        );
     }
 
     #[tokio::test]
@@ -566,55 +620,121 @@ mod tests {
         let f = fixture();
         let s = &f.state;
         // Before any key list, nobody is admitted.
-        assert_eq!(signed(s, &f.beastly, "PUT", "/v1/asks/beastly", b"a").await.0, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            signed(s, &f.beastly, "PUT", "/v1/asks/beastly", b"a")
+                .await
+                .0,
+            StatusCode::UNAUTHORIZED
+        );
         admit(&f).await;
 
         // Unsigned.
-        assert_eq!(send(s, "GET", "/v1/asks", b"", &[]).await.0, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            send(s, "GET", "/v1/asks", b"", &[]).await.0,
+            StatusCode::UNAUTHORIZED
+        );
         // Unknown key, and a known name signed with the wrong key.
         let stranger = AgentIdentity::from_seed("stranger", [9; 32]);
-        assert_eq!(signed(s, &stranger, "GET", "/v1/asks", b"").await.0, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            signed(s, &stranger, "GET", "/v1/asks", b"").await.0,
+            StatusCode::UNAUTHORIZED
+        );
         let impostor = AgentIdentity::from_seed("beastly", [9; 32]);
-        assert_eq!(signed(s, &impostor, "PUT", "/v1/asks/beastly", b"a").await.0, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            signed(s, &impostor, "PUT", "/v1/asks/beastly", b"a")
+                .await
+                .0,
+            StatusCode::UNAUTHORIZED
+        );
         // Signed for one body, sent with another.
         let headers = sign_request(&f.beastly, "PUT", "/v1/asks/beastly", b"a");
-        assert_eq!(send(s, "PUT", "/v1/asks/beastly", b"b", &headers).await.0, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            send(s, "PUT", "/v1/asks/beastly", b"b", &headers).await.0,
+            StatusCode::UNAUTHORIZED
+        );
         // Signed for one path, sent to another.
         let headers = sign_request(&f.phone, "GET", "/v1/asks/beastly", b"");
-        assert_eq!(send(s, "GET", "/v1/asks/grouchly", b"", &headers).await.0, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            send(s, "GET", "/v1/asks/grouchly", b"", &headers).await.0,
+            StatusCode::UNAUTHORIZED
+        );
         // Too old.
         let at = Utc::now().timestamp() - MAX_SKEW_SECS - 5;
-        let stale = f.phone.sign_bytes(request_payload("GET", "/v1/asks", b"", at).as_bytes());
+        let stale = f
+            .phone
+            .sign_bytes(request_payload("GET", "/v1/asks", b"", at).as_bytes());
         let headers = [
             (HEADER_BY, "phone-josh".to_string()),
             (HEADER_AT, at.to_string()),
             (HEADER_SIGNATURE, stale),
         ];
-        assert_eq!(send(s, "GET", "/v1/asks", b"", &headers).await.0, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            send(s, "GET", "/v1/asks", b"", &headers).await.0,
+            StatusCode::UNAUTHORIZED
+        );
         // A replay of a request that was accepted.
         let headers = sign_request(&f.phone, "POST", "/v1/answers", b"yes");
-        assert_eq!(send(s, "POST", "/v1/answers", b"yes", &headers).await.0, StatusCode::CREATED);
-        assert_eq!(send(s, "POST", "/v1/answers", b"yes", &headers).await.0, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            send(s, "POST", "/v1/answers", b"yes", &headers).await.0,
+            StatusCode::CREATED
+        );
+        assert_eq!(
+            send(s, "POST", "/v1/answers", b"yes", &headers).await.0,
+            StatusCode::UNAUTHORIZED
+        );
         // ...and of the same request with its signature spelled in capitals.
         let mut loud = headers.clone();
         loud[2].1 = loud[2].1.to_ascii_uppercase();
-        assert_eq!(send(s, "POST", "/v1/answers", b"yes", &loud).await.0, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            send(s, "POST", "/v1/answers", b"yes", &loud).await.0,
+            StatusCode::UNAUTHORIZED
+        );
 
         // Roles: the phone cannot write asks; a machine cannot answer or read another's slot
         // as its own; the phone cannot read answers.
-        assert_eq!(signed(s, &f.phone, "PUT", "/v1/asks/phone-josh", b"a").await.0, StatusCode::FORBIDDEN);
-        assert_eq!(signed(s, &f.beastly, "POST", "/v1/answers", b"yes").await.0, StatusCode::FORBIDDEN);
-        assert_eq!(signed(s, &f.beastly, "PUT", "/v1/asks/grouchly", b"a").await.0, StatusCode::FORBIDDEN);
-        assert_eq!(signed(s, &f.phone, "GET", "/v1/answers", b"").await.0, StatusCode::FORBIDDEN);
-        assert_eq!(signed(s, &f.grouchly, "GET", "/v1/asks", b"").await.0, StatusCode::FORBIDDEN);
+        assert_eq!(
+            signed(s, &f.phone, "PUT", "/v1/asks/phone-josh", b"a")
+                .await
+                .0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            signed(s, &f.beastly, "POST", "/v1/answers", b"yes").await.0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            signed(s, &f.beastly, "PUT", "/v1/asks/grouchly", b"a")
+                .await
+                .0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            signed(s, &f.phone, "GET", "/v1/answers", b"").await.0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            signed(s, &f.grouchly, "GET", "/v1/asks", b"").await.0,
+            StatusCode::FORBIDDEN
+        );
 
         // Names that would leave the mailbox.
-        assert_eq!(signed(s, &f.grouchly, "GET", "/v1/answers/..", b"").await.0, StatusCode::BAD_REQUEST);
-        assert_eq!(signed(s, &f.grouchly, "GET", "/v1/answers/a%2F..%2Fkeys.json", b"").await.0, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            signed(s, &f.grouchly, "GET", "/v1/answers/..", b"").await.0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            signed(s, &f.grouchly, "GET", "/v1/answers/a%2F..%2Fkeys.json", b"")
+                .await
+                .0,
+            StatusCode::BAD_REQUEST
+        );
 
         // Too big.
         let big = vec![0u8; MAX_BLOB + 1];
-        assert_eq!(signed(s, &f.phone, "POST", "/v1/answers", &big).await.0, StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(
+            signed(s, &f.phone, "POST", "/v1/answers", &big).await.0,
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
     }
 
     #[tokio::test]
@@ -628,23 +748,48 @@ mod tests {
         // Not the master's.
         let forged = sign_key_list(&f.beastly, vec![key(&f.beastly, ROLE_HOME)]);
         let body = serde_json::to_vec(&forged).unwrap();
-        assert_eq!(send(s, "PUT", "/v1/keys", &body, &[]).await.0, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            send(s, "PUT", "/v1/keys", &body, &[]).await.0,
+            StatusCode::UNAUTHORIZED
+        );
 
         // The phone is revoked: a newer list without it.
         let revoked = sign_key_list(&f.josh, vec![key(&f.beastly, ROLE_HOME)]);
         let body = serde_json::to_vec(&revoked).unwrap();
-        assert_eq!(send(s, "PUT", "/v1/keys", &body, &[]).await.0, StatusCode::NO_CONTENT);
-        assert_eq!(signed(s, &f.phone, "POST", "/v1/answers", b"yes").await.0, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            send(s, "PUT", "/v1/keys", &body, &[]).await.0,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            signed(s, &f.phone, "POST", "/v1/answers", b"yes").await.0,
+            StatusCode::UNAUTHORIZED
+        );
 
         // Replaying the old list does not bring it back.
         let body = serde_json::to_vec(&first).unwrap();
-        assert_eq!(send(s, "PUT", "/v1/keys", &body, &[]).await.0, StatusCode::CONFLICT);
-        assert_eq!(signed(s, &f.phone, "POST", "/v1/answers", b"yes").await.0, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            send(s, "PUT", "/v1/keys", &body, &[]).await.0,
+            StatusCode::CONFLICT
+        );
+        assert_eq!(
+            signed(s, &f.phone, "POST", "/v1/answers", b"yes").await.0,
+            StatusCode::UNAUTHORIZED
+        );
 
         // A restart reads the held list back, and still checks it.
         let again = RelayState::open(&f.state.dir, "josh", &f.josh.public_key_hex()).unwrap();
-        assert_eq!(signed(&again, &f.beastly, "PUT", "/v1/asks/beastly", b"a").await.0, StatusCode::NO_CONTENT);
-        assert_eq!(signed(&again, &f.phone, "POST", "/v1/answers", b"yes").await.0, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            signed(&again, &f.beastly, "PUT", "/v1/asks/beastly", b"a")
+                .await
+                .0,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            signed(&again, &f.phone, "POST", "/v1/answers", b"yes")
+                .await
+                .0,
+            StatusCode::UNAUTHORIZED
+        );
         // A held list that does not verify stops the relay instead of starting it empty.
         let other_master = AgentIdentity::from_seed("josh", [8; 32]);
         assert!(RelayState::open(&f.state.dir, "josh", &other_master.public_key_hex()).is_err());
@@ -658,9 +803,14 @@ mod tests {
         for _ in 0..RATE_PER_MINUTE {
             // Distinct requests: the path's query makes each signature new.
             let path = format!("/v1/asks?n={}", uuid::Uuid::new_v4());
-            assert_eq!(signed(&f.state, &f.phone, "GET", &path, b"").await.0, StatusCode::OK);
+            assert_eq!(
+                signed(&f.state, &f.phone, "GET", &path, b"").await.0,
+                StatusCode::OK
+            );
         }
-        let last = signed(&f.state, &f.phone, "GET", "/v1/asks?n=last", b"").await.0;
+        let last = signed(&f.state, &f.phone, "GET", "/v1/asks?n=last", b"")
+            .await
+            .0;
         // On a loaded machine the minute may turn over mid-loop and the count restart, which
         // is right; the limit is only checked when it did not.
         if Utc::now().timestamp() / 60 == minute {

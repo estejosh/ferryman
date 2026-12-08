@@ -85,10 +85,12 @@ pub fn home(root: &ferryman_channel::ferry::Root) -> Result<Home> {
     let identity = ferryman_ops::fleethome::machine_identity(root)?;
     let encryption = EncryptionIdentity::load_or_create(identity.name(), &root.fleet_local())?;
     let path = root.fleet_dir().join(KEY_LIST_FILE);
-    let list: KeyList = serde_json::from_slice(
-        &std::fs::read(&path)
-            .with_context(|| format!("no relay key list at {}: make the phone a signer first", path.display()))?,
-    )
+    let list: KeyList = serde_json::from_slice(&std::fs::read(&path).with_context(|| {
+        format!(
+            "no relay key list at {}: make the phone a signer first",
+            path.display()
+        )
+    })?)
     .context("read the relay key list")?;
     let fleet = ferryman_channel::fleethome::route(root);
     let master = ferryman_channel::master::read_master(&fleet)?
@@ -100,7 +102,11 @@ pub fn home(root: &ferryman_channel::ferry::Root) -> Result<Home> {
         .and_then(|a| a.public_key.clone())
         .context("the fleet master's key is not on the fleet roster")?;
     if !relay::key_list_holds(&list, &master.master, &master_key) {
-        bail!("{} is not signed by the fleet's master, {}", path.display(), master.master);
+        bail!(
+            "{} is not signed by the fleet's master, {}",
+            path.display(),
+            master.master
+        );
     }
     // A list older than one this machine has already used is refused: anyone who can write
     // the synced fleet folder could otherwise put back the list from before a phone was revoked.
@@ -110,7 +116,10 @@ pub fn home(root: &ferryman_channel::ferry::Root) -> Result<Home> {
         .and_then(|s| DateTime::parse_from_rfc3339(s.trim()).ok())
         .map(|t| t.with_timezone(&Utc));
     if held.is_some_and(|held| list.issued_at < held) {
-        bail!("{} is older than the relay key list this machine already used", path.display());
+        bail!(
+            "{} is older than the relay key list this machine already used",
+            path.display()
+        );
     }
     if held != Some(list.issued_at) {
         std::fs::create_dir_all(root.fleet_local())?;
@@ -192,7 +201,10 @@ impl Client<'_> {
         for (name, value) in relay::sign_request(self.identity, method, path, &body) {
             request = request.header(name, value);
         }
-        let response = request.send().await.with_context(|| format!("{method} {path}"))?;
+        let response = request
+            .send()
+            .await
+            .with_context(|| format!("{method} {path}"))?;
         let status = response.status().as_u16();
         Ok((status, response.bytes().await?.to_vec()))
     }
@@ -246,7 +258,11 @@ pub async fn sync_once(home: &Home, base: &str) -> Result<Report> {
         report.asks = asks.asks.len();
         let sealed = relay::seal(&serde_json::to_vec(&asks)?, &phones)?;
         let (status, _) = client
-            .send("PUT", &format!("/v1/asks/{machine}"), serde_json::to_vec(&sealed)?)
+            .send(
+                "PUT",
+                &format!("/v1/asks/{machine}"),
+                serde_json::to_vec(&sealed)?,
+            )
             .await?;
         if status != 204 {
             bail!("the relay refused the asks ({status})");
@@ -269,7 +285,9 @@ pub async fn sync_once(home: &Home, base: &str) -> Result<Report> {
     seen.retain(|_, at| now - *at <= 31 * 86_400);
     let fresh = items
         .into_iter()
-        .filter(|item| ferryman_channel::is_safe_component(&item.name) && !seen.contains_key(&item.name))
+        .filter(|item| {
+            ferryman_channel::is_safe_component(&item.name) && !seen.contains_key(&item.name)
+        })
         .take(MAX_PER_RUN)
         .collect::<Vec<_>>();
     for item in fresh {
@@ -296,15 +314,22 @@ pub async fn sync_once(home: &Home, base: &str) -> Result<Report> {
             .iter()
             .find(|r| r.project_id == envelope.answer.project_id)
         else {
-            report.refused.push(format!("{}: no project {} here yet", item.name, envelope.answer.project_id));
+            report.refused.push(format!(
+                "{}: no project {} here yet",
+                item.name, envelope.answer.project_id
+            ));
             continue;
         };
         match questions::accept_signed(route, &envelope.answer) {
             Ok(questions::Accepted::Filed) => report.filed += 1,
             Ok(questions::Accepted::Already) => report.already += 1,
-            Ok(questions::Accepted::Refused(why)) => report.refused.push(format!("{}: {why}", item.name)),
+            Ok(questions::Accepted::Refused(why)) => {
+                report.refused.push(format!("{}: {why}", item.name))
+            }
             Err(error) => {
-                report.refused.push(format!("{}: {error:#} (will retry)", item.name));
+                report
+                    .refused
+                    .push(format!("{}: {error:#} (will retry)", item.name));
                 continue;
             }
         }
@@ -352,10 +377,16 @@ mod tests {
             key.sign(request_payload(method, path, &body, at).as_bytes());
         let signature = signature.normalize_s().unwrap_or(signature);
         let response = reqwest::Client::new()
-            .request(reqwest::Method::from_bytes(method.as_bytes()).unwrap(), format!("{base}{path}"))
+            .request(
+                reqwest::Method::from_bytes(method.as_bytes()).unwrap(),
+                format!("{base}{path}"),
+            )
             .header(relay::HEADER_BY, "phone-josh")
             .header(relay::HEADER_AT, at.to_string())
-            .header(relay::HEADER_SIGNATURE, hex::encode(signature.to_der().as_bytes()))
+            .header(
+                relay::HEADER_SIGNATURE,
+                hex::encode(signature.to_der().as_bytes()),
+            )
             .body(body)
             .send()
             .await
@@ -366,10 +397,21 @@ mod tests {
 
     #[test]
     fn answers_that_sign_more_stay_off_the_phone() {
-        for kind in [questions::DIGEST, questions::POLICY, questions::HEAD, questions::SEAT, questions::DELEGATE_REVIEW] {
+        for kind in [
+            questions::DIGEST,
+            questions::POLICY,
+            questions::HEAD,
+            questions::SEAT,
+            questions::DELEGATE_REVIEW,
+        ] {
             assert!(!questions::on_the_phone(kind), "{kind}");
         }
-        for kind in [questions::CLARIFY, questions::MERGE, questions::ACCESS, "release"] {
+        for kind in [
+            questions::CLARIFY,
+            questions::MERGE,
+            questions::ACCESS,
+            "release",
+        ] {
             assert!(questions::on_the_phone(kind), "{kind}");
         }
     }
@@ -399,15 +441,35 @@ mod tests {
         };
         member(&mut route, "josh", "operator", josh.public_key_hex());
         member(&mut route, "beastly", "operator", beastly.public_key_hex());
-        member(&mut route, "phone-josh", ferryman_channel::DELEGATE_ROLE, phone_public.clone());
+        member(
+            &mut route,
+            "phone-josh",
+            ferryman_channel::DELEGATE_ROLE,
+            phone_public.clone(),
+        );
         ferryman_channel::master::initialize_master(&route, &josh, "josh").unwrap();
         let month = Some(Utc::now() + chrono::Duration::days(30));
         let improve = vec![delegation::IMPROVE.to_string()];
-        delegation::grant(&route.communications, "demo", &josh, "phone-josh", &improve, month)
-            .unwrap();
+        delegation::grant(
+            &route.communications,
+            "demo",
+            &josh,
+            "phone-josh",
+            &improve,
+            month,
+        )
+        .unwrap();
         let options = vec!["Yes".to_string(), "No".to_string()];
-        questions::ask(&route, &beastly, "q1", "license", "Ship under MIT?", &options, None)
-            .unwrap();
+        questions::ask(
+            &route,
+            &beastly,
+            "q1",
+            "license",
+            "Ship under MIT?",
+            &options,
+            None,
+        )
+        .unwrap();
 
         // The relay, with josh's key list naming the home machine and the phone.
         let list = sign_key_list(
@@ -427,8 +489,8 @@ mod tests {
                 },
             ],
         );
-        let state = RelayState::open(&dir.path().join("relay"), "josh", &josh.public_key_hex())
-            .unwrap();
+        let state =
+            RelayState::open(&dir.path().join("relay"), "josh", &josh.public_key_hex()).unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, router(state)).await.unwrap() });
@@ -444,17 +506,21 @@ mod tests {
         assert_eq!((first.asks, first.filed), (1, 0));
 
         // On the phone: read the asks, answer, seal to the home machines, send.
-        let (status, blob) = phone_request(&base, &phone, "GET", "/v1/asks/beastly", Vec::new()).await;
+        let (status, blob) =
+            phone_request(&base, &phone, "GET", "/v1/asks/beastly", Vec::new()).await;
         assert_eq!(status, 200);
         let sealed: Sealed = serde_json::from_slice(&blob).unwrap();
-        let asks: AskList = serde_json::from_slice(&relay::open(&sealed, &phone_enc).unwrap()).unwrap();
+        let asks: AskList =
+            serde_json::from_slice(&relay::open(&sealed, &phone_enc).unwrap()).unwrap();
         let ask = &asks.asks[0];
-        assert_eq!((ask.project.as_str(), ask.text.as_str()), ("demo", "Ship under MIT?"));
-        let answered_at: DateTime<Utc> = DateTime::parse_from_rfc3339(
-            &Utc::now().format("%Y-%m-%dT%H:%M:%S+00:00").to_string(),
-        )
-        .unwrap()
-        .with_timezone(&Utc);
+        assert_eq!(
+            (ask.project.as_str(), ask.text.as_str()),
+            ("demo", "Ship under MIT?")
+        );
+        let answered_at: DateTime<Utc> =
+            DateTime::parse_from_rfc3339(&Utc::now().format("%Y-%m-%dT%H:%M:%S+00:00").to_string())
+                .unwrap()
+                .with_timezone(&Utc);
         let mut answer = questions::Answer {
             question_id: ask.id.clone(),
             project_id: ask.project.clone(),
@@ -464,7 +530,9 @@ mod tests {
             signed_by: "phone-josh".into(),
             signature: String::new(),
             // The phone's own hash of what it showed.
-            shown: Some(questions::shown_hash(&questions::read(&route, &ask.id).unwrap())),
+            shown: Some(questions::shown_hash(
+                &questions::read(&route, &ask.id).unwrap(),
+            )),
         };
         {
             use p256::ecdsa::signature::Signer as _;
@@ -476,13 +544,26 @@ mod tests {
         let to = vec![home.encryption.public_key_hex()];
         let envelope = serde_json::to_vec(&AnswerEnvelope { answer }).unwrap();
         let sealed = serde_json::to_vec(&relay::seal(&envelope, &to).unwrap()).unwrap();
-        assert_eq!(phone_request(&base, &phone, "POST", "/v1/answers", sealed).await.0, 201);
+        assert_eq!(
+            phone_request(&base, &phone, "POST", "/v1/answers", sealed)
+                .await
+                .0,
+            201
+        );
 
         // Back home: filed once, as josh via the phone, and not fetched again.
         let second = sync_once(&home, &base).await.unwrap();
-        assert_eq!((second.filed, second.refused.len()), (1, 0), "{:?}", second.refused);
+        assert_eq!(
+            (second.filed, second.refused.len()),
+            (1, 0),
+            "{:?}",
+            second.refused
+        );
         let q1 = questions::read(&route, "q1").unwrap();
-        assert_eq!(questions::answer_to(&route, &q1).unwrap().from(), "josh via phone-josh");
+        assert_eq!(
+            questions::answer_to(&route, &q1).unwrap().from(),
+            "josh via phone-josh"
+        );
         let third = sync_once(&home, &base).await.unwrap();
         assert_eq!((third.asks, third.filed, third.already), (0, 0, 0));
 
@@ -490,13 +571,26 @@ mod tests {
         let other = EncryptionIdentity::from_seed("grouchly", [6; 32]);
         let not_mine = relay::seal(b"{}", &[other.public_key_hex()]).unwrap();
         let body = serde_json::to_vec(&not_mine).unwrap();
-        assert_eq!(phone_request(&base, &phone, "POST", "/v1/answers", body).await.0, 201);
+        assert_eq!(
+            phone_request(&base, &phone, "POST", "/v1/answers", body)
+                .await
+                .0,
+            201
+        );
         let quiet = sync_once(&home, &base).await.unwrap();
         assert_eq!((quiet.filed, quiet.refused.len()), (0, 0));
 
         // A forged answer (not the phone's key) is refused, not filed.
-        questions::ask(&route, &home.identity, "q2", "license", "Ship under GPL?", &options, None)
-            .unwrap();
+        questions::ask(
+            &route,
+            &home.identity,
+            "q2",
+            "license",
+            "Ship under GPL?",
+            &options,
+            None,
+        )
+        .unwrap();
         let q2 = questions::read(&route, "q2").unwrap();
         let thief = p256::ecdsa::SigningKey::from_slice(&[9; 32]).unwrap();
         let mut forged = questions::Answer {
@@ -518,7 +612,12 @@ mod tests {
         }
         let envelope = serde_json::to_vec(&AnswerEnvelope { answer: forged }).unwrap();
         let sealed = serde_json::to_vec(&relay::seal(&envelope, &to).unwrap()).unwrap();
-        assert_eq!(phone_request(&base, &phone, "POST", "/v1/answers", sealed).await.0, 201);
+        assert_eq!(
+            phone_request(&base, &phone, "POST", "/v1/answers", sealed)
+                .await
+                .0,
+            201
+        );
         let fourth = sync_once(&home, &base).await.unwrap();
         assert_eq!((fourth.filed, fourth.refused.len()), (0, 1));
         assert!(questions::answer_to(&route, &q2).is_none());

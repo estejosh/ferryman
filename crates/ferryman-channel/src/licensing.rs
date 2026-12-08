@@ -825,7 +825,9 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let me = std::process::id();
         // No pid is this large, so this run has certainly exited.
-        let dead = tmp.path().join("ferryman-test-machine-ferryman_ops-4294967294-ThreadId(3)");
+        let dead = tmp
+            .path()
+            .join("ferryman-test-machine-ferryman_ops-4294967294-ThreadId(3)");
         let live = tmp.path().join(format!("ferryman-test-machine-{me}"));
         let other = tmp.path().join("someone-elses-4294967294");
         for dir in [&dead, &live, &other] {

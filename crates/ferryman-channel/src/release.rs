@@ -1222,7 +1222,10 @@ mod tests {
             Err(Refusal::NotDelegated(_))
         ));
         // Expired.
-        grant(&[delegation::RELEASE], Some(Utc::now() - chrono::Duration::minutes(1)));
+        grant(
+            &[delegation::RELEASE],
+            Some(Utc::now() - chrono::Duration::minutes(1)),
+        );
         assert!(matches!(
             may_sign(&route, &request, "9ed1185"),
             Err(Refusal::NotDelegated(_))
@@ -1238,7 +1241,10 @@ mod tests {
         // A stale request is refused whoever approved it.
         let mut old = request.clone();
         old.prepared_at = Utc::now() - chrono::Duration::days(30);
-        assert!(matches!(may_sign(&route, &old, "9ed1185"), Err(Refusal::Stale { .. })));
+        assert!(matches!(
+            may_sign(&route, &old, "9ed1185"),
+            Err(Refusal::Stale { .. })
+        ));
 
         // And `release` is never given to a machine's Ed25519 key.
         let scopes = vec![delegation::RELEASE.to_string()];
@@ -1252,7 +1258,10 @@ mod tests {
         own.approved_at = Utc::now() + chrono::Duration::minutes(1);
         write_approval(&route, &own, &fleet).unwrap();
         assert_eq!(
-            may_sign(&route, &request, "9ed1185").unwrap().signed_by.as_deref(),
+            may_sign(&route, &request, "9ed1185")
+                .unwrap()
+                .signed_by
+                .as_deref(),
             Some("phone-josh")
         );
         std::fs::remove_file(approval_path(&route, "phone-josh")).unwrap();
