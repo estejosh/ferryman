@@ -139,13 +139,27 @@ pub fn home(root: &ferryman_channel::ferry::Root) -> Result<Home> {
 
 /// The open asks of every project: the dashboard's list, without the digest.
 #[must_use]
+/// Kinds whose dashboard answer signs something more (a policy, a head, a seat, a review
+/// delegation) stay on the dashboard: a phone answer through the relay files only the
+/// answer. The digest is a notice. ponytail: add them when sync_once does the follow-up.
+fn on_the_phone(kind: &str) -> bool {
+    ![
+        questions::DIGEST,
+        questions::POLICY,
+        questions::HEAD,
+        questions::SEAT,
+        questions::DELEGATE_REVIEW,
+    ]
+    .contains(&kind)
+}
+
 pub fn ask_list(machine: &str, routes: &[ProjectRoute]) -> AskList {
     let mut asks: Vec<Ask> = routes
         .iter()
         .flat_map(|route| {
             questions::pending(route)
                 .into_iter()
-                .filter(|q| q.kind != questions::DIGEST)
+                .filter(|q| on_the_phone(&q.kind))
                 .map(|q| Ask {
                     project: route.project_id.clone(),
                     id: q.id,
@@ -362,6 +376,16 @@ mod tests {
             .unwrap();
         let status = response.status().as_u16();
         (status, response.bytes().await.unwrap().to_vec())
+    }
+
+    #[test]
+    fn answers_that_sign_more_stay_off_the_phone() {
+        for kind in [questions::DIGEST, questions::POLICY, questions::HEAD, questions::SEAT, questions::DELEGATE_REVIEW] {
+            assert!(!on_the_phone(kind), "{kind}");
+        }
+        for kind in [questions::CLARIFY, questions::MERGE, questions::ACCESS, "release"] {
+            assert!(on_the_phone(kind), "{kind}");
+        }
     }
 
     #[tokio::test]
