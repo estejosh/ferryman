@@ -58,6 +58,14 @@ pub const SEAT: &str = "seat";
 /// still never accepts its own work. See [`crate::delegation`].
 pub const DELEGATE_REVIEW: &str = "delegate-review";
 
+/// Whether a question of this kind may be answered on the phone through the relay. The
+/// kinds whose dashboard answer signs something more (a policy, a head, a seat, a review
+/// delegation) stay on the dashboard, and the digest is a notice.
+#[must_use]
+pub fn on_the_phone(kind: &str) -> bool {
+    ![DIGEST, POLICY, HEAD, SEAT, DELEGATE_REVIEW].contains(&kind)
+}
+
 /// The agent a [`DELEGATE_REVIEW`] question would let review, read from its id.
 #[must_use]
 pub fn review_delegate(question: &Question) -> Option<&str> {
@@ -445,6 +453,12 @@ pub fn accept_signed(route: &ProjectRoute, answer: &Answer) -> Result<Accepted> 
             answer.question_id
         )));
     }
+    if !on_the_phone(&question.kind) {
+        return Ok(Accepted::Refused(format!(
+            "{} is a {} question, answered on the dashboard only",
+            answer.question_id, question.kind
+        )));
+    }
     if !answer_holds(route, &question, answer) {
         return Ok(Accepted::Refused(format!(
             "the answer to {} from {} does not hold (key, delegation, or the ask changed)",
@@ -829,6 +843,26 @@ mod tests {
             accept_signed(&route, &late).unwrap(),
             Accepted::Refused(_)
         ));
+
+        // A kind whose answer signs more is never filed from the phone.
+        ask(
+            &route,
+            &wisp,
+            "p1",
+            POLICY,
+            "Block the free tier?",
+            &options,
+            None,
+        )
+        .unwrap();
+        let p1 = read(&route, "p1").unwrap();
+        let policy = phone_answer(&route, &phone, "p1", Some(shown_hash(&p1)));
+        fs::remove_file(answer_path(&route, "p1")).unwrap();
+        assert!(matches!(
+            accept_signed(&route, &policy).unwrap(),
+            Accepted::Refused(_)
+        ));
+        assert!(!answer_path(&route, "p1").exists());
     }
 
     #[test]

@@ -2529,6 +2529,9 @@ fn catch_up_policy_answers(state: &DashboardState, master: &ferryman_channel::Ag
                 && question.kind == ferryman_channel::questions::POLICY
                 && answer.answered_at > since
                 && answer.by.eq_ignore_ascii_case(master.name())
+                // The master's own key: a delegate's answer (the phone's) never sets
+                // policy, even if the question was re-signed as a policy one afterwards.
+                && answer.signed_by.eq_ignore_ascii_case(master.name())
             {
                 apply_policy_answer(&route, master, &answer.answer);
             }
