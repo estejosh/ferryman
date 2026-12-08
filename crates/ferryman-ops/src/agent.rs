@@ -5692,7 +5692,13 @@ async fn collect_evidence(
     let mut found = evidence::after(workdir, before);
     found.started_at = Some(started_at);
     found.duration_secs = Some(seconds);
-    evidence::check_claimed_commits(&mut found, workdir, answer);
+    let order = task
+        .order
+        .payload
+        .get("task")
+        .and_then(|t| t.as_str())
+        .map_or_else(|| task.order.payload.to_string(), str::to_string);
+    evidence::check_claimed_commits(&mut found, workdir, answer, &order);
     if evidence::is_verification(&task.order.payload) {
         evidence::cite(&mut found, workdir, answer);
     }
