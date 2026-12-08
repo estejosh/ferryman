@@ -6043,7 +6043,15 @@ pub async fn review_where(
                     accept: rec.accept,
                     reasoning: rec.reasoning.clone(),
                 };
-                record_verdict(route, config, &identity, &task.order.id, revision, &verdict, report)?;
+                record_verdict(
+                    route,
+                    config,
+                    &identity,
+                    &task.order.id,
+                    revision,
+                    &verdict,
+                    report,
+                )?;
                 acted += 1;
             }
             continue;
@@ -9323,9 +9331,16 @@ mod tests {
         .unwrap();
         assert_eq!(settled, 1);
         let mine = ferryman_channel::read_task(&route, "t-mine").unwrap();
-        assert!(mine.reviews.iter().any(|r| r.accepted), "{:?}", mine.reviews);
+        assert!(
+            mine.reviews.iter().any(|r| r.accepted),
+            "{:?}",
+            mine.reviews
+        );
         let theirs = ferryman_channel::read_task(&route, "t-theirs").unwrap();
-        assert!(theirs.reviews.is_empty(), "another reviewer's word is not ours to settle");
+        assert!(
+            theirs.reviews.is_empty(),
+            "another reviewer's word is not ours to settle"
+        );
     }
 
     #[tokio::test]

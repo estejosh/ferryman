@@ -71,6 +71,9 @@ pub struct RelayKey {
     pub public_key: String,
     /// [`ROLE_HOME`] or [`ROLE_PHONE`].
     pub role: String,
+    /// Its X25519 key (hex), for sealing to it: asks to the phone, answers to the homes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encryption_key: Option<String>,
 }
 
 /// The keys the relay accepts, signed by the master's operator key at admit time. The relay
@@ -88,7 +91,13 @@ pub struct KeyList {
 fn key_list_payload(keys: &[RelayKey], issued_at: DateTime<Utc>) -> String {
     let mut payload = format!("ferry-relay-keys-v1\n{}\n", issued_at.to_rfc3339());
     for key in keys {
-        payload.push_str(&format!("{}\n{}\n{}\n", key.name, key.role, key.public_key));
+        payload.push_str(&format!(
+            "{}\n{}\n{}\n{}\n",
+            key.name,
+            key.role,
+            key.public_key,
+            key.encryption_key.as_deref().unwrap_or("-")
+        ));
     }
     payload
 }
@@ -130,6 +139,10 @@ pub fn key_list_holds(list: &KeyList, master: &str, master_key: &str) -> bool {
                     .bytes()
                     .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
                 && key.public_key.bytes().all(|b| b.is_ascii_hexdigit())
+                && key
+                    .encryption_key
+                    .as_ref()
+                    .is_none_or(|k| k.len() == 64 && k.bytes().all(|b| b.is_ascii_hexdigit()))
         })
         && verify(
             &roster,
@@ -154,6 +167,134 @@ pub fn roster_of(list: &KeyList) -> Vec<AgentRoute> {
         .collect()
 }
 
+/// What goes in a mailbox: a blob sealed to one or more X25519 keys (the phone's, or every
+/// home machine's roster `encryption_key`). ChaCha20-Poly1305 with a 12-byte nonce and
+/// HKDF-SHA256 rather than XChaCha as in `secrets`, because Android has those built in.
+///
+/// A random content key seals the body; each recipient gets that key sealed under
+/// HKDF(X25519(ephemeral, recipient)), salt = ephemeral || recipient, info = [`SEAL_FORMAT`].
+pub const SEAL_FORMAT: &str = "ferry-seal-v1";
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SealedSlot {
+    /// The recipient's X25519 public key, hex.
+    pub to: String,
+    /// The ephemeral public key, hex.
+    pub epk: String,
+    /// The content key sealed for this recipient (zero nonce: each slot key is used once).
+    pub key: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Sealed {
+    pub format: String,
+    pub slots: Vec<SealedSlot>,
+    pub nonce: String,
+    pub body: String,
+}
+
+fn slot_key(
+    shared: &[u8; 32],
+    epk: &[u8; 32],
+    to: &[u8; 32],
+) -> chacha20poly1305::ChaCha20Poly1305 {
+    use chacha20poly1305::KeyInit;
+    let mut salt = [0u8; 64];
+    salt[..32].copy_from_slice(epk);
+    salt[32..].copy_from_slice(to);
+    let mut key = [0u8; 32];
+    hkdf::Hkdf::<Sha256>::new(Some(&salt), shared)
+        .expand(SEAL_FORMAT.as_bytes(), &mut key)
+        .expect("32 bytes is a valid HKDF-SHA256 length");
+    chacha20poly1305::ChaCha20Poly1305::new(&key.into())
+}
+
+fn key32(hex_key: &str) -> anyhow::Result<[u8; 32]> {
+    hex::decode(hex_key)?
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("not a 32-byte key"))
+}
+
+/// Seal `plain` to each X25519 public key (hex) in `to`.
+///
+/// # Errors
+/// A recipient key that is not 32 bytes of hex, or no recipients at all.
+pub fn seal(plain: &[u8], to: &[String]) -> anyhow::Result<Sealed> {
+    use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+    use x25519_dalek::{PublicKey, StaticSecret};
+    anyhow::ensure!(!to.is_empty(), "sealed to nobody");
+    let mut content = [0u8; 32];
+    rand::Rng::fill_bytes(&mut rand::rng(), &mut content);
+    let mut nonce = [0u8; 12];
+    rand::Rng::fill_bytes(&mut rand::rng(), &mut nonce);
+    let body = chacha20poly1305::ChaCha20Poly1305::new(&content.into())
+        .encrypt(
+            &nonce.into(),
+            Payload {
+                msg: plain,
+                aad: SEAL_FORMAT.as_bytes(),
+            },
+        )
+        .map_err(|_| anyhow::anyhow!("could not seal"))?;
+    let mut slots = Vec::with_capacity(to.len());
+    for recipient in to {
+        let recipient_bytes = key32(recipient)?;
+        let mut seed = [0u8; 32];
+        rand::Rng::fill_bytes(&mut rand::rng(), &mut seed);
+        let ephemeral = StaticSecret::from(seed);
+        let epk = PublicKey::from(&ephemeral).to_bytes();
+        let shared = ephemeral.diffie_hellman(&PublicKey::from(recipient_bytes));
+        let key = slot_key(shared.as_bytes(), &epk, &recipient_bytes)
+            .encrypt(&[0u8; 12].into(), content.as_slice())
+            .map_err(|_| anyhow::anyhow!("could not seal"))?;
+        slots.push(SealedSlot {
+            to: hex::encode(recipient_bytes),
+            epk: hex::encode(epk),
+            key: hex::encode(key),
+        });
+    }
+    Ok(Sealed {
+        format: SEAL_FORMAT.into(),
+        slots,
+        nonce: hex::encode(nonce),
+        body: hex::encode(body),
+    })
+}
+
+/// Open `sealed` with this machine's X25519 key.
+///
+/// # Errors
+/// Not sealed to this key, or tampered with.
+pub fn open(sealed: &Sealed, key: &crate::secrets::EncryptionIdentity) -> anyhow::Result<Vec<u8>> {
+    use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+    anyhow::ensure!(sealed.format == SEAL_FORMAT, "not {SEAL_FORMAT}");
+    let mine = key.public_key_bytes();
+    let slot = sealed
+        .slots
+        .iter()
+        .find(|slot| key32(&slot.to).is_ok_and(|to| to == mine))
+        .ok_or_else(|| anyhow::anyhow!("not sealed to this machine"))?;
+    let epk = key32(&slot.epk)?;
+    let shared = key.agree(&epk);
+    let content: [u8; 32] = slot_key(&shared, &epk, &mine)
+        .decrypt(&[0u8; 12].into(), hex::decode(&slot.key)?.as_slice())
+        .map_err(|_| anyhow::anyhow!("the key slot does not open"))?
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("the key slot does not open"))?;
+    let nonce: [u8; 12] = hex::decode(&sealed.nonce)?
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("bad nonce"))?;
+    chacha20poly1305::ChaCha20Poly1305::new(&content.into())
+        .decrypt(
+            &nonce.into(),
+            Payload {
+                msg: &hex::decode(&sealed.body)?,
+                aad: SEAL_FORMAT.as_bytes(),
+            },
+        )
+        .map_err(|_| anyhow::anyhow!("the body does not open"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -164,6 +305,7 @@ mod tests {
             name: name.into(),
             public_key: identity.public_key_hex(),
             role: ROLE_HOME.into(),
+            encryption_key: None,
         };
         (identity, key)
     }
@@ -185,6 +327,7 @@ mod tests {
             name: "wisp".into(),
             public_key: wisp.public_key_hex(),
             role: ROLE_HOME.into(),
+            encryption_key: None,
         });
         assert!(!key_list_holds(&added, "josh", &josh.public_key_hex()));
         // A role the relay does not know.
@@ -202,16 +345,89 @@ mod tests {
     fn a_request_signature_binds_method_path_body_and_time() {
         let (beastly, key) = home("beastly", 3);
         let roster = roster_of(&sign_key_list(&beastly, vec![key]));
-        let [(_, by), (_, at), (_, signature)] = sign_request(&beastly, "put", "/v1/asks/beastly", b"x");
+        let [(_, by), (_, at), (_, signature)] =
+            sign_request(&beastly, "put", "/v1/asks/beastly", b"x");
         let at: i64 = at.parse().unwrap();
         let holds = |method: &str, path: &str, body: &[u8], at: i64| {
-            verify(&roster, &by, &signature, &request_payload(method, path, body, at))
-                == SignatureCheck::Valid
+            verify(
+                &roster,
+                &by,
+                &signature,
+                &request_payload(method, path, body, at),
+            ) == SignatureCheck::Valid
         };
         assert!(holds("PUT", "/v1/asks/beastly", b"x", at));
         assert!(!holds("GET", "/v1/asks/beastly", b"x", at));
         assert!(!holds("PUT", "/v1/asks/grouchly", b"x", at));
         assert!(!holds("PUT", "/v1/asks/beastly", b"y", at));
         assert!(!holds("PUT", "/v1/asks/beastly", b"x", at + 1));
+    }
+
+    #[test]
+    fn a_sealed_blob_opens_for_each_recipient_and_nobody_else() {
+        use crate::secrets::EncryptionIdentity;
+        let beastly = EncryptionIdentity::from_seed("beastly", [5; 32]);
+        let grouchly = EncryptionIdentity::from_seed("grouchly", [6; 32]);
+        let stranger = EncryptionIdentity::from_seed("stranger", [7; 32]);
+        let sealed = seal(
+            b"josh: approve",
+            &[beastly.public_key_hex(), grouchly.public_key_hex()],
+        )
+        .unwrap();
+        assert_eq!(open(&sealed, &beastly).unwrap(), b"josh: approve");
+        assert_eq!(open(&sealed, &grouchly).unwrap(), b"josh: approve");
+        assert!(open(&sealed, &stranger).is_err());
+        // A changed body, or a slot moved to another recipient, does not open.
+        let mut changed = sealed.clone();
+        changed.body.replace_range(
+            0..2,
+            if &changed.body[0..2] == "00" {
+                "01"
+            } else {
+                "00"
+            },
+        );
+        assert!(open(&changed, &beastly).is_err());
+        let mut moved = sealed.clone();
+        moved.slots[1].to = moved.slots[0].to.clone();
+        moved.slots.remove(0);
+        assert!(open(&moved, &beastly).is_err());
+        assert!(seal(b"x", &[]).is_err());
+    }
+}
+
+#[cfg(test)]
+mod vectors {
+    //! Fixed inputs the phone app's own test checks against (android `SealTest`).
+    use super::*;
+
+    #[test]
+    fn the_shown_hash_is_the_one_the_phone_computes() {
+        let q = crate::questions::Question {
+            id: "q1".into(),
+            text: "Ship under MIT?".into(),
+            options: vec!["Yes".into(), "No".into()],
+            project_id: "demo".into(),
+            kind: "license".into(),
+            order_id: None,
+            asked_by: "wisp".into(),
+            asked_at: Utc::now(),
+            signed_by: "wisp".into(),
+            signature: String::new(),
+        };
+        assert_eq!(
+            crate::questions::shown_hash(&q),
+            "262a768f96106c35400423f697006be38f19cdac95e7fdd0978ac16f7a4a271a"
+        );
+    }
+
+    /// Run with `--ignored --nocapture` to print a fresh sealed vector for the phone test.
+    #[test]
+    #[ignore = "prints vectors"]
+    fn print_vectors_for_the_phone() {
+        let phone = crate::secrets::EncryptionIdentity::from_seed("phone", [7; 32]);
+        println!("phone public {}", phone.public_key_hex());
+        let sealed = seal(b"hello phone", &[phone.public_key_hex()]).unwrap();
+        println!("sealed {}", serde_json::to_string(&sealed).unwrap());
     }
 }

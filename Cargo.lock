@@ -1852,6 +1852,7 @@ dependencies = [
  "hmac 0.13.0",
  "http-body-util",
  "keyring",
+ "p256",
  "pbkdf2 0.13.0",
  "qrcode",
  "rand 0.10.2",

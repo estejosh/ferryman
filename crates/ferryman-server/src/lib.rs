@@ -7,6 +7,7 @@ pub mod dashboard;
 pub mod operators;
 pub mod recovery_targets;
 pub mod relay;
+pub mod relay_sync;
 pub mod telegram;
 pub mod workspace;
 
