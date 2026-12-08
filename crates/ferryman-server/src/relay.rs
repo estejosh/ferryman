@@ -654,16 +654,17 @@ mod tests {
     async fn a_key_is_held_to_its_rate() {
         let f = fixture();
         admit(&f).await;
+        let minute = Utc::now().timestamp() / 60;
         for _ in 0..RATE_PER_MINUTE {
             // Distinct requests: the path's query makes each signature new.
             let path = format!("/v1/asks?n={}", uuid::Uuid::new_v4());
-            let status = signed(&f.state, &f.phone, "GET", &path, b"").await.0;
-            if status == StatusCode::TOO_MANY_REQUESTS {
-                // The minute turned over mid-loop; the count restarted, which is correct.
-                return;
-            }
-            assert_eq!(status, StatusCode::OK);
+            assert_eq!(signed(&f.state, &f.phone, "GET", &path, b"").await.0, StatusCode::OK);
         }
-        assert_eq!(signed(&f.state, &f.phone, "GET", "/v1/asks?n=last", b"").await.0, StatusCode::TOO_MANY_REQUESTS);
+        let last = signed(&f.state, &f.phone, "GET", "/v1/asks?n=last", b"").await.0;
+        // On a loaded machine the minute may turn over mid-loop and the count restart, which
+        // is right; the limit is only checked when it did not.
+        if Utc::now().timestamp() / 60 == minute {
+            assert_eq!(last, StatusCode::TOO_MANY_REQUESTS);
+        }
     }
 }

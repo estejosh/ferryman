@@ -428,7 +428,8 @@ pub fn accept_signed(route: &ProjectRoute, answer: &Answer) -> Result<Accepted> 
     // Through the relay an answer must say what it was shown, and come after the ask: an
     // older answer, or one bound only to an id, could be replayed onto a question asked
     // again under the same id.
-    if answer.shown.is_none() || answer.answered_at < question.asked_at {
+    // Whole seconds: the phone signs its time without a fraction.
+    if answer.shown.is_none() || answer.answered_at.timestamp() < question.asked_at.timestamp() {
         return Ok(Accepted::Refused(format!(
             "the answer to {} does not name what it was shown, or predates the ask",
             answer.question_id
