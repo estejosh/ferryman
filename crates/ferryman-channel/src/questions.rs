@@ -171,7 +171,11 @@ pub fn shown_hash(question: &Question) -> String {
     // without matching any JSON encoder: SHA-256 of "ferryman-shown-v2\n{id}\n" followed by
     // the hex SHA-256 of the text and of each option, each ending in "\n".
     let part = |s: &str| hex::encode(Sha256::digest(s.as_bytes()));
-    let mut body = format!("ferryman-shown-v2\n{}\n{}\n", question.id, part(&question.text));
+    let mut body = format!(
+        "ferryman-shown-v2\n{}\n{}\n",
+        question.id,
+        part(&question.text)
+    );
     for option in &question.options {
         body.push_str(&part(option));
         body.push('\n');
@@ -416,11 +420,17 @@ pub fn answer(
 /// No such question, or the answer does not hold for it.
 pub fn accept_signed(route: &ProjectRoute, answer: &Answer) -> Result<Accepted> {
     if !crate::is_safe_component(&answer.question_id) {
-        return Ok(Accepted::Refused("the question id is not a plain name".into()));
+        return Ok(Accepted::Refused(
+            "the question id is not a plain name".into(),
+        ));
     }
     let Some(question) = read(route, &answer.question_id) else {
         // Perhaps not synced here yet: the caller may try again later.
-        bail!("there is no question {} in {}", answer.question_id, route.project_id);
+        bail!(
+            "there is no question {} in {}",
+            answer.question_id,
+            route.project_id
+        );
     };
     if answer_to(route, &question).is_some() {
         return Ok(Accepted::Already);
@@ -644,24 +654,55 @@ mod tests {
         route.agents.push(agent);
         let month = Some(Utc::now() + chrono::Duration::days(30));
         let improve = vec![delegation::IMPROVE.to_string()];
-        delegation::grant(&route.communications, "demo", &josh, "phone-josh", &improve, month)
-            .unwrap();
+        delegation::grant(
+            &route.communications,
+            "demo",
+            &josh,
+            "phone-josh",
+            &improve,
+            month,
+        )
+        .unwrap();
         let options = vec!["Yes".to_string(), "No".to_string()];
-        ask(&route, &wisp, "q1", "license", "Ship under MIT?", &options, None).unwrap();
-        ask(&route, &wisp, "q2", "license", "Ship under GPL?", &options, None).unwrap();
+        ask(
+            &route,
+            &wisp,
+            "q1",
+            "license",
+            "Ship under MIT?",
+            &options,
+            None,
+        )
+        .unwrap();
+        ask(
+            &route,
+            &wisp,
+            "q2",
+            "license",
+            "Ship under GPL?",
+            &options,
+            None,
+        )
+        .unwrap();
         let q1 = read(&route, "q1").unwrap();
         let q2 = read(&route, "q2").unwrap();
 
         // Accepted: the phone's key, delegated, answering what it showed.
         let good = phone_answer(&route, &phone, "q1", Some(shown_hash(&q1)));
-        assert_eq!(answer_to(&route, &q1).unwrap().from(), "josh via phone-josh");
+        assert_eq!(
+            answer_to(&route, &q1).unwrap().from(),
+            "josh via phone-josh"
+        );
         // Without `shown` it still counts (the dashboard's answers carry none).
         phone_answer(&route, &phone, "q1", None);
         assert!(answer_to(&route, &q1).is_some());
 
         // A replay: the same signed answer copied onto another question.
         crate::atomic_json(&answer_path(&route, "q2"), &good).unwrap();
-        assert!(answer_to(&route, &q2).is_none(), "an answer is bound to its question");
+        assert!(
+            answer_to(&route, &q2).is_none(),
+            "an answer is bound to its question"
+        );
 
         // Another P-256 key signing as the phone.
         phone_answer(&route, &thief, "q1", Some(shown_hash(&q1)));
@@ -674,7 +715,10 @@ mod tests {
         changed.signature = wisp.sign_bytes(question_payload(&changed).as_bytes());
         crate::atomic_json(&question_path(&route, "q1"), &changed).unwrap();
         let changed = read(&route, "q1").expect("re-signed by its asker, it is a question");
-        assert!(answer_to(&route, &changed).is_none(), "a tap answers what it was shown");
+        assert!(
+            answer_to(&route, &changed).is_none(),
+            "a tap answers what it was shown"
+        );
         crate::atomic_json(&question_path(&route, "q1"), &q1).unwrap();
         assert!(answer_to(&route, &q1).is_some());
 
@@ -683,7 +727,10 @@ mod tests {
         folded.answer = format!("{}\nshown:{}", folded.answer, shown_hash(&q1));
         folded.shown = None;
         crate::atomic_json(&answer_path(&route, "q1"), &folded).unwrap();
-        assert!(answer_to(&route, &q1).is_none(), "shown cannot be moved out of the way");
+        assert!(
+            answer_to(&route, &q1).is_none(),
+            "shown cannot be moved out of the way"
+        );
 
         // A high-S twin of a good signature is refused.
         let mut twin = phone_answer(&route, &phone, "q1", Some(shown_hash(&q1)));
@@ -697,37 +744,80 @@ mod tests {
 
         // Expired.
         let past = Some(Utc::now() - chrono::Duration::minutes(1));
-        delegation::grant(&route.communications, "demo", &josh, "phone-josh", &improve, past)
-            .unwrap();
+        delegation::grant(
+            &route.communications,
+            "demo",
+            &josh,
+            "phone-josh",
+            &improve,
+            past,
+        )
+        .unwrap();
         phone_answer(&route, &phone, "q1", Some(shown_hash(&q1)));
-        assert!(answer_to(&route, &q1).is_none(), "an expired delegation answers nothing");
+        assert!(
+            answer_to(&route, &q1).is_none(),
+            "an expired delegation answers nothing"
+        );
 
         // Revoked.
-        delegation::grant(&route.communications, "demo", &josh, "phone-josh", &improve, month)
-            .unwrap();
+        delegation::grant(
+            &route.communications,
+            "demo",
+            &josh,
+            "phone-josh",
+            &improve,
+            month,
+        )
+        .unwrap();
         assert!(answer_to(&route, &q1).is_some());
         delegation::revoke(&route.communications, "demo", &josh, "phone-josh", "lost").unwrap();
-        assert!(answer_to(&route, &q1).is_none(), "a revoked delegation answers nothing");
+        assert!(
+            answer_to(&route, &q1).is_none(),
+            "a revoked delegation answers nothing"
+        );
 
         // Through the relay: a revoked phone's answer is refused, a delegated one filed once.
         let stray = phone_answer(&route, &phone, "q2", Some(shown_hash(&q2)));
         fs::remove_file(answer_path(&route, "q2")).unwrap();
-        assert!(matches!(accept_signed(&route, &stray).unwrap(), Accepted::Refused(_)));
-        delegation::grant(&route.communications, "demo", &josh, "phone-josh", &improve, month)
-            .unwrap();
+        assert!(matches!(
+            accept_signed(&route, &stray).unwrap(),
+            Accepted::Refused(_)
+        ));
+        delegation::grant(
+            &route.communications,
+            "demo",
+            &josh,
+            "phone-josh",
+            &improve,
+            month,
+        )
+        .unwrap();
         // Without `shown`, or dated before the ask, it is refused through this door.
         let bare = phone_answer(&route, &phone, "q2", None);
         fs::remove_file(answer_path(&route, "q2")).unwrap();
-        assert!(matches!(accept_signed(&route, &bare).unwrap(), Accepted::Refused(_)));
+        assert!(matches!(
+            accept_signed(&route, &bare).unwrap(),
+            Accepted::Refused(_)
+        ));
         let mut late = phone_answer(&route, &phone, "q2", Some(shown_hash(&q2)));
         fs::remove_file(answer_path(&route, "q2")).unwrap();
         let mut early = late.clone();
         early.answered_at = q2.asked_at - chrono::Duration::seconds(1);
         early.signature = phone_sign(&phone, &answer_payload(&early));
-        assert!(matches!(accept_signed(&route, &early).unwrap(), Accepted::Refused(_)));
+        assert!(matches!(
+            accept_signed(&route, &early).unwrap(),
+            Accepted::Refused(_)
+        ));
         assert_eq!(accept_signed(&route, &late).unwrap(), Accepted::Filed);
-        assert_eq!(answer_to(&route, &q2).unwrap().from(), "josh via phone-josh");
-        assert_eq!(accept_signed(&route, &late).unwrap(), Accepted::Already, "the first answer wins");
+        assert_eq!(
+            answer_to(&route, &q2).unwrap().from(),
+            "josh via phone-josh"
+        );
+        assert_eq!(
+            accept_signed(&route, &late).unwrap(),
+            Accepted::Already,
+            "the first answer wins"
+        );
         late.question_id = "q1".into();
         fs::remove_file(answer_path(&route, "q1")).unwrap();
         assert!(
@@ -735,7 +825,10 @@ mod tests {
             "not moved onto another question"
         );
         late.question_id = "../q1".into();
-        assert!(matches!(accept_signed(&route, &late).unwrap(), Accepted::Refused(_)));
+        assert!(matches!(
+            accept_signed(&route, &late).unwrap(),
+            Accepted::Refused(_)
+        ));
     }
 
     #[test]

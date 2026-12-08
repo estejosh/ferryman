@@ -193,7 +193,11 @@ pub struct Sealed {
     pub body: String,
 }
 
-fn slot_key(shared: &[u8; 32], epk: &[u8; 32], to: &[u8; 32]) -> chacha20poly1305::ChaCha20Poly1305 {
+fn slot_key(
+    shared: &[u8; 32],
+    epk: &[u8; 32],
+    to: &[u8; 32],
+) -> chacha20poly1305::ChaCha20Poly1305 {
     use chacha20poly1305::KeyInit;
     let mut salt = [0u8; 64];
     salt[..32].copy_from_slice(epk);
@@ -341,11 +345,16 @@ mod tests {
     fn a_request_signature_binds_method_path_body_and_time() {
         let (beastly, key) = home("beastly", 3);
         let roster = roster_of(&sign_key_list(&beastly, vec![key]));
-        let [(_, by), (_, at), (_, signature)] = sign_request(&beastly, "put", "/v1/asks/beastly", b"x");
+        let [(_, by), (_, at), (_, signature)] =
+            sign_request(&beastly, "put", "/v1/asks/beastly", b"x");
         let at: i64 = at.parse().unwrap();
         let holds = |method: &str, path: &str, body: &[u8], at: i64| {
-            verify(&roster, &by, &signature, &request_payload(method, path, body, at))
-                == SignatureCheck::Valid
+            verify(
+                &roster,
+                &by,
+                &signature,
+                &request_payload(method, path, body, at),
+            ) == SignatureCheck::Valid
         };
         assert!(holds("PUT", "/v1/asks/beastly", b"x", at));
         assert!(!holds("GET", "/v1/asks/beastly", b"x", at));
@@ -360,14 +369,24 @@ mod tests {
         let beastly = EncryptionIdentity::from_seed("beastly", [5; 32]);
         let grouchly = EncryptionIdentity::from_seed("grouchly", [6; 32]);
         let stranger = EncryptionIdentity::from_seed("stranger", [7; 32]);
-        let sealed = seal(b"josh: approve", &[beastly.public_key_hex(), grouchly.public_key_hex()])
-            .unwrap();
+        let sealed = seal(
+            b"josh: approve",
+            &[beastly.public_key_hex(), grouchly.public_key_hex()],
+        )
+        .unwrap();
         assert_eq!(open(&sealed, &beastly).unwrap(), b"josh: approve");
         assert_eq!(open(&sealed, &grouchly).unwrap(), b"josh: approve");
         assert!(open(&sealed, &stranger).is_err());
         // A changed body, or a slot moved to another recipient, does not open.
         let mut changed = sealed.clone();
-        changed.body.replace_range(0..2, if &changed.body[0..2] == "00" { "01" } else { "00" });
+        changed.body.replace_range(
+            0..2,
+            if &changed.body[0..2] == "00" {
+                "01"
+            } else {
+                "00"
+            },
+        );
         assert!(open(&changed, &beastly).is_err());
         let mut moved = sealed.clone();
         moved.slots[1].to = moved.slots[0].to.clone();

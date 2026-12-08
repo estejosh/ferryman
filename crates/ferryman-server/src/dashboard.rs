@@ -2552,7 +2552,10 @@ fn leave_all_holds(
         .flatten()
         .is_some_and(|master| master.eq_ignore_ascii_case(current.name()));
     if !is_master {
-        return Err((StatusCode::FORBIDDEN, "only the master answers this".to_string()));
+        return Err((
+            StatusCode::FORBIDDEN,
+            "only the master answers this".to_string(),
+        ));
     }
     let mut answered = 0;
     let mut left = 0;
@@ -2564,7 +2567,13 @@ fn leave_all_holds(
             left += 1;
             continue;
         };
-        match ferryman_channel::questions::answer(route, &question.id, keep, current.name(), current) {
+        match ferryman_channel::questions::answer(
+            route,
+            &question.id,
+            keep,
+            current.name(),
+            current,
+        ) {
             Ok(_) => answered += 1,
             Err(_) => left += 1,
         }
@@ -10716,7 +10725,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let team = team_with_master(dir.path()).await;
         let live = route_with_live_roster(&team.route);
-        for (id, keep) in [("engine-down-a", "Keep re-routing"), ("order-stuck-b", "Keep waiting")] {
+        for (id, keep) in [
+            ("engine-down-a", "Keep re-routing"),
+            ("order-stuck-b", "Keep waiting"),
+        ] {
             ferryman_channel::questions::ask(
                 &live,
                 &team.alice,
@@ -10756,7 +10768,11 @@ mod tests {
         assert!(ferryman_channel::questions::pending(&live).is_empty());
         let (policy, _) =
             ferryman_channel::policy::effective(&live.communications, &live.project_id);
-        assert!(!policy.never.iter().any(|s| s == "name:a"), "{:?}", policy.never);
+        assert!(
+            !policy.never.iter().any(|s| s == "name:a"),
+            "{:?}",
+            policy.never
+        );
     }
 
     #[tokio::test]

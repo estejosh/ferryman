@@ -5517,8 +5517,8 @@ async fn run(cli: Cli) -> Result<()> {
             // Gathered again each run: a project added or a phone re-admitted shows up
             // without a restart.
             let run = async {
-                let root = ferryman_channel::ferry::find_root()
-                    .context("no ferry root here or above")?;
+                let root =
+                    ferryman_channel::ferry::find_root().context("no ferry root here or above")?;
                 let home = ferryman_server::relay_sync::home(&root)?;
                 ferryman_server::relay_sync::sync_once(&home, &url).await
             };
@@ -5538,7 +5538,9 @@ async fn run(cli: Cli) -> Result<()> {
                 Err(error) => return Err(error),
             }
             match every {
-                Some(seconds) => tokio::time::sleep(std::time::Duration::from_secs(seconds.max(10))).await,
+                Some(seconds) => {
+                    tokio::time::sleep(std::time::Duration::from_secs(seconds.max(10))).await
+                }
                 None => break,
             }
         },
