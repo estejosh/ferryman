@@ -347,6 +347,36 @@ pub enum IntakeCommand {
     },
 }
 
+/// The identities one seat enrols: every keyed roster entry except the master, which is the
+/// head's roster (live workers, the head, and the connector that asked). The second value
+/// names the requester when it has no key on that roster, so it cannot be seated yet.
+pub fn seat_identities(
+    roster: &[ferryman_channel::AgentRoute],
+    master: &str,
+    requester: Option<&str>,
+) -> (Vec<ferryman_ops::fleet::Identity>, Option<String>) {
+    let identities = roster
+        .iter()
+        .filter(|a| !a.name.eq_ignore_ascii_case(master))
+        .filter_map(|a| {
+            let key = a
+                .public_key
+                .clone()
+                .filter(|k| ferryman_ops::fleet::is_public_key(k))?;
+            Some((a.name.clone(), "worker".to_owned(), key))
+        })
+        .collect();
+    let missing = requester.filter(|who| {
+        !roster.iter().any(|a| {
+            a.name.eq_ignore_ascii_case(who)
+                && a.public_key
+                    .as_deref()
+                    .is_some_and(ferryman_ops::fleet::is_public_key)
+        })
+    });
+    (identities, missing.map(str::to_owned))
+}
+
 /// File the card that asks the master to seat `requester` as a Member of the set-up
 /// `project`: the exact action, approved on the phone or the dashboard (ADR 0039). Asked by
 /// this machine's agent in that project. Returns the card's id when it is there.
@@ -414,14 +444,13 @@ fn seat(project: &str, requester: Option<&str>) -> Result<()> {
         }
     }
     let master = fleet::dominant_master(&root).context("no master to sign with")?;
-    let identities: Vec<fleet::Identity> = ferryman_channel::read_agent_roster(&head.channel)?
-        .into_iter()
-        .filter(|a| !a.name.eq_ignore_ascii_case(&master))
-        .filter_map(|a| {
-            let key = a.public_key.filter(|k| fleet::is_public_key(k))?;
-            Some((a.name, "worker".to_owned(), key))
-        })
-        .collect();
+    let roster = ferryman_channel::read_agent_roster(&head.channel)?;
+    let (identities, missing) = seat_identities(&roster, &master, requester);
+    if let Some(name) = missing {
+        println!(
+            "  {name}: no public key on the head's roster, so it is not seated; it seats when it is on the roster"
+        );
+    }
     let home = head.channel.clone();
     let mut signer = crate::bulk_signer(&root);
     let seated = fleet::seat_project(
@@ -677,5 +706,40 @@ mod tests {
         )
         .unwrap();
         assert!(sweep(dir.path(), at(10 * DEADLINE_HOURS)).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod seat_tests {
+    use super::*;
+    use ferryman_channel::AgentRoute;
+
+    fn agent(name: &str, key: Option<&str>) -> AgentRoute {
+        AgentRoute {
+            name: name.into(),
+            role: "worker".into(),
+            capabilities: Vec::new(),
+            public_key: key.map(str::to_owned),
+            encryption_key: None,
+        }
+    }
+
+    const KEY: &str = "ab00000000000000000000000000000000000000000000000000000000000001";
+
+    #[test]
+    fn the_seat_covers_keyed_roster_entries_minus_the_master_and_names_an_unkeyed_connector() {
+        let roster = vec![
+            agent("josh", Some(KEY)),
+            agent("ichabod", Some(KEY)),
+            agent("ash", None),
+            agent("connector", Some(KEY)),
+        ];
+        let (ids, missing) = seat_identities(&roster, "josh", Some("connector"));
+        let names: Vec<&str> = ids.iter().map(|(n, _, _)| n.as_str()).collect();
+        assert_eq!(names, ["ichabod", "connector"]);
+        assert_eq!(missing, None);
+
+        let (_, missing) = seat_identities(&roster, "josh", Some("newcomer"));
+        assert_eq!(missing.as_deref(), Some("newcomer"));
     }
 }

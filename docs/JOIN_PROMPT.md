@@ -55,5 +55,9 @@ every identity the project needs on its roster first (the head's roster: the fle
 workers, the head, and the connector identity that asked), then asks for **one** master
 signing that seats the roster, the master's grants and the project's focus entry together.
 Not set up yet: nothing is signed, and the same command seats it later. Already seated:
-nobody is asked. Later roster additions go through the head under the lease steward
-(ADR 0034), not a new master signing. Per-project signing scripts are no longer needed.
+nobody is asked. The requester must already have a public key on the head's roster; if it
+does not, the seat says so and does not guess one. Per-project signing scripts are no longer
+needed.
+
+Not built yet: adding identities to a seated project later. Today that is a separate master
+signing per addition; routing it through the head under a lease steward is a follow-up.
