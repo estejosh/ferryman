@@ -213,6 +213,11 @@ class MainActivity : AppCompatActivity() {
     private var lastFingerprint = 0L
     private var notifOn by mutableStateOf(true)
 
+    /** Home is off and the asks came through the relay (ADR 0039); answers go back the same way. */
+    private var relayMode by mutableStateOf(false)
+    private var relayAsks: Map<String, Relay.Ask> = emptyMap()
+    private var relayKey: ByteArray? = null
+
     override fun onResume() {
         super.onResume()
         // Re-checked each time: the person may have just turned them on in Settings.
@@ -391,8 +396,18 @@ class MainActivity : AppCompatActivity() {
             }
             busy = true
             background {
-                val t = Api.login(Vault.base(this), Vault.name(this), Vault.id(this), unlock)
+                val t = try {
+                    Api.login(Vault.base(this), Vault.name(this), Vault.id(this), unlock)
+                } catch (e: java.io.IOException) {
+                    // The computers are off or out of reach: a signer phone carries on through
+                    // the relay, inside the 30 seconds this fingerprint opened its keys for.
+                    if (!Signer.ready(this)) throw e
+                    relayKey = Signer.openKey(this)
+                    runOnUiThread { relayMode = true; screen = Screen.Home; refresh() }
+                    return@background
+                }
                 runOnUiThread {
+                    relayMode = false
                     token = t
                     screen = Screen.Home
                     refresh()
@@ -402,6 +417,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun refresh() {
+        if (relayMode) return refreshFromRelay()
         val t = token ?: return
         busy = true
         background {
@@ -415,6 +431,33 @@ class MainActivity : AppCompatActivity() {
                 )
             }
             runOnUiThread { items = list; busy = false; offline = false; error = null; updated = System.currentTimeMillis() }
+        }
+    }
+
+    private fun refreshFromRelay() {
+        val key = relayKey ?: return
+        busy = true
+        background {
+            val asks = Relay.asks(key)
+            runOnUiThread {
+                relayAsks = asks.associateBy { "${it.project}/${it.id}" }
+                items = asks.map { Item(it.project, it.id, it.text, "", it.options.ifEmpty { listOf("Approve", "Decline") }) }
+                busy = false; offline = false; error = null; updated = System.currentTimeMillis()
+            }
+        }
+    }
+
+    /** Make this phone a signer: its own keys, put on every project by the computer (ADR 0039). */
+    private fun makeSigner() {
+        val t = token ?: return
+        fingerprint("Make this phone a signer", "Your phone will approve with its own key, even when your computers are off.", null) {
+            busy = true
+            background {
+                Signer.create(this)
+                val list = Api.makeSigner(Vault.base(this), t, Signer.signerKey(), Signer.pollKey(), Signer.encryptionKey(this))
+                Signer.setKeyList(this, list)
+                runOnUiThread { busy = false; error = "This phone is now a signer. When your computers are off, open Ferry as usual: questions come through the relay." }
+            }
         }
     }
 
@@ -439,6 +482,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun deliver(item: Item, answer: String) {
+        if (relayMode) return deliverByRelay(item, answer)
         val t = token ?: return
         background {
             try {
@@ -460,6 +504,27 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun deliverByRelay(item: Item, answer: String) {
+        val ask = relayAsks[item.key] ?: return
+        val send = {
+            background {
+                Relay.answer(this, ask, answer)
+                runOnUiThread {
+                    history = (listOf(Past(item.who, item.title, answer, System.currentTimeMillis(), "Sent through the relay; it applies when a computer is on.")) + history).take(20)
+                    saveHistory(history)
+                    items = items.filter { it.key != item.key }
+                    error = "Sent. It applies as soon as one of your computers is on."
+                }
+            }
+        }
+        // The answer key needs a fingerprint from the last 30 seconds.
+        if (System.currentTimeMillis() - lastFingerprint > 25_000) {
+            fingerprint("Answer for ${item.who}?", item.title, null) { send() }
+        } else {
+            send()
+        }
+    }
+
     private fun update() {
         if (!packageManager.canRequestPackageInstalls()) {
             // Android asks once whether Ferry may install its own updates.
@@ -472,6 +537,8 @@ class MainActivity : AppCompatActivity() {
 
     private fun signOut() {
         Vault.forget(this)
+        Signer.forget(this)
+        relayMode = false
         token = null
         items = emptyList()
         screen = Screen.Pair
@@ -884,6 +951,11 @@ class MainActivity : AppCompatActivity() {
                                     DropdownMenu(menu, { menu = false }) {
                                         DropdownMenuItem({ Text("See how your projects are doing") }, { menu = false; screen = Screen.Dashboard })
                                         DropdownMenuItem({ Text("Leftover AI allowance") }, { menu = false; screen = Screen.Allowance })
+                                        // X25519 needs Android 12; older phones keep the computer-only path.
+                                        if (!relayMode && android.os.Build.VERSION.SDK_INT >= 31) DropdownMenuItem(
+                                            { Text(if (Signer.ready(this@MainActivity)) "Renew this phone as a signer" else "Make this phone a signer (approve with computers off)") },
+                                            { menu = false; makeSigner() },
+                                        )
                                         DropdownMenuItem({ Text("Check for a new version") }, { menu = false; updateLater = false; update() })
                                         DropdownMenuItem({ Text("Get help ($SUPPORT)") }, { menu = false; getHelp() })
                                         DropdownMenuItem({ Text("Sign this phone out", color = Bad) }, { menu = false; confirm = true })

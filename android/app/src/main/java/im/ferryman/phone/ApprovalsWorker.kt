@@ -35,6 +35,9 @@ class ApprovalsWorker(ctx: Context, params: WorkerParameters) : Worker(ctx, para
         val items = try {
             Api.approvalsForNotify(Vault.base(c), header)
         } catch (e: Exception) {
+            // Home is off: the relay still says whether a home machine left new asks. The
+            // asks stay sealed until Josh opens the app with his fingerprint.
+            if (Signer.ready(c) && relayHasNew(c, nm)) return Result.success()
             quiet(c, nm)
             return Result.retry()
         }
@@ -85,6 +88,32 @@ class ApprovalsWorker(ctx: Context, params: WorkerParameters) : Worker(ctx, para
         return Result.success()
     }
 
+    /**
+     * Whether a home machine left a newer ask list on the relay than last time; if so, one
+     * notification. Only times are read: the lists stay sealed until the app is opened.
+     */
+    private fun relayHasNew(c: Context, nm: NotificationManager): Boolean {
+        val slots = try { Relay.slots() } catch (e: Exception) { return false }
+        val newest = (0 until slots.length()).maxOfOrNull { slots.getJSONObject(it).optLong("at") } ?: 0L
+        val prefs = c.getSharedPreferences("ferry", Context.MODE_PRIVATE)
+        if (newest > prefs.getLong("relay_at", 0L)) {
+            prefs.edit().putLong("relay_at", newest).apply()
+            val open = PendingIntent.getActivity(
+                c, RELAY_ID, Intent(c, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+            )
+            val n = NotificationCompat.Builder(c, CHANNEL)
+                .setSmallIcon(R.drawable.ic_notify)
+                .setContentTitle("Something may be waiting for you")
+                .setContentText("Your computers are off; open Ferry to see it through the relay.")
+                .setOnlyAlertOnce(true)
+                .setContentIntent(open)
+            try {
+                nm.notify(RELAY_ID, n.build())
+            } catch (e: SecurityException) { /* notifications not allowed yet */ }
+        }
+        return true
+    }
+
     /** The phone has the internet but not the computer: say so once it has lasted, never fail silently. */
     private fun quiet(c: Context, nm: NotificationManager) {
         val heard = Vault.lastHeard(c)
@@ -108,6 +137,7 @@ class ApprovalsWorker(ctx: Context, params: WorkerParameters) : Worker(ctx, para
     companion object {
         const val CHANNEL = "approvals"
         private const val QUIET_ID = 7001
+        private const val RELAY_ID = 7002
         private const val QUIET_AFTER = 30 * 60 * 1000L
         private val online = Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build()
 
