@@ -256,6 +256,14 @@ impl Sessions {
 
     /// Start a session for an unlocked identity and return its bearer token.
     fn insert(&self, identity: AgentIdentity) -> String {
+        // The master's key is open only now: start the relay's key list if there is none,
+        // so beastly can put the app and the asks there before any phone is set up.
+        #[cfg(not(test))]
+        if let Some(root) = ferryman_channel::ferry::find_root()
+            && let Err(error) = crate::relay_sync::write_home_list(&root, &identity)
+        {
+            eprintln!("relay key list not started: {error:#}");
+        }
         let mut bytes = [0u8; 32];
         rand::Rng::fill_bytes(&mut rand::rng(), &mut bytes);
         let token = hex::encode(bytes);
@@ -2278,13 +2286,26 @@ async fn make_phone_signer(
 ) -> Result<Json<Value>, DashboardError> {
     let current = session_identity(&state, &headers)?;
     let internal = |error: Error| (StatusCode::INTERNAL_SERVER_ERROR, format!("{error:#}"));
-    let root = ferryman_channel::ferry::find_root()
-        .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "no ferry root on this computer".to_string()))?;
+    let root = ferryman_channel::ferry::find_root().ok_or_else(|| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "no ferry root on this computer".to_string(),
+        )
+    })?;
     let machine = ferryman_ops::fleethome::machine_identity(&root).map_err(internal)?;
-    let machine_enc =
-        ferryman_channel::secrets::EncryptionIdentity::load_or_create(machine.name(), &root.fleet_local())
-            .map_err(internal)?;
-    phone_signer(&root, &current, &machine, &machine_enc.public_key_hex(), &body).map(Json)
+    let machine_enc = ferryman_channel::secrets::EncryptionIdentity::load_or_create(
+        machine.name(),
+        &root.fleet_local(),
+    )
+    .map_err(internal)?;
+    phone_signer(
+        &root,
+        &current,
+        &machine,
+        &machine_enc.public_key_hex(),
+        &body,
+    )
+    .map(Json)
 }
 
 /// The work of [`make_phone_signer`], apart from finding this machine's keys.
@@ -2296,7 +2317,7 @@ fn phone_signer(
     body: &SignerBody,
 ) -> Result<Value, DashboardError> {
     use ferryman_channel::delegation;
-    use ferryman_channel::relay::{RelayKey, ROLE_HOME, ROLE_PHONE, sign_key_list};
+    use ferryman_channel::relay::{ROLE_HOME, ROLE_PHONE, RelayKey, sign_key_list};
     let bad = |why: &str| (StatusCode::BAD_REQUEST, why.to_string());
     if !delegation::is_phone_key(&body.signer_key) || !delegation::is_phone_key(&body.poll_key) {
         return Err(bad("the phone's keys must be P-256 points (hex)"));
@@ -2304,7 +2325,9 @@ fn phone_signer(
     if body.signer_key == body.poll_key {
         return Err(bad("the answer key and the poll key must differ"));
     }
-    if body.encryption_key.len() != 64 || !body.encryption_key.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if body.encryption_key.len() != 64
+        || !body.encryption_key.bytes().all(|b| b.is_ascii_hexdigit())
+    {
         return Err(bad("the encryption key must be 32 bytes of hex"));
     }
     let fleet = ferryman_channel::fleethome::route(root);
@@ -2313,7 +2336,10 @@ fn phone_signer(
         .flatten()
         .map(|m| m.master);
     if !fleet_master.is_some_and(|m| m.eq_ignore_ascii_case(current.name())) {
-        return Err((StatusCode::FORBIDDEN, "only the fleet's master makes a phone a signer".to_string()));
+        return Err((
+            StatusCode::FORBIDDEN,
+            "only the fleet's master makes a phone a signer".to_string(),
+        ));
     }
     let phone = ferryman_channel::canonical_agent_name(&format!("phone-{}", current.name()));
     let master_key = current.public_key_hex();
@@ -2332,7 +2358,11 @@ fn phone_signer(
         .filter(|list| ferryman_channel::relay::key_list_holds(list, current.name(), &master_key))
     {
         let me = keys[0].name.clone();
-        keys.extend(held.keys.into_iter().filter(|k| k.role == ROLE_HOME && k.name != me));
+        keys.extend(
+            held.keys
+                .into_iter()
+                .filter(|k| k.role == ROLE_HOME && k.name != me),
+        );
     }
     keys.push(RelayKey {
         name: phone.clone(),
@@ -2349,7 +2379,9 @@ fn phone_signer(
     let list = sign_key_list(current, keys);
     // Names the relay and the home machines would refuse (they take only [a-z0-9-]).
     if !ferryman_channel::relay::key_list_holds(&list, current.name(), &master_key) {
-        return Err(bad("this machine's or the master's name is not one the relay takes"));
+        return Err(bad(
+            "this machine's or the master's name is not one the relay takes",
+        ));
     }
 
     let routes: Vec<ProjectRoute> = root
@@ -2371,7 +2403,9 @@ fn phone_signer(
         .filter(|route| {
             route.agents.iter().any(|a| {
                 a.name.eq_ignore_ascii_case(&phone)
-                    && a.public_key.as_deref().is_some_and(|k| !k.is_empty() && k != body.signer_key)
+                    && a.public_key
+                        .as_deref()
+                        .is_some_and(|k| !k.is_empty() && k != body.signer_key)
             })
         })
         .map(|route| route.project_id.as_str())
@@ -2379,7 +2413,10 @@ fn phone_signer(
     if !taken.is_empty() {
         return Err((
             StatusCode::CONFLICT,
-            format!("another phone is already {phone} in {}; revoke it first", taken.join(", ")),
+            format!(
+                "another phone is already {phone} in {}; revoke it first",
+                taken.join(", ")
+            ),
         ));
     }
     let until = Some(chrono::Utc::now() + chrono::Duration::days(PHONE_DAYS));
@@ -2395,7 +2432,14 @@ fn phone_signer(
             encryption_key: Some(body.encryption_key.clone()),
         };
         let done = ferryman_channel::register_agent(route, &agent).and_then(|_| {
-            delegation::grant(&route.communications, &route.project_id, current, &phone, &scopes, until)
+            delegation::grant(
+                &route.communications,
+                &route.project_id,
+                current,
+                &phone,
+                &scopes,
+                until,
+            )
         });
         match done {
             Ok(_) => projects += 1,
@@ -2403,12 +2447,20 @@ fn phone_signer(
         }
     }
     if projects == 0 {
-        return Err((StatusCode::CONFLICT, format!("no project took the phone: {}", problems.join("; "))));
+        return Err((
+            StatusCode::CONFLICT,
+            format!("no project took the phone: {}", problems.join("; ")),
+        ));
     }
     let tmp = path.with_extension("json.tmp");
     std::fs::write(&tmp, serde_json::to_vec_pretty(&list).unwrap_or_default())
         .and_then(|()| std::fs::rename(&tmp, &path))
-        .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, format!("write {}: {error}", path.display())))?;
+        .map_err(|error| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("write {}: {error}", path.display()),
+            )
+        })?;
     Ok(json!({
         "key_list": list,
         "name": phone,
@@ -11198,7 +11250,11 @@ mod tests {
             let channel = dir.path().join("comms").join(format!("{id}-ferryman"));
             std::fs::create_dir_all(&channel).unwrap();
             root.adopt(id, &channel, None).unwrap();
-            let entry = root.projects().into_iter().find(|e| e.project_id == id).unwrap();
+            let entry = root
+                .projects()
+                .into_iter()
+                .find(|e| e.project_id == id)
+                .unwrap();
             let (route, _) = entry.route(&root).unwrap();
             operator(&route, master);
             ferryman_channel::master::initialize_master(&route, master, master.name()).unwrap();
@@ -11215,27 +11271,53 @@ mod tests {
 
         // Refused: not the fleet's master; keys that are not P-256 points; one key twice.
         let refused = |who: &AgentIdentity, body: &SignerBody| {
-            phone_signer(&root, who, &beastly, &"cd".repeat(32), body).unwrap_err().0
+            phone_signer(&root, who, &beastly, &"cd".repeat(32), body)
+                .unwrap_err()
+                .0
         };
         assert_eq!(refused(&eve, &body), StatusCode::FORBIDDEN);
-        let not_a_point = SignerBody { signer_key: "04".to_string() + &"00".repeat(64), ..body.clone() };
+        let not_a_point = SignerBody {
+            signer_key: "04".to_string() + &"00".repeat(64),
+            ..body.clone()
+        };
         assert_eq!(refused(&josh, &not_a_point), StatusCode::BAD_REQUEST);
-        let ed25519 = SignerBody { signer_key: eve.public_key_hex(), ..body.clone() };
+        let ed25519 = SignerBody {
+            signer_key: eve.public_key_hex(),
+            ..body.clone()
+        };
         assert_eq!(refused(&josh, &ed25519), StatusCode::BAD_REQUEST);
-        let twice = SignerBody { poll_key: body.signer_key.clone(), ..body.clone() };
+        let twice = SignerBody {
+            poll_key: body.signer_key.clone(),
+            ..body.clone()
+        };
         assert_eq!(refused(&josh, &twice), StatusCode::BAD_REQUEST);
-        let short = SignerBody { encryption_key: "ab".into(), ..body.clone() };
+        let short = SignerBody {
+            encryption_key: "ab".into(),
+            ..body.clone()
+        };
         assert_eq!(refused(&josh, &short), StatusCode::BAD_REQUEST);
         let channel = |id: &str| dir.path().join("comms").join(format!("{id}-ferryman"));
-        assert!(!channel("demo").join("agents").join("phone-josh.json").exists());
+        assert!(
+            !channel("demo")
+                .join("agents")
+                .join("phone-josh.json")
+                .exists()
+        );
 
         // A machine name the relay would refuse is refused here, before anything changes.
         let odd = AgentIdentity::from_seed("odd_name", [3; 32]);
         assert_eq!(
-            phone_signer(&root, &josh, &odd, &"cd".repeat(32), &body).unwrap_err().0,
+            phone_signer(&root, &josh, &odd, &"cd".repeat(32), &body)
+                .unwrap_err()
+                .0,
             StatusCode::BAD_REQUEST
         );
-        assert!(!channel("demo").join("agents").join("phone-josh.json").exists());
+        assert!(
+            !channel("demo")
+                .join("agents")
+                .join("phone-josh.json")
+                .exists()
+        );
         // A list in the fleet folder that names josh but is not signed by josh's key: its
         // homes are not carried into the list josh signs.
         let forger = AgentIdentity::from_seed("josh", [9; 32]);
@@ -11257,10 +11339,22 @@ mod tests {
         // In josh's project the phone may release; in eve's it is not even on the roster.
         let now = Utc::now();
         assert!(matches!(
-            delegation::authority(&channel("demo"), "demo", "josh", "phone-josh", delegation::RELEASE, now),
+            delegation::authority(
+                &channel("demo"),
+                "demo",
+                "josh",
+                "phone-josh",
+                delegation::RELEASE,
+                now
+            ),
             delegation::Authority::Delegated { .. }
         ));
-        assert!(!channel("other").join("agents").join("phone-josh.json").exists());
+        assert!(
+            !channel("other")
+                .join("agents")
+                .join("phone-josh.json")
+                .exists()
+        );
         // The key list verifies against josh, names beastly as home and both phone keys.
         let list: relay::KeyList = serde_json::from_value(made["key_list"].clone()).unwrap();
         assert!(relay::key_list_holds(&list, "josh", &josh.public_key_hex()));
@@ -11269,18 +11363,35 @@ mod tests {
         )
         .unwrap();
         assert_eq!(held, list);
-        let names: Vec<(&str, &str)> = list.keys.iter().map(|k| (k.name.as_str(), k.role.as_str())).collect();
+        let names: Vec<(&str, &str)> = list
+            .keys
+            .iter()
+            .map(|k| (k.name.as_str(), k.role.as_str()))
+            .collect();
         assert_eq!(
             names,
-            [("beastly", relay::ROLE_HOME), ("phone-josh", relay::ROLE_PHONE), ("phone-josh-poll", relay::ROLE_PHONE)]
+            [
+                ("beastly", relay::ROLE_HOME),
+                ("phone-josh", relay::ROLE_PHONE),
+                ("phone-josh-poll", relay::ROLE_PHONE)
+            ]
         );
 
         // Again, to renew: the same phone is fine. A different phone under the same name is not.
-        assert_eq!(phone_signer(&root, &josh, &beastly, &"cd".repeat(32), &body).unwrap()["projects"], 1);
-        let other_phone = SignerBody { signer_key: point(6), ..body.clone() };
+        assert_eq!(
+            phone_signer(&root, &josh, &beastly, &"cd".repeat(32), &body).unwrap()["projects"],
+            1
+        );
+        let other_phone = SignerBody {
+            signer_key: point(6),
+            ..body.clone()
+        };
         assert_eq!(refused(&josh, &other_phone), StatusCode::CONFLICT);
         let after: relay::KeyList =
             serde_json::from_slice(&std::fs::read(&list_file).unwrap()).unwrap();
-        assert_eq!(after.keys[1].public_key, body.signer_key, "the old phone stays on the list");
+        assert_eq!(
+            after.keys[1].public_key, body.signer_key,
+            "the old phone stays on the list"
+        );
     }
 }

@@ -87,7 +87,7 @@ pub fn home(root: &ferryman_channel::ferry::Root) -> Result<Home> {
     let path = root.fleet_dir().join(KEY_LIST_FILE);
     let list: KeyList = serde_json::from_slice(&std::fs::read(&path).with_context(|| {
         format!(
-            "no relay key list at {}: make the phone a signer first",
+            "no relay key list at {} yet: Josh signs in once (app or dashboard) on the master's machine to start it",
             path.display()
         )
     })?)
@@ -342,6 +342,107 @@ pub async fn sync_once(home: &Home, base: &str) -> Result<Report> {
     std::fs::write(&tmp, serde_json::to_vec(&seen)?)?;
     std::fs::rename(&tmp, &home.seen_file)?;
     Ok(report)
+}
+
+/// The first key list, before any phone is a signer: this machine alone, as home, signed by
+/// the master. With it the relay takes this machine's writes, so the app's updates reach the
+/// phone through the relay before the phone is set up (ADR 0039). Written only where no list
+/// was ever used, so a deleted `relay.json` never quietly drops an admitted phone.
+///
+/// Called at the master's sign-in (the only time their key is open). Returns whether it wrote.
+///
+/// # Errors
+/// The fleet folder or this machine's keys cannot be read, or the file cannot be written.
+pub fn write_home_list(
+    root: &ferryman_channel::ferry::Root,
+    master: &AgentIdentity,
+) -> Result<bool> {
+    let path = root.fleet_dir().join(KEY_LIST_FILE);
+    if path.exists() || root.fleet_local().join("relay-issued.txt").exists() {
+        return Ok(false);
+    }
+    // Only the fleet's master, by name and by the key on the roster: the list is theirs.
+    let fleet = ferryman_channel::fleethome::route(root);
+    let Some(named) = ferryman_channel::master::read_master(&fleet)?.map(|m| m.master) else {
+        return Ok(false);
+    };
+    let on_roster = fleet
+        .agents
+        .iter()
+        .find(|a| a.name.eq_ignore_ascii_case(&named))
+        .and_then(|a| a.public_key.clone());
+    if !named.eq_ignore_ascii_case(master.name())
+        || on_roster.as_deref() != Some(master.public_key_hex().as_str())
+    {
+        return Ok(false);
+    }
+    let machine = ferryman_ops::fleethome::machine_identity(root)?;
+    let encryption = EncryptionIdentity::load_or_create(machine.name(), &root.fleet_local())?;
+    let list = home_list(master, &machine, &encryption.public_key_hex());
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, serde_json::to_vec_pretty(&list)?)?;
+    std::fs::rename(&tmp, &path)?;
+    Ok(true)
+}
+
+fn home_list(master: &AgentIdentity, machine: &AgentIdentity, machine_enc: &str) -> KeyList {
+    relay::sign_key_list(
+        master,
+        vec![relay::RelayKey {
+            name: ferryman_channel::canonical_agent_name(machine.name()),
+            public_key: machine.public_key_hex(),
+            role: ROLE_HOME.into(),
+            encryption_key: Some(machine_enc.to_string()),
+        }],
+    )
+}
+
+/// The relay's names for the app files in `<fleet>/phone`, in upload order: the APK before
+/// the `version.json` that points the phone at it.
+const APP_UPLOADS: &[(&str, &str)] = &[
+    ("ferry.apk", "ferryman.apk"),
+    ("version.json", "version.json"),
+];
+
+/// Put the newest phone build (`dir`: `<fleet>/phone`) on the relay, so the app updates
+/// itself with the home machines off. Skipped while `version.json` matches what `mark`
+/// says was sent last. Returns whether it uploaded.
+///
+/// # Errors
+/// The relay refuses an upload, or cannot be reached.
+pub async fn push_app(home: &Home, base: &str, dir: &Path, mark: &Path) -> Result<bool> {
+    let Ok(version) = std::fs::read(dir.join("version.json")) else {
+        return Ok(false);
+    };
+    if std::fs::read(mark).is_ok_and(|sent| sent == version) {
+        return Ok(false);
+    }
+    let client = Client {
+        http: reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(600))
+            .build()?,
+        base: base.trim_end_matches('/').to_string(),
+        identity: &home.identity,
+    };
+    for (local, remote) in APP_UPLOADS {
+        // Read together with version.json above as one build: the publisher replaces both.
+        let body = if *local == "version.json" {
+            version.clone()
+        } else {
+            std::fs::read(dir.join(local)).with_context(|| format!("read {local}"))?
+        };
+        let (status, _) = client
+            .send("PUT", &format!("/v1/app/{remote}"), body)
+            .await?;
+        if status != 204 {
+            bail!("the relay refused {remote} ({status})");
+        }
+    }
+    if let Some(parent) = mark.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(mark, &version)?;
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -624,5 +725,107 @@ mod tests {
         // Refused for good: not reported again.
         let fifth = sync_once(&home, &base).await.unwrap();
         assert_eq!(fifth.refused.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn before_any_phone_the_home_list_puts_the_app_on_the_relay() {
+        let dir = tempfile::tempdir().unwrap();
+        let josh = AgentIdentity::from_seed("josh", [1; 32]);
+        let beastly = AgentIdentity::from_seed("beastly", [2; 32]);
+        let beastly_enc = EncryptionIdentity::from_seed("beastly", [3; 32]);
+        let list = home_list(&josh, &beastly, &beastly_enc.public_key_hex());
+        assert!(relay::key_list_holds(&list, "josh", &josh.public_key_hex()));
+        assert!(sealing_keys(&list, ROLE_PHONE).is_empty());
+
+        let state =
+            RelayState::open(&dir.path().join("relay"), "josh", &josh.public_key_hex()).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, router(state)).await.unwrap() });
+        let home = Home {
+            identity: beastly,
+            encryption: beastly_enc,
+            list: list.clone(),
+            routes: Vec::new(),
+            seen_file: dir.path().join("seen.json"),
+        };
+        // No phone yet: the run sends no asks and still pushes the list.
+        assert_eq!(sync_once(&home, &base).await.unwrap().asks, 0);
+
+        let phone_dir = dir.path().join("phone");
+        let mark = dir.path().join("app-sent.json");
+        // Nothing published yet: nothing to do.
+        assert!(!push_app(&home, &base, &phone_dir, &mark).await.unwrap());
+        std::fs::create_dir_all(&phone_dir).unwrap();
+        std::fs::write(phone_dir.join("ferry.apk"), b"apk 43").unwrap();
+        std::fs::write(phone_dir.join("version.json"), br#"{"versionCode": 43}"#).unwrap();
+        assert!(push_app(&home, &base, &phone_dir, &mark).await.unwrap());
+        // The phone reads both without a key.
+        let get = |file: &str| reqwest::get(format!("{base}/v1/app/{file}"));
+        let version = get("version.json").await.unwrap();
+        assert_eq!(version.status().as_u16(), 200);
+        assert_eq!(version.text().await.unwrap(), r#"{"versionCode": 43}"#);
+        assert_eq!(
+            get("ferryman.apk")
+                .await
+                .unwrap()
+                .bytes()
+                .await
+                .unwrap()
+                .as_ref(),
+            b"apk 43"
+        );
+        // Same build again: skipped.
+        assert!(!push_app(&home, &base, &phone_dir, &mark).await.unwrap());
+
+        // A machine that is not on the list cannot put an app there.
+        let stranger = Home {
+            identity: AgentIdentity::from_seed("grouchly", [6; 32]),
+            encryption: EncryptionIdentity::from_seed("grouchly", [7; 32]),
+            list,
+            routes: Vec::new(),
+            seen_file: dir.path().join("seen2.json"),
+        };
+        std::fs::write(phone_dir.join("version.json"), br#"{"versionCode": 44}"#).unwrap();
+        let refused = push_app(&stranger, &base, &phone_dir, &dir.path().join("m2")).await;
+        assert!(refused.is_err(), "{refused:?}");
+        assert!(!dir.path().join("m2").exists());
+        assert_eq!(
+            get("version.json").await.unwrap().text().await.unwrap(),
+            r#"{"versionCode": 43}"#
+        );
+    }
+
+    #[test]
+    fn only_the_fleet_master_starts_the_key_list_and_only_once() {
+        let dir = tempfile::tempdir().unwrap();
+        ferryman_channel::licensing::use_machine_state_dir_per_thread(dir.path().join("state"));
+        let root = ferryman_channel::ferry::Root::create(&dir.path().join("ferry")).unwrap();
+        let josh = AgentIdentity::from_seed("josh", [1; 32]);
+        std::fs::create_dir_all(root.fleet_dir()).unwrap();
+        let mut fleet = ferryman_channel::fleethome::route(&root);
+        member(&mut fleet, "josh", "operator", josh.public_key_hex());
+        ferryman_channel::master::initialize_master(&fleet, &josh, "josh").unwrap();
+        let path = root.fleet_dir().join(KEY_LIST_FILE);
+
+        // Someone else, or "josh" with another key: nothing written.
+        let eve = AgentIdentity::from_seed("eve", [9; 32]);
+        let fake = AgentIdentity::from_seed("josh", [8; 32]);
+        assert!(!write_home_list(&root, &eve).unwrap());
+        assert!(!write_home_list(&root, &fake).unwrap());
+        assert!(!path.exists());
+
+        // The master: a home-only list this machine's sync accepts.
+        assert!(write_home_list(&root, &josh).unwrap());
+        let home = home(&root).unwrap();
+        assert_eq!(home.list.keys.len(), 1);
+        assert_eq!(home.list.keys[0].role, ROLE_HOME);
+        // Never over a list in place, nor where one was used before.
+        let first = std::fs::read(&path).unwrap();
+        assert!(!write_home_list(&root, &josh).unwrap());
+        std::fs::remove_file(&path).unwrap();
+        assert!(!write_home_list(&root, &josh).unwrap());
+        assert!(!path.exists());
+        assert!(!first.is_empty());
     }
 }
