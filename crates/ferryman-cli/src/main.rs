@@ -84,6 +84,16 @@ enum RelayCommand {
         #[arg(long = "master-key")]
         master_key: String,
     },
+    /// A home machine's side: push the key list, seal the open asks to the phone, and file
+    /// the phone's answers in their channels.
+    Sync {
+        /// The relay's address.
+        #[arg(long, default_value = ferryman_server::relay_sync::DEFAULT_URL)]
+        url: String,
+        /// Keep going, one run every this many seconds; without it, run once.
+        #[arg(long)]
+        every: Option<u64>,
+    },
 }
 
 /// Carrying one human identity between the machines that person works from.
@@ -5501,6 +5511,37 @@ async fn run(cli: Cli) -> Result<()> {
             let state = ferryman_server::relay::RelayState::open(&dir, &master, &master_key)?;
             ferryman_server::relay::serve(state, listen).await?;
         }
+        Command::Relay {
+            command: RelayCommand::Sync { url, every },
+        } => loop {
+            // Gathered again each run: a project added or a phone re-admitted shows up
+            // without a restart.
+            let run = async {
+                let root = ferryman_channel::ferry::find_root()
+                    .context("no ferry root here or above")?;
+                let home = ferryman_server::relay_sync::home(&root)?;
+                ferryman_server::relay_sync::sync_once(&home, &url).await
+            };
+            match run.await {
+                Ok(report) => println!(
+                    "relay sync: {} asks sent, {} answers filed, {} already answered{}",
+                    report.asks,
+                    report.filed,
+                    report.already,
+                    if report.refused.is_empty() {
+                        String::new()
+                    } else {
+                        format!("; refused: {}", report.refused.join("; "))
+                    }
+                ),
+                Err(error) if every.is_some() => eprintln!("relay sync: {error:#}"),
+                Err(error) => return Err(error),
+            }
+            match every {
+                Some(seconds) => tokio::time::sleep(std::time::Duration::from_secs(seconds.max(10))).await,
+                None => break,
+            }
+        },
         Command::Dashboard {
             workspace,
             port,

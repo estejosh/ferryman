@@ -466,6 +466,7 @@ mod tests {
             name: identity.name().to_string(),
             public_key: identity.public_key_hex(),
             role: role.into(),
+            encryption_key: None,
         }
     }
 

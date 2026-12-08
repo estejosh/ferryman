@@ -142,7 +142,10 @@ fn question_payload(question: &Question) -> String {
     )
 }
 
-fn answer_payload(answer: &Answer) -> String {
+/// The bytes an answer is signed over: v1, or v2 when it carries `shown` (the phone signs
+/// these itself, ADR 0039).
+#[must_use]
+pub fn answer_payload(answer: &Answer) -> String {
     let head = format!(
         "{}\n{}\n{}\n{}",
         answer.question_id,
@@ -395,6 +398,31 @@ pub fn answer(
     answer.signature = signer.sign_bytes(answer_payload(&answer).as_bytes());
     crate::atomic_json(&answer_path(route, &question.id), &answer)?;
     Ok(answer)
+}
+
+/// File an answer someone else signed, as it came (the phone's, through the relay, ADR
+/// 0039). Kept only when it holds for the question as it stands now: the master's, signed
+/// by them or their `improve` delegate, for what was shown. The first answer wins; `Ok(false)`
+/// when the question already has one.
+///
+/// # Errors
+/// No such question, or the answer does not hold for it.
+pub fn accept_signed(route: &ProjectRoute, answer: &Answer) -> Result<bool> {
+    let Some(question) = read(route, &answer.question_id) else {
+        bail!("there is no question {} in {}", answer.question_id, route.project_id);
+    };
+    if answer_to(route, &question).is_some() {
+        return Ok(false);
+    }
+    if !answer_holds(route, &question, answer) {
+        bail!(
+            "the answer to {} from {} does not hold (key, delegation, or the ask changed)",
+            answer.question_id,
+            answer.signed_by
+        );
+    }
+    crate::atomic_json(&answer_path(route, &question.id), answer)?;
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -650,6 +678,21 @@ mod tests {
         assert!(answer_to(&route, &q1).is_some());
         delegation::revoke(&route.communications, "demo", &josh, "phone-josh", "lost").unwrap();
         assert!(answer_to(&route, &q1).is_none(), "a revoked delegation answers nothing");
+
+        // Through the relay: a revoked phone's answer is refused, a delegated one filed once.
+        let stray = phone_answer(&route, &phone, "q2", Some(shown_hash(&q2)));
+        fs::remove_file(answer_path(&route, "q2")).unwrap();
+        assert!(accept_signed(&route, &stray).is_err());
+        delegation::grant(&route.communications, "demo", &josh, "phone-josh", &improve, month)
+            .unwrap();
+        let mut late = phone_answer(&route, &phone, "q2", Some(shown_hash(&q2)));
+        fs::remove_file(answer_path(&route, "q2")).unwrap();
+        assert!(accept_signed(&route, &late).unwrap());
+        assert_eq!(answer_to(&route, &q2).unwrap().from(), "josh via phone-josh");
+        assert!(!accept_signed(&route, &late).unwrap(), "the first answer wins");
+        late.question_id = "q1".into();
+        fs::remove_file(answer_path(&route, "q1")).unwrap();
+        assert!(accept_signed(&route, &late).is_err(), "not moved onto another question");
     }
 
     #[test]
