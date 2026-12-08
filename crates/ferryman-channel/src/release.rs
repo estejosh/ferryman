@@ -1250,7 +1250,7 @@ mod tests {
         let mut own = approval("v0.7.0", "9ed1185");
         own.approved_by = "beastly".into();
         own.approved_at = Utc::now() + chrono::Duration::minutes(1);
-        write_approval(&route, &mut own, &fleet).unwrap();
+        write_approval(&route, &own, &fleet).unwrap();
         assert_eq!(
             may_sign(&route, &request, "9ed1185").unwrap().signed_by.as_deref(),
             Some("phone-josh")
