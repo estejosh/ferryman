@@ -6032,8 +6032,20 @@ pub async fn review_where(
             skipped_own += 1;
             continue;
         }
-        // Do not re-judge something already sitting in front of a human.
-        if task.pending_recommendation().is_some() {
+        // Do not re-judge something already sitting in front of a human. But once the
+        // project's authority is auto, this reviewer's own earlier verdict stands, as it
+        // would have had it been judged today (Josh, 8 Dec, question 262: 240 results sat
+        // judged and unsettled after projects moved from confirm to auto). Improvements
+        // keep their second key: record_verdict leaves those for the master.
+        if let Some(rec) = task.pending_recommendation() {
+            if matches!(config.review, ReviewMode::Auto) && rec.reviewer == config.agent {
+                let verdict = Verdict {
+                    accept: rec.accept,
+                    reasoning: rec.reasoning.clone(),
+                };
+                record_verdict(route, config, &identity, &task.order.id, revision, &verdict, report)?;
+                acted += 1;
+            }
             continue;
         }
         // One unreadable verdict is that result's problem, not the pass's: it stays waiting
@@ -9258,6 +9270,62 @@ mod tests {
             let task = ferryman_channel::read_task(&route, id).unwrap();
             assert!(task.reviews.is_empty(), "{id}: {:?}", task.reviews);
         }
+    }
+
+    #[tokio::test]
+    async fn under_auto_the_reviewers_own_earlier_recommendation_settles_the_result() {
+        hermetic_machine();
+        let comms = tempfile::tempdir().unwrap();
+        let (route, config) = channel_with_order_for_wisp(comms.path(), "t-seed", LIAR);
+        let boss = AgentIdentity::from_seed("boss", [9; 32]);
+        let mine = AgentIdentity::load_or_create(&config.agent, &route.attachment).unwrap();
+        for (id, by) in [("t-mine", &mine), ("t-theirs", &boss)] {
+            let mut order = order(id);
+            order.project_id = route.project_id.clone();
+            order.issued_by = "boss".into();
+            order.assigned_to = None;
+            order.requires_review = true;
+            boss.sign_order(&mut order);
+            ferryman_channel::issue_order(&route, &order).unwrap();
+            ferryman_channel::claim_order(&route, id, "boss").unwrap();
+            let mut result = ferryman_channel::TaskResult {
+                order_id: id.into(),
+                agent: "boss".into(),
+                revision: 1,
+                submitted_at: chrono::Utc::now(),
+                payload: json!({ "output": "done" }),
+                signed_by: None,
+                signature: None,
+            };
+            boss.sign_result(&mut result);
+            ferryman_channel::submit_result(&route, &result).unwrap();
+            let mut rec = Recommendation {
+                order_id: id.into(),
+                revision: 1,
+                reviewer: by.name().to_string(),
+                recommended_at: chrono::Utc::now(),
+                accept: true,
+                reasoning: "meets the order".into(),
+                signed_by: None,
+                signature: None,
+            };
+            by.sign_recommendation(&mut rec);
+            ferryman_channel::submit_recommendation(&route, &rec).unwrap();
+        }
+        // An engine whose reply is no verdict: anything settled here came from the
+        // recommendation, not from judging again.
+        let mut reviewer = config.with_engine(&judge_engine("sure, looks fine to me"));
+        reviewer.review = ReviewMode::Auto;
+        let settled = review_where(&route, &reviewer, &crate::Silent, |task| {
+            task.order.id.starts_with("t-mine") || task.order.id == "t-theirs"
+        })
+        .await
+        .unwrap();
+        assert_eq!(settled, 1);
+        let mine = ferryman_channel::read_task(&route, "t-mine").unwrap();
+        assert!(mine.reviews.iter().any(|r| r.accepted), "{:?}", mine.reviews);
+        let theirs = ferryman_channel::read_task(&route, "t-theirs").unwrap();
+        assert!(theirs.reviews.is_empty(), "another reviewer's word is not ours to settle");
     }
 
     #[tokio::test]
