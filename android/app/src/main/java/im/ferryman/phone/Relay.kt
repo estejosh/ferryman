@@ -1,0 +1,111 @@
+package im.ferryman.phone
+
+import android.content.Context
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.net.HttpURLConnection
+import java.net.URL
+import java.util.UUID
+
+/**
+ * The relay on ferryvps (ADR 0039): how the phone reads asks and sends answers while every
+ * home machine is off. Blocking: call off the main thread. Requests are signed with the
+ * poll key; the answers themselves with the answer key (see [Signer]).
+ */
+object Relay {
+    const val BASE = "https://relay.ferryman.im"
+
+    /** One ask from a home machine's sealed list. */
+    data class Ask(val project: String, val id: String, val kind: String, val text: String, val options: List<String>, val askedAt: String)
+
+    private fun request(method: String, path: String, body: ByteArray = ByteArray(0), signed: Boolean = true): Pair<Int, ByteArray> {
+        // Each signed request is taken once: a nonce keeps two identical ones apart.
+        val full = if (signed) "$path?n=${UUID.randomUUID().toString().replace("-", "")}" else path
+        val conn = (URL("$BASE$full").openConnection() as HttpURLConnection).apply {
+            connectTimeout = 15_000
+            readTimeout = 60_000
+            requestMethod = method
+        }
+        if (signed) {
+            val at = System.currentTimeMillis() / 1000
+            conn.setRequestProperty("x-ferry-by", Signer.POLL_NAME)
+            conn.setRequestProperty("x-ferry-at", at.toString())
+            conn.setRequestProperty("x-ferry-signature", Signer.sign(Seal.requestPayload(method, full, body, at), poll = true))
+        }
+        if (body.isNotEmpty()) {
+            conn.doOutput = true
+            conn.outputStream.use { it.write(body) }
+        }
+        val code = conn.responseCode
+        val bytes = (if (code in 200..299) conn.inputStream else conn.errorStream)?.use { it.readBytes() } ?: ByteArray(0)
+        return code to bytes
+    }
+
+    /** Names and times of the home machines' ask lists: enough to notice something new, no key needed. */
+    fun slots(): JSONArray {
+        val (code, body) = request("GET", "/v1/asks")
+        if (code != 200) throw Api.Refused(code, "The relay said no (code $code).")
+        return JSONArray(String(body))
+    }
+
+    /** Every open ask, from every home machine's list (the newest list wins for an ask). */
+    fun asks(xPrivate: ByteArray): List<Ask> {
+        val slots = slots()
+        val newest = mutableMapOf<String, Pair<String, Ask>>()
+        for (n in 0 until slots.length()) {
+            val name = slots.getJSONObject(n).getString("name")
+            val (code, blob) = request("GET", "/v1/asks/$name")
+            if (code != 200) continue
+            val list = try { JSONObject(String(Seal.open(JSONObject(String(blob)), xPrivate))) } catch (e: Exception) { continue }
+            val made = list.optString("made_at")
+            val arr = list.getJSONArray("asks")
+            for (i in 0 until arr.length()) {
+                val o = arr.getJSONObject(i)
+                val opts = o.getJSONArray("options")
+                val ask = Ask(o.getString("project"), o.getString("id"), o.optString("kind"), o.getString("text"),
+                    (0 until opts.length()).map { opts.getString(it) }, o.optString("asked_at"))
+                val key = "${ask.project}/${ask.id}"
+                if ((newest[key]?.first ?: "") <= made) newest[key] = made to ask
+            }
+        }
+        return newest.values.map { it.second }.sortedBy { it.askedAt }
+    }
+
+    /**
+     * Answer an ask: signed with the answer key (needs a fingerprint in the last 30
+     * seconds) over what this phone showed, sealed to the home machines, left on the relay.
+     */
+    fun answer(c: Context, ask: Ask, words: String) {
+        val shown = Seal.shownHash(ask.id, ask.text, ask.options)
+        val at = Seal.nowRfc3339()
+        val answer = JSONObject()
+            .put("question_id", ask.id)
+            .put("project_id", ask.project)
+            .put("answer", words)
+            .put("by", "josh")
+            .put("answered_at", at)
+            .put("signed_by", Signer.NAME)
+            .put("shown", shown)
+            .put("signature", Signer.sign(Seal.answerPayload(ask.id, ask.project, "josh", at, shown, words)))
+        val homes = Signer.homeKeys(c)
+        if (homes.isEmpty()) throw IllegalStateException("No home machine to send it to: make this phone a signer again.")
+        val sealed = Seal.seal(JSONObject().put("answer", answer).toString().toByteArray(), homes)
+        val (code, _) = request("POST", "/v1/answers", sealed.toString().toByteArray())
+        if (code != 201) throw Api.Refused(code, "The relay didn't take the answer (code $code). Try again.")
+    }
+
+    /** The newest app build the relay holds, or 0. Public: Android checks the APK's own signature. */
+    fun latestVersion(): Int = try {
+        val (code, body) = request("GET", "/v1/app/version.json", signed = false)
+        if (code == 200) JSONObject(String(body)).optInt("versionCode", 0) else 0
+    } catch (e: Exception) {
+        0
+    }
+
+    fun download(to: File) {
+        val conn = URL("$BASE/v1/app/ferryman.apk").openConnection() as HttpURLConnection
+        if (conn.responseCode != 200) throw RuntimeException("download: HTTP ${conn.responseCode}")
+        conn.inputStream.use { input -> to.outputStream().use { input.copyTo(it) } }
+    }
+}

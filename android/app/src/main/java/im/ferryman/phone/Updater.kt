@@ -19,14 +19,17 @@ import java.io.File
 object Updater {
     fun check(c: Context) {
         val base = Vault.base(c)
-        val latest = Api.latestVersion(base)
+        // beastly first; the relay keeps a copy for when the home machines are off (ADR 0039).
+        val fromHome = Api.latestVersion(base)
+        val fromRelay = if (fromHome > BuildConfig.VERSION_CODE) 0 else Relay.latestVersion()
+        val latest = maxOf(fromHome, fromRelay)
         if (latest <= BuildConfig.VERSION_CODE) return
         if (!c.packageManager.canRequestPackageInstalls()) {
             notify(c, "Ferry update ready", "Allow Ferry to install updates: open Ferry and tap Update.", null)
             return
         }
         val apk = File(c.cacheDir, "ferry-$latest.apk")
-        Api.download(base, apk)
+        if (fromHome >= fromRelay) Api.download(base, apk) else Relay.download(apk)
         val installer = c.packageManager.packageInstaller
         val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL).apply {
             setAppPackageName(c.packageName)

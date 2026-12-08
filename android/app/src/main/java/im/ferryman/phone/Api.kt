@@ -86,6 +86,17 @@ object Api {
         )
     }
 
+    /**
+     * Make this phone a signer (ADR 0039): the computer puts its keys on every project Josh
+     * masters, delegates to it for 30 days, and returns the relay key list it signed.
+     */
+    fun makeSigner(base: String, token: String, signerKey: String, pollKey: String, encryptionKey: String): JSONObject =
+        call(
+            "$base/api/phone/signer",
+            JSONObject().put("signer_key", signerKey).put("poll_key", pollKey).put("encryption_key", encryptionKey),
+            session(token),
+        ).getJSONObject("key_list")
+
     /** The leftover-allowance reading; null when the computer has none yet. */
     fun allowance(base: String, token: String): Allowance? = Allowance.parse(call("$base/api/allowance", null, session(token)))
 
