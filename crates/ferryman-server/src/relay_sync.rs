@@ -137,7 +137,7 @@ pub fn ask_list(machine: &str, routes: &[ProjectRoute]) -> AskList {
                 })
         })
         .collect();
-    asks.sort_by(|a, b| a.asked_at.cmp(&b.asked_at));
+    asks.sort_by_key(|a| a.asked_at);
     AskList {
         machine: machine.to_string(),
         made_at: Utc::now(),
