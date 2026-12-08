@@ -415,6 +415,8 @@ pub enum Refusal {
     /// Somebody read it and said no. A denial outranks an approval of the same commit
     /// unless the denier themselves changed their mind afterwards.
     Denied { by: String, reason: String },
+    /// Signed for the approver by another key that holds no `release` delegation from them.
+    NotDelegated(String),
 }
 
 impl std::fmt::Display for Refusal {
@@ -455,6 +457,11 @@ impl std::fmt::Display for Refusal {
                     )
                 }
             }
+            Self::NotDelegated(why) => write!(
+                f,
+                "the approval was signed for its approver by another key that may not \
+                 approve releases for them: {why}"
+            ),
             Self::Denied { by, reason } => {
                 if reason.is_empty() {
                     write!(f, "{by} read this and said no.")
@@ -564,9 +571,23 @@ pub fn may_sign(
         });
     }
     match verify_approval(&approval, &route.agents) {
-        SignatureCheck::Valid => Ok(approval),
-        other => Err(Refusal::ApprovalDoesNotVerify(other)),
+        SignatureCheck::Valid => {}
+        other => return Err(Refusal::ApprovalDoesNotVerify(other)),
     }
+    // Signed by someone other than the approver: a phone key approving for the master
+    // (ADR 0039). It counts only under an active `release` delegation from that person.
+    let signer = approval.signed_by.clone().unwrap_or_default();
+    if let crate::delegation::Authority::Refused(why) = crate::delegation::authority(
+        &route.communications,
+        &route.project_id,
+        &approval.approved_by,
+        &signer,
+        crate::delegation::RELEASE,
+        Utc::now(),
+    ) {
+        return Err(Refusal::NotDelegated(why));
+    }
+    Ok(approval)
 }
 
 #[cfg(test)]
@@ -1126,5 +1147,91 @@ mod tests {
                 .join("approval.josh.json")
                 .is_file()
         );
+    }
+
+    /// ADR 0039, Josh's question 257: the phone's own P-256 key approves a release for him,
+    /// pinned to the commit, under a `release` delegation and nothing less.
+    #[test]
+    fn a_phone_with_the_release_scope_approves_one_commit_for_the_master() {
+        use crate::delegation;
+        use p256::ecdsa::signature::Signer as _;
+        let dir = tempfile::tempdir().unwrap();
+        let (fleet, fleet_route) = signer("beastly");
+        let (josh, josh_route) = signer("josh");
+        let mut route = route(dir.path());
+        std::fs::create_dir_all(&route.communications).unwrap();
+        let phone = p256::ecdsa::SigningKey::from_slice(&[7u8; 32]).unwrap();
+        let phone_route = AgentRoute {
+            name: "phone-josh".into(),
+            role: crate::DELEGATE_ROLE.into(),
+            capabilities: Vec::new(),
+            public_key: Some(hex::encode(
+                phone.verifying_key().to_encoded_point(true).as_bytes(),
+            )),
+            encryption_key: None,
+        };
+        for agent in [&fleet_route, &josh_route, &phone_route] {
+            crate::register_agent(&route, agent).unwrap();
+        }
+        route.agents = vec![fleet_route, josh_route, phone_route];
+        crate::master::initialize_master(&route, &josh, "josh").unwrap();
+        let comms = route.communications.clone();
+        let month = Some(Utc::now() + chrono::Duration::days(30));
+        let grant = |scopes: &[&str], until| {
+            let scopes: Vec<String> = scopes.iter().map(|s| (*s).to_string()).collect();
+            delegation::grant(&comms, "ferryman", &josh, "phone-josh", &scopes, until).unwrap();
+        };
+        grant(&[delegation::RELEASE], month);
+
+        let request = request("v0.7.0", "9ed1185");
+        write_request(&route, &request, &fleet).unwrap();
+        let phone_approves = |commit: &str| {
+            let mut approval = approval("v0.7.0", commit);
+            approval.via = "phone".into();
+            approval.signed_by = Some("phone-josh".into());
+            let signature: p256::ecdsa::Signature =
+                phone.sign(approval_payload(&approval).as_bytes());
+            let signature = signature.normalize_s().unwrap_or(signature);
+            approval.signature = Some(hex::encode(signature.to_der().as_bytes()));
+            crate::atomic_json(&approval_path(&route, "phone-josh"), &approval).unwrap();
+        };
+
+        phone_approves("9ed1185");
+        let approved = may_sign(&route, &request, "9ed1185").unwrap();
+        assert_eq!(approved.signed_by.as_deref(), Some("phone-josh"));
+        // Approved for the named commit only.
+        assert!(matches!(
+            may_sign(&route, &request, "deadbee"),
+            Err(Refusal::CommitMoved { .. })
+        ));
+
+        // A delegate without `release` is refused.
+        grant(&[delegation::IMPROVE, delegation::REVIEW], month);
+        assert!(matches!(
+            may_sign(&route, &request, "9ed1185"),
+            Err(Refusal::NotDelegated(_))
+        ));
+        // Expired.
+        grant(&[delegation::RELEASE], Some(Utc::now() - chrono::Duration::minutes(1)));
+        assert!(matches!(
+            may_sign(&route, &request, "9ed1185"),
+            Err(Refusal::NotDelegated(_))
+        ));
+        // Revoked.
+        grant(&[delegation::RELEASE], month);
+        assert!(may_sign(&route, &request, "9ed1185").is_ok());
+        delegation::revoke(&comms, "ferryman", &josh, "phone-josh", "phone lost").unwrap();
+        assert!(matches!(
+            may_sign(&route, &request, "9ed1185"),
+            Err(Refusal::NotDelegated(_))
+        ));
+        // A stale request is refused whoever approved it.
+        let mut old = request.clone();
+        old.prepared_at = Utc::now() - chrono::Duration::days(30);
+        assert!(matches!(may_sign(&route, &old, "9ed1185"), Err(Refusal::Stale { .. })));
+
+        // And `release` is never given to a machine's Ed25519 key.
+        let scopes = vec![delegation::RELEASE.to_string()];
+        assert!(delegation::grant(&comms, "ferryman", &josh, "beastly", &scopes, month).is_err());
     }
 }

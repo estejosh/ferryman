@@ -1625,6 +1625,7 @@ mod tests {
             answered_at: at,
             signed_by: forger.name().to_owned(),
             signature: forger.sign_bytes(payload.as_bytes()),
+            shown: None,
         };
         crate::atomic_json(
             &route

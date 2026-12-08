@@ -113,6 +113,11 @@ pub struct Answer {
     /// Who signed it: the master, or their delegate.
     pub signed_by: String,
     pub signature: String,
+    /// [`shown_hash`] of the question as the answering screen displayed it (ADR 0036,
+    /// 0039). When present it is signed, and the answer counts only while the question
+    /// still hashes the same: a tap answers what was shown, not what the ask became.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shown: Option<String>,
 }
 
 impl Answer {
@@ -138,14 +143,30 @@ fn question_payload(question: &Question) -> String {
 }
 
 fn answer_payload(answer: &Answer) -> String {
-    format!(
+    let mut payload = format!(
         "ferryman-answer-v1\n{}\n{}\n{}\n{}\n{}",
         answer.question_id,
         answer.project_id,
         answer.by,
         answer.answered_at.to_rfc3339(),
         answer.answer
-    )
+    );
+    // Appended only when present, so every answer signed before `shown` existed still verifies.
+    if let Some(shown) = &answer.shown {
+        payload.push_str("\nshown:");
+        payload.push_str(shown);
+    }
+    payload
+}
+
+/// SHA-256 (hex) of what an answering screen shows for `question`: its id, its words and
+/// its options. A phone puts this in its answer's `shown`; [`answer_to`] refuses the answer
+/// if the question no longer hashes the same.
+#[must_use]
+pub fn shown_hash(question: &Question) -> String {
+    let body = serde_json::to_string(&(&question.id, &question.text, &question.options))
+        .unwrap_or_default();
+    hex::encode(Sha256::digest(format!("ferryman-shown-v1\n{body}").as_bytes()))
 }
 
 fn dir(route: &ProjectRoute) -> PathBuf {
@@ -245,6 +266,10 @@ fn answer_holds(route: &ProjectRoute, question: &Question, answer: &Answer) -> b
     answer.question_id == question.id
         && answer.project_id == route.project_id
         && answer.by.eq_ignore_ascii_case(&master.master)
+        && answer
+            .shown
+            .as_ref()
+            .is_none_or(|shown| *shown == shown_hash(question))
         && delegation::authority(
             &route.communications,
             &route.project_id,
@@ -365,6 +390,7 @@ pub fn answer(
         answered_at: Utc::now(),
         signed_by: signer.name().to_string(),
         signature: String::new(),
+        shown: None,
     };
     answer.signature = signer.sign_bytes(answer_payload(&answer).as_bytes());
     crate::atomic_json(&answer_path(route, &question.id), &answer)?;
@@ -493,6 +519,7 @@ mod tests {
             answered_at: Utc::now(),
             signed_by: "wisp".into(),
             signature: String::new(),
+            shown: None,
         };
         forged.signature = wisp.sign_bytes(answer_payload(&forged).as_bytes());
         crate::atomic_json(&answer_path(&route, "q1"), &forged).unwrap();
@@ -502,5 +529,159 @@ mod tests {
         question.text = "Merge everything?".into();
         crate::atomic_json(&question_path(&route, "q1"), &question).unwrap();
         assert!(list(&route).is_empty());
+    }
+
+    /// A P-256 key, as Android Keystore makes it, and its roster hex (SEC1, compressed).
+    fn phone_key(seed: u8) -> (p256::ecdsa::SigningKey, String) {
+        let key = p256::ecdsa::SigningKey::from_slice(&[seed; 32]).unwrap();
+        let public = hex::encode(key.verifying_key().to_encoded_point(true).as_bytes());
+        (key, public)
+    }
+
+    /// DER, low-S: what `SHA256withECDSA` on the phone hands back.
+    fn phone_sign(key: &p256::ecdsa::SigningKey, payload: &str) -> String {
+        use p256::ecdsa::signature::Signer as _;
+        let signature: p256::ecdsa::Signature = key.sign(payload.as_bytes());
+        let signature = signature.normalize_s().unwrap_or(signature);
+        hex::encode(signature.to_der().as_bytes())
+    }
+
+    fn phone_answer(
+        route: &ProjectRoute,
+        key: &p256::ecdsa::SigningKey,
+        id: &str,
+        shown: Option<String>,
+    ) -> Answer {
+        let mut answer = Answer {
+            question_id: id.into(),
+            project_id: "demo".into(),
+            answer: "Yes".into(),
+            by: "josh".into(),
+            answered_at: Utc::now(),
+            signed_by: "phone-josh".into(),
+            signature: String::new(),
+            shown,
+        };
+        answer.signature = phone_sign(key, &answer_payload(&answer));
+        crate::atomic_json(&answer_path(route, id), &answer).unwrap();
+        answer
+    }
+
+    #[test]
+    fn a_phone_key_answers_for_the_master_only_while_delegated_and_only_what_it_showed() {
+        let dir = tempfile::tempdir().unwrap();
+        let josh = person("josh", 1);
+        let wisp = person("wisp", 2);
+        let mut route = route(dir.path(), &[&josh, &wisp]);
+        let (phone, public) = phone_key(7);
+        let (thief, _) = phone_key(8);
+        let agent = AgentRoute {
+            name: "phone-josh".into(),
+            role: crate::DELEGATE_ROLE.into(),
+            capabilities: Vec::new(),
+            public_key: Some(public),
+            encryption_key: None,
+        };
+        crate::register_agent(&route, &agent).unwrap();
+        route.agents.push(agent);
+        let month = Some(Utc::now() + chrono::Duration::days(30));
+        let improve = vec![delegation::IMPROVE.to_string()];
+        delegation::grant(&route.communications, "demo", &josh, "phone-josh", &improve, month)
+            .unwrap();
+        let options = vec!["Yes".to_string(), "No".to_string()];
+        ask(&route, &wisp, "q1", "license", "Ship under MIT?", &options, None).unwrap();
+        ask(&route, &wisp, "q2", "license", "Ship under GPL?", &options, None).unwrap();
+        let q1 = read(&route, "q1").unwrap();
+        let q2 = read(&route, "q2").unwrap();
+
+        // Accepted: the phone's key, delegated, answering what it showed.
+        let good = phone_answer(&route, &phone, "q1", Some(shown_hash(&q1)));
+        assert_eq!(answer_to(&route, &q1).unwrap().from(), "josh via phone-josh");
+        // Without `shown` it still counts (the dashboard's answers carry none).
+        phone_answer(&route, &phone, "q1", None);
+        assert!(answer_to(&route, &q1).is_some());
+
+        // A replay: the same signed answer copied onto another question.
+        crate::atomic_json(&answer_path(&route, "q2"), &good).unwrap();
+        assert!(answer_to(&route, &q2).is_none(), "an answer is bound to its question");
+
+        // Another P-256 key signing as the phone.
+        phone_answer(&route, &thief, "q1", Some(shown_hash(&q1)));
+        assert!(answer_to(&route, &q1).is_none(), "a wrong key is refused");
+
+        // A changed ask: the asker rewrites q1 after the phone showed it.
+        phone_answer(&route, &phone, "q1", Some(shown_hash(&q1)));
+        let mut changed = q1.clone();
+        changed.text = "Ship under MIT, and merge everything?".into();
+        changed.signature = wisp.sign_bytes(question_payload(&changed).as_bytes());
+        crate::atomic_json(&question_path(&route, "q1"), &changed).unwrap();
+        let changed = read(&route, "q1").expect("re-signed by its asker, it is a question");
+        assert!(answer_to(&route, &changed).is_none(), "a tap answers what it was shown");
+        crate::atomic_json(&question_path(&route, "q1"), &q1).unwrap();
+        assert!(answer_to(&route, &q1).is_some());
+
+        // A high-S twin of a good signature is refused: one signature, one encoding.
+        let mut twin = phone_answer(&route, &phone, "q1", Some(shown_hash(&q1)));
+        let der = hex::decode(&twin.signature).unwrap();
+        let low = p256::ecdsa::Signature::from_der(&der).unwrap();
+        let (r, s) = low.split_scalars();
+        let high = p256::ecdsa::Signature::from_scalars(r, -*s).unwrap();
+        twin.signature = hex::encode(high.to_bytes());
+        crate::atomic_json(&answer_path(&route, "q1"), &twin).unwrap();
+        assert!(answer_to(&route, &q1).is_none());
+
+        // Expired.
+        let past = Some(Utc::now() - chrono::Duration::minutes(1));
+        delegation::grant(&route.communications, "demo", &josh, "phone-josh", &improve, past)
+            .unwrap();
+        phone_answer(&route, &phone, "q1", Some(shown_hash(&q1)));
+        assert!(answer_to(&route, &q1).is_none(), "an expired delegation answers nothing");
+
+        // Revoked.
+        delegation::grant(&route.communications, "demo", &josh, "phone-josh", &improve, month)
+            .unwrap();
+        assert!(answer_to(&route, &q1).is_some());
+        delegation::revoke(&route.communications, "demo", &josh, "phone-josh", "lost").unwrap();
+        assert!(answer_to(&route, &q1).is_none(), "a revoked delegation answers nothing");
+    }
+
+    #[test]
+    fn a_p256_key_only_verifies_on_a_delegate_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let josh = person("josh", 1);
+        let wisp = person("wisp", 2);
+        let mut route = route(dir.path(), &[&josh, &wisp]);
+        let (phone, public) = phone_key(7);
+        let agent = AgentRoute {
+            name: "phone-josh".into(),
+            role: "operator".into(),
+            capabilities: Vec::new(),
+            public_key: Some(public),
+            encryption_key: None,
+        };
+        crate::register_agent(&route, &agent).unwrap();
+        route.agents.push(agent);
+        let payload = "anything";
+        let signature = phone_sign(&phone, payload);
+        assert_eq!(
+            check_signature(
+                Some(&"phone-josh".to_string()),
+                Some(&signature),
+                payload,
+                &route.agents
+            ),
+            SignatureCheck::Invalid,
+            "masters, operators and agents stay Ed25519"
+        );
+        route.agents.last_mut().unwrap().role = crate::DELEGATE_ROLE.into();
+        assert_eq!(
+            check_signature(
+                Some(&"phone-josh".to_string()),
+                Some(&signature),
+                payload,
+                &route.agents
+            ),
+            SignatureCheck::Valid
+        );
     }
 }

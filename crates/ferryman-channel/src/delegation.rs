@@ -54,8 +54,11 @@ pub const IMPROVE: &str = "improve";
 /// dependency versions (see [`crate::gate::minor_approval`]). Anything else still needs the
 /// master.
 pub const IMPROVE_MINOR: &str = "improve:minor";
+/// Approve a release of one exact commit (ADR 0018), for the master. Granted only to a
+/// phone-held P-256 key (ADR 0039, Josh's question 257): [`grant`] refuses it to any other.
+pub const RELEASE: &str = "release";
 /// Every scope there is. Nothing outside this list can be delegated.
-pub const SCOPES: &[&str] = &[ORDERS, REVIEW, IMPROVE, IMPROVE_MINOR];
+pub const SCOPES: &[&str] = &[ORDERS, REVIEW, IMPROVE, IMPROVE_MINOR, RELEASE];
 
 const DIR: &str = "delegations";
 
@@ -231,6 +234,11 @@ pub fn grant(
              publishes one, then delegate"
         );
     };
+    // A release is approved only from the phone's own Keystore key (P-256, a 33 or 65 byte
+    // SEC1 point); an always-on bridge holding an Ed25519 file key never gets it.
+    if wanted.iter().any(|scope| scope == RELEASE) && delegate_key.len() == 64 {
+        bail!("'{RELEASE}' is only for a phone's own key; {delegate} holds a machine key");
+    }
     let mut delegation = Delegation {
         id: uuid::Uuid::new_v4().simple().to_string()[..16].to_string(),
         project_id: project_id.to_string(),
