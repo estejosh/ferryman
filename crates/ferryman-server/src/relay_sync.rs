@@ -270,7 +270,8 @@ pub async fn sync_once(home: &Home, base: &str) -> Result<Report> {
     let fresh = items
         .into_iter()
         .filter(|item| ferryman_channel::is_safe_component(&item.name) && !seen.contains_key(&item.name))
-        .take(MAX_PER_RUN);
+        .take(MAX_PER_RUN)
+        .collect::<Vec<_>>();
     for item in fresh {
         // One blob that fails to arrive does not stop the rest; it is tried next run.
         let Ok((200, blob)) = client
