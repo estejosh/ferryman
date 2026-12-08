@@ -286,20 +286,41 @@ pub fn use_machine_state_dir_per_thread(base: PathBuf) {
 /// until grouchly's quota stopped every test (5 Dec). So the next run removes the ones older
 /// than any test run lasts.
 fn sweep_old_test_machines(tmp: &Path) {
-    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(6 * 3600);
+    // 8 Dec: 6 hours was too long on grouchly, where self-heal runs the suite several times an
+    // hour at about 2 GB a run, and a 31 GB tmpfs filled between sweeps. Now a machine whose
+    // test process has exited goes at once (Linux can tell), and any other after an hour.
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
     for entry in std::fs::read_dir(tmp).into_iter().flatten().flatten() {
-        let stale = entry
-            .file_name()
-            .to_string_lossy()
-            .starts_with("ferryman-test-machine-")
-            && entry
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(rest) = name.strip_prefix("ferryman-test-machine-") else {
+            continue;
+        };
+        // ferryman-test-machine-{pid}, -{crate}-{pid} or -{crate}-{pid}-{thread}: the first number.
+        let pid = rest.split('-').find_map(|part| part.parse::<u32>().ok());
+        let aged = || {
+            entry
                 .metadata()
                 .and_then(|m| m.modified())
-                .is_ok_and(|at| at < old);
+                .is_ok_and(|at| at < old)
+        };
+        let stale = match (pid, process_alive(0)) {
+            // Linux knows: a live process keeps its machine however long its suite runs.
+            (Some(pid), Some(_)) => pid != std::process::id() && process_alive(pid) == Some(false),
+            _ => aged(),
+        };
         if stale {
             let _ = std::fs::remove_dir_all(entry.path());
         }
     }
+}
+
+/// Whether process `pid` is running, where the system can say cheaply (Linux, through
+/// /proc); `None` elsewhere, and then the age rule alone applies. Pid 0 asks only whether
+/// it can tell.
+fn process_alive(pid: u32) -> Option<bool> {
+    let proc = Path::new("/proc");
+    (cfg!(target_os = "linux") && proc.join("self").exists())
+        .then(|| pid == 0 || proc.join(pid.to_string()).exists())
 }
 
 /// The per-user directory that holds what belongs to this *machine* rather than to any
@@ -797,6 +818,23 @@ mod tests {
             registered_at: Utc::now(),
             ferry_version: None,
         }
+    }
+
+    #[test]
+    fn the_sweep_takes_machines_of_exited_test_runs_and_keeps_live_ones() {
+        let tmp = tempfile::tempdir().unwrap();
+        let me = std::process::id();
+        // No pid is this large, so this run has certainly exited.
+        let dead = tmp.path().join("ferryman-test-machine-ferryman_ops-4294967294-ThreadId(3)");
+        let live = tmp.path().join(format!("ferryman-test-machine-{me}"));
+        let other = tmp.path().join("someone-elses-4294967294");
+        for dir in [&dead, &live, &other] {
+            std::fs::create_dir_all(dir.join("keys")).unwrap();
+        }
+        sweep_old_test_machines(tmp.path());
+        assert!(live.exists() && other.exists());
+        // Only Linux can tell a process has exited; elsewhere the hour rule keeps it for now.
+        assert_eq!(dead.exists(), process_alive(0).is_none());
     }
 
     #[test]
