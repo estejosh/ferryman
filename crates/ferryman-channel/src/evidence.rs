@@ -922,16 +922,22 @@ pub fn claimed_hashes(answer: &str) -> Vec<String> {
     found
 }
 
-/// Look up every commit hash the answer names in the workspace at `dir`.
-pub fn check_claimed_commits(evidence: &mut Evidence, dir: &Path, answer: &str) {
+/// Look up every commit hash the answer names: in the workspace at `dir`, or in another
+/// repository the order or the answer names by its path. A request about another
+/// project's repo is often filed in a different channel, so the work and its commits are
+/// in that repo, not the workspace (7 Dec: real snifrig, bullship and twerp commits were
+/// sent back as invented). A hash the order itself quotes is the order's, not a claim.
+pub fn check_claimed_commits(evidence: &mut Evidence, dir: &Path, answer: &str, order: &str) {
     if !evidence.git {
         return;
     }
-    evidence.claimed_commits = claimed_hashes(answer)
-        .into_iter()
-        .map(|hash| ClaimedCommit {
-            exists: git(
-                dir,
+    let quoted = claimed_hashes(&format!("commit {order}"));
+    let mut repos = vec![dir.to_path_buf()];
+    repos.extend(named_repos(&format!("{order}\n{answer}")));
+    let has = |hash: &str| {
+        repos.iter().any(|repo| {
+            git(
+                repo,
                 &[
                     "cat-file",
                     "-e",
@@ -939,10 +945,74 @@ pub fn check_claimed_commits(evidence: &mut Evidence, dir: &Path, answer: &str) 
                     &format!("{hash}^{{commit}}"),
                 ],
             )
-            .is_some(),
+            .is_some()
+        })
+    };
+    let mut claimed: Vec<ClaimedCommit> = claimed_hashes(answer)
+        .into_iter()
+        .filter(|hash| {
+            !quoted
+                .iter()
+                .any(|q| q.starts_with(hash.as_str()) || hash.starts_with(q.as_str()))
+        })
+        .map(|hash| ClaimedCommit {
+            exists: has(&hash),
             hash,
         })
         .collect();
+    // A commit pushed from elsewhere (another worktree, another machine) is on the remote,
+    // not yet here: fetch once before calling any hash invented (7 Dec: bbab165 on main).
+    if claimed.iter().any(|c| !c.exists) && fetch_quietly(dir) {
+        for commit in claimed.iter_mut().filter(|c| !c.exists) {
+            commit.exists = has(&commit.hash);
+        }
+    }
+    evidence.claimed_commits = claimed;
+}
+
+/// `git fetch --all` with no prompt and a short connect timeout; false when it fails.
+fn fetch_quietly(dir: &Path) -> bool {
+    crate::proc::command("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["fetch", "-q", "--all"])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env(
+            "GIT_SSH_COMMAND",
+            "ssh -o BatchMode=yes -o ConnectTimeout=15",
+        )
+        .stdin(Stdio::null())
+        .output()
+        .is_ok_and(|out| out.status.success())
+}
+
+/// Git repositories that `text` names by an absolute path (`X:\ferry\...` or `/mnt/...`):
+/// the nearest folder at or above each path that has a `.git`. At most five.
+fn named_repos(text: &str) -> Vec<std::path::PathBuf> {
+    let mut found: Vec<std::path::PathBuf> = Vec::new();
+    for token in text.split(|c: char| c.is_whitespace() || "`'\"()[]<>,;".contains(c)) {
+        let token = token.trim_end_matches(['.', ':']);
+        let windows = token.len() > 3
+            && token.as_bytes()[1] == b':'
+            && (token.as_bytes()[2] == b'\\' || token.as_bytes()[2] == b'/');
+        if !(windows || token.starts_with('/')) || token.len() < 4 {
+            continue;
+        }
+        let mut path = Some(Path::new(token));
+        while let Some(at) = path {
+            if at.join(".git").exists() {
+                if !found.iter().any(|seen| seen == at) {
+                    found.push(at.to_path_buf());
+                }
+                break;
+            }
+            path = at.parent();
+        }
+        if found.len() >= 5 {
+            break;
+        }
+    }
+    found
 }
 
 /// The last JSON object in `text` that has `key`.
@@ -1603,7 +1673,7 @@ mod tests {
         let before = before(dir.path());
         let mut evidence = after(dir.path(), before.as_ref());
         let invented = "Fixed it in commit 4f2a9c1e, see also 0deadbee7";
-        check_claimed_commits(&mut evidence, dir.path(), invented);
+        check_claimed_commits(&mut evidence, dir.path(), invented, "x");
         assert_eq!(evidence.claimed_commits.len(), 2);
         judge(&mut evidence, &json!({ "task": "x" }), invented);
         assert_eq!(evidence.status, Status::Refuted);
@@ -1614,7 +1684,7 @@ mod tests {
         );
 
         let honest = format!("The history already has it: commit {real}");
-        check_claimed_commits(&mut evidence, dir.path(), &honest);
+        check_claimed_commits(&mut evidence, dir.path(), &honest, "x");
         judge(&mut evidence, &json!({ "task": "x" }), &honest);
         assert_eq!(evidence.status, Status::Verified, "{:?}", evidence.reasons);
         assert!(
@@ -1622,6 +1692,41 @@ mod tests {
             "words made of hex letters are not hashes"
         );
         assert!(claimed_hashes("abc1234 with no mention").is_empty());
+    }
+
+    #[test]
+    fn a_commit_in_another_named_repo_or_quoted_by_the_order_is_not_invented() {
+        let work = repo();
+        let other = repo();
+        let theirs = git(other.path(), &["rev-parse", "HEAD"]).unwrap();
+        let before = before(work.path());
+        let mut evidence = after(work.path(), before.as_ref());
+        let order = format!("Land the change in {} and push", other.path().display());
+        let answer = format!("Merged, main is now commit {theirs}");
+        check_claimed_commits(&mut evidence, work.path(), &answer, &order);
+        assert!(
+            evidence.claimed_commits.iter().all(|c| c.exists),
+            "{:?}",
+            evidence.claimed_commits
+        );
+
+        let quoted = "Check the CI run for main commit 4f2a9c1e";
+        check_claimed_commits(
+            &mut evidence,
+            work.path(),
+            "CI is green for commit 4f2a9c1e",
+            quoted,
+        );
+        assert!(
+            evidence.claimed_commits.is_empty(),
+            "a hash the order quotes is not a claim"
+        );
+
+        check_claimed_commits(&mut evidence, work.path(), "Fixed in commit 4f2a9c1e", "x");
+        assert!(
+            !evidence.claimed_commits[0].exists,
+            "a hash found nowhere is still invented"
+        );
     }
 
     /// The real result that started this: ichabod on grouchly, 12 seconds after the
