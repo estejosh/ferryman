@@ -382,7 +382,10 @@ fn home_list(master: &AgentIdentity, machine: &AgentIdentity, machine_enc: &str)
 
 /// The relay's names for the app files in `<fleet>/phone`, in upload order: the APK before
 /// the `version.json` that points the phone at it.
-const APP_UPLOADS: &[(&str, &str)] = &[("ferry.apk", "ferryman.apk"), ("version.json", "version.json")];
+const APP_UPLOADS: &[(&str, &str)] = &[
+    ("ferry.apk", "ferryman.apk"),
+    ("version.json", "version.json"),
+];
 
 /// Put the newest phone build (`dir`: `<fleet>/phone`) on the relay, so the app updates
 /// itself with the home machines off. Skipped while `version.json` matches what `mark`
@@ -411,7 +414,9 @@ pub async fn push_app(home: &Home, base: &str, dir: &Path, mark: &Path) -> Resul
         } else {
             std::fs::read(dir.join(local)).with_context(|| format!("read {local}"))?
         };
-        let (status, _) = client.send("PUT", &format!("/v1/app/{remote}"), body).await?;
+        let (status, _) = client
+            .send("PUT", &format!("/v1/app/{remote}"), body)
+            .await?;
         if status != 204 {
             bail!("the relay refused {remote} ({status})");
         }
@@ -743,7 +748,16 @@ mod tests {
         let version = get("version.json").await.unwrap();
         assert_eq!(version.status().as_u16(), 200);
         assert_eq!(version.text().await.unwrap(), r#"{"versionCode": 43}"#);
-        assert_eq!(get("ferryman.apk").await.unwrap().bytes().await.unwrap().as_ref(), b"apk 43");
+        assert_eq!(
+            get("ferryman.apk")
+                .await
+                .unwrap()
+                .bytes()
+                .await
+                .unwrap()
+                .as_ref(),
+            b"apk 43"
+        );
         // Same build again: skipped.
         assert!(!push_app(&home, &base, &phone_dir, &mark).await.unwrap());
 
@@ -759,6 +773,9 @@ mod tests {
         let refused = push_app(&stranger, &base, &phone_dir, &dir.path().join("m2")).await;
         assert!(refused.is_err(), "{refused:?}");
         assert!(!dir.path().join("m2").exists());
-        assert_eq!(get("version.json").await.unwrap().text().await.unwrap(), r#"{"versionCode": 43}"#);
+        assert_eq!(
+            get("version.json").await.unwrap().text().await.unwrap(),
+            r#"{"versionCode": 43}"#
+        );
     }
 }

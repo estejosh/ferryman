@@ -5519,7 +5519,9 @@ async fn run(cli: Cli) -> Result<()> {
             let run = async {
                 let root =
                     ferryman_channel::ferry::find_root().context("no ferry root here or above")?;
-                let list = root.fleet_dir().join(ferryman_server::relay_sync::KEY_LIST_FILE);
+                let list = root
+                    .fleet_dir()
+                    .join(ferryman_server::relay_sync::KEY_LIST_FILE);
                 if !list.exists() {
                     // No phone yet: the master's machine starts the relay with itself alone,
                     // so the app's updates go up before the phone is set up.
