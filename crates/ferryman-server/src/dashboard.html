@@ -1047,7 +1047,8 @@ pages.home = async () => {
   const counts = tasks.reduce((acc, t) => {
     acc[stateOf(t).word] = (acc[stateOf(t).word] || 0) + 1; return acc;
   }, {});
-  const unverified = tasks.filter((t) => sigBad(t.sig)).length;
+  // Live records only: one that was killed or finished no longer asks anything of anyone.
+  const unverified = tasks.filter((t) => sigBad(t.sig) && !["Killed", "Done", "Accepted", "Refuted"].includes(stateOf(t).word)).length;
   const working = (counts.Claimed || 0);
   const waiting = (counts.AwaitingReview || 0) + (counts.ChangesRequested || 0);
   const open = (counts.Open || 0) + (counts.Offered || 0);
