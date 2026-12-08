@@ -181,7 +181,8 @@ object Why {
     @Volatile var detail: String = ""
 
     fun of(e: Throwable): String {
-        detail = "${e.javaClass.simpleName}: ${e.message ?: ""}".trim()
+        detail = ("${e.javaClass.simpleName}: ${e.message ?: ""}".trim() +
+            Api.lastAddress.let { if (it.isEmpty()) "" else " (address $it)" })
         return when (e) {
             is java.net.UnknownHostException -> "This phone can't find your computer's address. Open Tailscale and check it says Connected."
             is javax.net.ssl.SSLException, is java.security.cert.CertificateException ->
