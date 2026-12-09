@@ -6023,6 +6023,11 @@ pub async fn review_where(
         if !wanted(&task) {
             continue;
         }
+        // A password reset or account admin is never sent back by a machine: it ran once
+        // and waits for the master (Josh, 9 Dec 2026).
+        if ferryman_channel::work::is_account_admin(&task.order) {
+            continue;
+        }
         if background.is_err() && crate::improve::is_improvement(&task) {
             left_for_policy += 1;
             continue;

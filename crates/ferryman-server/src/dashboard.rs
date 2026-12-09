@@ -2526,13 +2526,19 @@ async fn answer_question(
             "that question is already answered".to_string(),
         ));
     }
-    let recorded =
+    // A contract is not answered, it is decided: Lock freezes it (the adversary still has
+    // its say) and Reject declines it, signed by the master; the answer follows from that.
+    let recorded = if question.kind == ferryman_channel::questions::CONTRACT {
+        decide_contract(&route, &question, answer, &current)?
+    } else {
         ferryman_channel::questions::answer(&route, &id, answer, current.name(), &current)
-            .map_err(|error| (StatusCode::FORBIDDEN, format!("{error:#}")))?;
-    // An engine-policy question's buttons do what they say, as they do in Telegram:
-    // accept the recommended policy or block the engine, signed by the master.
-    if question.kind == ferryman_channel::questions::POLICY {
-        apply_policy_answer(&route, &current, &recorded.answer);
+            .map_err(|error| (StatusCode::FORBIDDEN, format!("{error:#}")))?
+    };
+    // An engine-policy card's buttons do exactly what the card says, signed by the master.
+    if question.kind == ferryman_channel::questions::POLICY
+        || question.kind == ferryman_channel::questions::POLICY_CHANGE
+    {
+        apply_policy_answer(&route, &current, &question, &recorded.answer);
     }
     // Approving a head agent is the master naming them: signed words the agent claims on.
     if recorded.answer == "Approve"
@@ -2547,8 +2553,10 @@ async fn answer_question(
         .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, format!("{error:#}")))?;
     }
     // Approving a seat is the master's Member grant, signed here so no terminal is needed.
+    // A name that is not a seat (an app that asked to join) is a Member by the answer itself.
     if recorded.answer == "Approve"
         && let Some(alias) = ferryman_channel::questions::seat_candidate(&question)
+        && ferryman_channel::seat::is_seat(&route, alias)
     {
         ferryman_channel::seat::approve(&route, &current, alias)
             .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, format!("{error:#}")))?;
@@ -2698,15 +2706,68 @@ fn answer_release(
 
 /// Carry out the master's answer to an engine-policy question: the policy in force,
 /// changed as the answer says, signed by the master. `true` when it changed anything.
+/// Lock or reject the contract a question is about, as the master; the question's answer is
+/// the result. The same act Telegram and the contract page take, so the adversary's say
+/// holds on every surface.
+fn decide_contract(
+    route: &ProjectRoute,
+    question: &ferryman_channel::questions::Question,
+    choice: &str,
+    master: &ferryman_channel::AgentIdentity,
+) -> Result<ferryman_channel::questions::Answer, DashboardError> {
+    use ferryman_channel::interface;
+    let refused = |error: anyhow::Error| (StatusCode::CONFLICT, format!("{error:#}"));
+    let Some(contract) = interface::contract_for_question(route, &question.id) else {
+        return Err((
+            StatusCode::NOT_FOUND,
+            "that contract is gone, or no longer verifies".to_string(),
+        ));
+    };
+    if choice.eq_ignore_ascii_case(interface::LOCK) {
+        let looked = interface::digest(&route.project_id, &contract);
+        interface::lock(
+            route,
+            &contract.name,
+            &contract.version,
+            &looked,
+            master.name(),
+            master,
+        )
+        .map_err(refused)?;
+    } else {
+        interface::reject(
+            route,
+            &contract.name,
+            &contract.version,
+            master.name(),
+            master,
+        )
+        .map_err(refused)?;
+    }
+    ferryman_channel::questions::answer_to(route, question).ok_or((
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "the decision was recorded but its answer does not verify".to_string(),
+    ))
+}
+
 fn apply_policy_answer(
     route: &ProjectRoute,
     master: &ferryman_channel::AgentIdentity,
+    question: &ferryman_channel::questions::Question,
     answer: &str,
 ) -> bool {
     use ferryman_channel::policy;
     let (in_force, _) = policy::effective(&route.communications, &route.project_id);
-    let recommended = policy::recommend_for(route, chrono::Utc::now()).policy;
-    let Some(changed) = policy::answer_changes(answer, &in_force, &recommended) else {
+    // The exact change the card spelled out, when it did; an older card's buttons as before.
+    let changed = match policy::change_for(route, question, answer) {
+        Some(change) => Some(change.apply(&in_force)),
+        None if question.kind == ferryman_channel::questions::POLICY => {
+            let recommended = policy::recommend_for(route, chrono::Utc::now()).policy;
+            policy::answer_changes(answer, &in_force, &recommended)
+        }
+        None => None,
+    };
+    let Some(changed) = changed else {
         return false;
     };
     let done = policy::set_policy(
@@ -2754,7 +2815,7 @@ fn catch_up_policy_answers(state: &DashboardState, master: &ferryman_channel::Ag
                 // policy, even if the question was re-signed as a policy one afterwards.
                 && answer.signed_by.eq_ignore_ascii_case(master.name())
             {
-                apply_policy_answer(&route, master, &answer.answer);
+                apply_policy_answer(&route, master, &question, &answer.answer);
             }
         }
     }

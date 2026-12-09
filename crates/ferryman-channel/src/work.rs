@@ -962,6 +962,20 @@ pub fn attachments(payload: &Value) -> Vec<Attachment> {
     out
 }
 
+/// Whether an order is a password reset or other account admin (Josh, 9 Dec 2026). Such an
+/// order runs at most once: once any result exists it is never sent back by an automatic
+/// review, never claimed again and never retried. It waits for the master.
+#[must_use]
+pub fn is_account_admin(order: &Order) -> bool {
+    let text = task_text(order).to_ascii_lowercase();
+    ["change-password", "must-change-password", "account admin"]
+        .iter()
+        .any(|word| text.contains(word))
+        || text
+            .find("reset")
+            .is_some_and(|at| text[at..].contains("password"))
+}
+
 /// The task text of an order: its `task` string, else the payload itself, clipped.
 #[must_use]
 pub fn task_text(order: &Order) -> String {

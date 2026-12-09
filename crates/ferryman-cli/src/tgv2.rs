@@ -290,10 +290,11 @@ pub struct Bridge {
     charon_status: Option<Value>,
 }
 
-/// Questions only the master's own key can answer: an answer from the bridge would be
-/// recorded and then do nothing, and the dashboard would no longer offer it.
+/// Questions whose answer must carry an effect by itself, which only the master's own key
+/// (dashboard) or their phone can give: an answer from the bridge would be recorded and then
+/// do nothing, and neither would offer it again.
 fn master_key_only(kind: &str) -> bool {
-    kind == questions::SEAT || kind == questions::DELEGATE_REVIEW
+    kind == questions::SEAT || kind == questions::DELEGATE_REVIEW || kind == questions::HEAD
 }
 
 /// ": <url>" when `FERRYMAN_DASHBOARD_URL` says where the master's dashboard is.
@@ -1790,7 +1791,10 @@ impl Bridge {
             return vec![toast(callback_id, "That question is gone")];
         };
         if master_key_only(&asked.kind) {
-            return vec![toast(callback_id, "Approve this one on the dashboard")];
+            return vec![toast(
+                callback_id,
+                "Approve this one on the phone app or the dashboard",
+            )];
         }
         let Some(option) = option else {
             return vec![
@@ -1837,17 +1841,21 @@ impl Bridge {
             Ok(answer) => {
                 // An engine-policy question's buttons do what they say: accept the
                 // recommended policy, or block the engine - signed for the master.
-                let changed = if asked.kind == questions::POLICY {
-                    match self.change_policy(project, |current, recommended| {
-                        policy::answer_changes(&choice, &current, &recommended)
-                    }) {
-                        Ok(true) => " The engine policy is changed.".to_string(),
-                        Ok(false) => String::new(),
-                        Err(why) => format!(" The policy was not changed: {why}"),
-                    }
-                } else {
-                    String::new()
-                };
+                let changed =
+                    if asked.kind == questions::POLICY || asked.kind == questions::POLICY_CHANGE {
+                        // The exact change the card spelled out, when it did.
+                        let exact = policy::change_for(&route, &asked, &choice);
+                        match self.change_policy(project, |current, recommended| match &exact {
+                            Some(change) => Some(change.apply(&current)),
+                            None => policy::answer_changes(&choice, &current, &recommended),
+                        }) {
+                            Ok(true) => " The engine policy is changed.".to_string(),
+                            Ok(false) => String::new(),
+                            Err(why) => format!(" The policy was not changed: {why}"),
+                        }
+                    } else {
+                        String::new()
+                    };
                 let text = format!(
                     "{}\n\nAnswered \"{}\" - {}.{changed}",
                     excerpt(&asked.text, 1500),
@@ -2243,7 +2251,7 @@ impl Bridge {
                     actions.push(send(
                         home,
                         format!(
-                            "{project} - waiting for your Approve on the dashboard{}
+                            "{project} - waiting for your Approve in the phone app or on the dashboard{}
 
 {}",
                             dashboard_link(),

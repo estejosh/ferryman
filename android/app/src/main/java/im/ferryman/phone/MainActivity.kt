@@ -573,19 +573,16 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    /** Approving asks for the fingerprint every time; other answers don't. Then hold for Undo. */
+    /** Every answer asks for the fingerprint, every time, naming the exact answer and card
+     *  (ADR 0039, 9 Dec 2026): every kind of question is signed here, so none rides on an
+     *  earlier touch. Then hold for Undo. */
     private fun answer(item: Item, answer: String) {
         val go = {
             if (held != null) { main.removeCallbacks(send); send.run() }
             held = item to answer
             main.postDelayed(send, UNDO_MS)
         }
-        // A fingerprint from the last 30 seconds (opening the app) counts: one touch, not two.
-        if (isApprove(answer) && System.currentTimeMillis() - lastFingerprint > 30_000) {
-            fingerprint("Approve for ${item.who}?", item.risk?.let { "${it.label}: ${item.title}" } ?: item.title, null) { go() }
-        } else {
-            go()
-        }
+        fingerprint("$answer for ${item.who}?", item.risk?.let { "${it.label}: ${item.title}" } ?: item.title, null) { go() }
     }
 
     private fun undo() {
@@ -644,9 +641,10 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }
-        // The answer key needs a fingerprint from the last 30 seconds.
+        // answer() took this card's own fingerprint moments ago; the answer key needs one from
+        // the last 30 seconds, so only a slow Undo window asks again.
         if (System.currentTimeMillis() - lastFingerprint > 25_000) {
-            fingerprint("Answer for ${item.who}?", item.title, null) { send() }
+            fingerprint("$answer for ${item.who}?", item.title, null) { send() }
         } else {
             send()
         }

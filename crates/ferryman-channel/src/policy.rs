@@ -3178,14 +3178,16 @@ pub fn effective(channel: &Path, project_id: &str) -> (Policy, Option<PolicySett
     let terms = adversary_setting(channel, project_id)
         .map(|adversary| adversary.terms)
         .unwrap_or_default();
-    (
-        setting
-            .as_ref()
-            .and_then(|setting| setting.policy.clone())
-            .unwrap_or_default()
-            .with_adversary(&terms),
-        setting,
-    )
+    let mut policy = setting
+        .as_ref()
+        .and_then(|setting| setting.policy.clone())
+        .unwrap_or_default();
+    // What the master approved on a card since then, from the dashboard or the phone, each
+    // exactly as its card said (ADR 0039, 9 Dec 2026). Never the adversary's terms.
+    for change in approved_changes(channel, project_id, setting.as_ref().map(|s| s.set_at)) {
+        policy = change.apply(&policy);
+    }
+    (policy.with_adversary(&terms), setting)
 }
 
 /// A warning for a mixed fleet: the policy in force is a v1-only file - signed by v0.5.17,
@@ -3706,24 +3708,45 @@ pub fn ask_hold(
     week: &str,
     why: &str,
 ) -> Result<bool> {
-    crate::questions::ask(
+    let id = format!(
+        "engine-hold-{}-{}",
+        role.as_str(),
+        week.to_ascii_lowercase()
+    );
+    if crate::questions::read(route, &id).is_some() {
+        return Ok(false);
+    }
+    // What Accept does is fixed now and written on the card, so a tap applies exactly what
+    // it showed rather than whatever is recommended when it is read.
+    let recommended = recommend_for(route, Utc::now()).policy;
+    let mut accept = PolicyChange {
+        prefer: recommended.prefer.clone(),
+        machines_if_none: recommended.machines.clone(),
+        ..PolicyChange::default()
+    };
+    accept.prefer.remove(Role::Adversary.as_str());
+    let accept = accept.check().is_ok().then_some(accept);
+    let says = accept.as_ref().map_or_else(String::new, |change| {
+        format!("\n\n{ACCEPT_RECOMMENDED}: {}.", change.describe())
+    });
+    ask_with_changes(
         route,
         identity,
-        &format!(
-            "engine-hold-{}-{}",
-            role.as_str(),
-            week.to_ascii_lowercase()
-        ),
+        &id,
         crate::questions::POLICY,
         &format!(
             "Self-improve {} work in {} is on hold: {why}.\n\nNothing fell back to an engine \
              the policy blocks. Accept the recommended engine policy, change it (dashboard \
-             Teammates page, or Engines on the phone), or keep holding.",
+             Teammates page, or Engines on the phone), or keep holding.{says}",
             role.as_str(),
             route.project_id
         ),
         &[ACCEPT_RECOMMENDED.to_string(), KEEP_HOLDING.to_string()],
         None,
+        accept
+            .map(|change| (ACCEPT_RECOMMENDED.to_string(), change))
+            .into_iter()
+            .collect(),
     )
 }
 
@@ -3736,7 +3759,7 @@ pub fn ask_free_tier(
     week: &str,
     why: &str,
 ) -> Result<bool> {
-    crate::questions::ask(
+    ask_with_changes(
         route,
         identity,
         &format!(
@@ -3753,6 +3776,7 @@ pub fn ask_free_tier(
         ),
         &[format!("Block {engine}"), "Keep using it".to_string()],
         None,
+        blocks(&[engine]),
     )
 }
 
@@ -3812,7 +3836,7 @@ pub fn ask_engine_down(
     let model = down
         .model
         .map_or(String::new(), |model| format!(" (model {model})"));
-    crate::questions::ask(
+    ask_with_changes(
         route,
         identity,
         &format!("{prefix}{}", down.started.timestamp()),
@@ -3839,6 +3863,7 @@ pub fn ask_engine_down(
             KEEP_REROUTING.to_string(),
         ],
         None,
+        blocks(&[down.engine]),
     )
 }
 
@@ -3896,7 +3921,8 @@ pub fn ask_order_stuck(
         .iter()
         .map(|(engine, why)| format!("- {engine}: {why}"))
         .collect();
-    crate::questions::ask(
+    let engines: Vec<&str> = attempts.iter().map(|(engine, _)| engine.as_str()).collect();
+    ask_with_changes(
         route,
         identity,
         &format!(
@@ -3914,6 +3940,7 @@ pub fn ask_order_stuck(
         ),
         &options,
         Some(order_id),
+        blocks(&engines),
     )
 }
 
@@ -3927,6 +3954,322 @@ pub fn answer_changes(answer: &str, policy: &Policy, recommended: &Policy) -> Op
     let engine = answer.strip_prefix("Block ")?.trim();
     let mut changed = policy.clone();
     changed.block(engine).then_some(changed)
+}
+
+// --- exact changes the master approves on a card ------------------------------------------
+
+/// The folder in a channel where each engine-policy question's exact changes are written,
+/// one file per question id: what each option that changes the policy does.
+const CHANGES: &str = "policy-changes";
+/// The option that approves a [`crate::questions::POLICY_CHANGE`] card.
+pub const APPROVE: &str = "Approve";
+
+/// One exact change to the engine policy, as a card proposes it. What it changes is said in
+/// plain words by [`PolicyChange::describe`], and those words are on the card: an approval
+/// applies this change only when its card says exactly that. It never touches the
+/// adversary's terms, which are the master's own.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct PolicyChange {
+    /// Per role: the new preference list, most preferred first. Replaces that role's list.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub prefer: BTreeMap<String, Vec<String>>,
+    /// Engines never to use for background work.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub block: Vec<String>,
+    /// Machines that may run self-improve, when the policy names none yet.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub machines_if_none: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protect_subscriptions: Option<bool>,
+    /// The roles that may use a subscription engine with a weekly cap.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subscription_roles: Option<Vec<Role>>,
+}
+
+/// "plan, build and chore".
+fn and_list(words: &[&str]) -> String {
+    match words {
+        [] => String::new(),
+        [one] => (*one).to_string(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
+}
+
+impl PolicyChange {
+    /// Refuse a change that touches the adversary, or names something its words could not
+    /// say exactly (an empty list, a selector with a comma or a semicolon in it).
+    pub fn check(&self) -> Result<()> {
+        let plain = |word: &String| -> Result<()> {
+            if word.trim().is_empty() || word.contains([',', ';']) || word != word.trim() {
+                bail!("'{word}' cannot be named exactly on a card");
+            }
+            Ok(())
+        };
+        for (role, list) in &self.prefer {
+            if Role::parse(role)? == Role::Adversary {
+                bail!("the adversary's terms are the master's own; a card never changes them");
+            }
+            if list.is_empty() {
+                bail!("a preference for {role} names no engine");
+            }
+            for selector in list {
+                plain(selector)?;
+                check_selector(selector)?;
+            }
+        }
+        for word in self.block.iter().chain(&self.machines_if_none) {
+            plain(word)?;
+        }
+        if self
+            .subscription_roles
+            .as_ref()
+            .is_some_and(|roles| roles.contains(&Role::Adversary))
+        {
+            bail!("the adversary's terms are the master's own; a card never changes them");
+        }
+        Ok(())
+    }
+
+    /// Exactly what this change does, in plain words: the card says this.
+    #[must_use]
+    pub fn describe(&self) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        for (role, list) in &self.prefer {
+            parts.push(format!("prefer {} for {role} work", list.join(", ")));
+        }
+        for engine in &self.block {
+            parts.push(format!("never use {engine} for background work"));
+        }
+        if !self.machines_if_none.is_empty() {
+            parts.push(format!(
+                "run self-improve only on {} when no machines are named",
+                self.machines_if_none.join(", ")
+            ));
+        }
+        match self.protect_subscriptions {
+            Some(true) => parts.push("keep subscription engines out of background work".into()),
+            Some(false) => parts.push(
+                "let every subscription engine do background work, with no weekly cap".into(),
+            ),
+            None => {}
+        }
+        match self.subscription_roles.as_deref() {
+            Some([]) => parts.push("let no role use a subscription engine".into()),
+            Some(roles) => {
+                let names: Vec<&str> = roles.iter().map(|role| role.as_str()).collect();
+                parts.push(format!(
+                    "let subscription engines do {} work, only within each engine's weekly \
+                     cap (an engine with no weekly cap stays out)",
+                    and_list(&names)
+                ));
+            }
+            None => {}
+        }
+        if parts.is_empty() {
+            return "nothing changes: no engine is recommended yet".into();
+        }
+        parts.join("; ")
+    }
+
+    /// `policy` with this change made, the adversary's terms as `policy` has them. Making
+    /// it twice is making it once.
+    #[must_use]
+    pub fn apply(&self, policy: &Policy) -> Policy {
+        let mut next = policy.clone();
+        for (role, list) in &self.prefer {
+            next.prefer.insert(role.clone(), list.clone());
+        }
+        for engine in &self.block {
+            next.block(engine);
+        }
+        if next.machines.is_empty() {
+            next.machines.clone_from(&self.machines_if_none);
+        }
+        if let Some(protect) = self.protect_subscriptions {
+            next.protect_subscriptions = protect;
+        }
+        if let Some(roles) = &self.subscription_roles {
+            next.subscription_roles.clone_from(roles);
+        }
+        next.keeping_adversary_of(policy)
+    }
+}
+
+fn changes_path(channel: &Path, id: &str) -> std::path::PathBuf {
+    channel.join(CHANGES).join(format!("{id}.json"))
+}
+
+fn read_changes(channel: &Path, id: &str) -> BTreeMap<String, PolicyChange> {
+    std::fs::read(changes_path(channel, id))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+/// A Block option for each engine.
+fn blocks(engines: &[&str]) -> BTreeMap<String, PolicyChange> {
+    engines
+        .iter()
+        .map(|engine| {
+            (
+                format!("Block {engine}"),
+                PolicyChange {
+                    block: vec![(*engine).to_string()],
+                    ..PolicyChange::default()
+                },
+            )
+        })
+        .filter(|(_, change)| change.check().is_ok())
+        .collect()
+}
+
+/// [`crate::questions::ask`], with the exact change of each option that changes the policy
+/// written beside it first, so a phone or dashboard answer can apply exactly that.
+#[allow(clippy::too_many_arguments)]
+fn ask_with_changes(
+    route: &ProjectRoute,
+    identity: &AgentIdentity,
+    id: &str,
+    kind: &str,
+    text: &str,
+    options: &[String],
+    order_id: Option<&str>,
+    changes: BTreeMap<String, PolicyChange>,
+) -> Result<bool> {
+    if !changes.is_empty()
+        && crate::is_safe_component(id)
+        && crate::questions::read(route, id).is_none()
+    {
+        let path = changes_path(&route.communications, id);
+        std::fs::create_dir_all(route.communications.join(CHANGES))?;
+        crate::atomic_json(&path, &changes)?;
+    }
+    crate::questions::ask(route, identity, id, kind, text, options, order_id)
+}
+
+/// Whether `option` is one that changes the policy, on a question of this kind.
+fn changes_policy(kind: &str, option: &str) -> bool {
+    match kind {
+        crate::questions::POLICY => {
+            option.eq_ignore_ascii_case(ACCEPT_RECOMMENDED) || option.starts_with("Block ")
+        }
+        crate::questions::POLICY_CHANGE => option == APPROVE,
+        _ => false,
+    }
+}
+
+/// The exact change answering `option` to `question` makes, when it is written beside the
+/// question and the card says exactly that: a "Block X" option blocks X and nothing else;
+/// any other option's change is spelled out on the card as "<option>: <what it does>.".
+#[must_use]
+pub fn change_for(
+    route: &ProjectRoute,
+    question: &crate::questions::Question,
+    option: &str,
+) -> Option<PolicyChange> {
+    if !changes_policy(&question.kind, option) || !question.options.iter().any(|o| o == option) {
+        return None;
+    }
+    let change = read_changes(&route.communications, &question.id).remove(option)?;
+    if change.check().is_err() {
+        return None;
+    }
+    let exact = match option.strip_prefix("Block ") {
+        Some(engine) => {
+            change
+                == PolicyChange {
+                    block: vec![engine.trim().to_string()],
+                    ..PolicyChange::default()
+                }
+        }
+        None => question
+            .text
+            .contains(&format!("{option}: {}.", change.describe())),
+    };
+    exact.then_some(change)
+}
+
+/// Whether the phone can answer `question` with effect: every option that would change the
+/// policy has its exact change written down. Any other kind always can.
+#[must_use]
+pub fn phone_ready(route: &ProjectRoute, question: &crate::questions::Question) -> bool {
+    question
+        .options
+        .iter()
+        .filter(|option| changes_policy(&question.kind, option))
+        .all(|option| change_for(route, question, option).is_some())
+}
+
+/// The changes the master approved on cards after `since` (the signed policy's time), from
+/// the dashboard or the phone, oldest first. Each counts only with an answer that carries
+/// an effect by itself ([`crate::questions::approved`]'s rule) and a card that said it
+/// exactly.
+fn approved_changes(
+    channel: &Path,
+    project_id: &str,
+    since: Option<DateTime<Utc>>,
+) -> Vec<PolicyChange> {
+    let Ok(entries) = std::fs::read_dir(channel.join(CHANGES)) else {
+        return Vec::new();
+    };
+    let route = crate::questions::route_at(
+        channel,
+        project_id,
+        crate::read_agent_roster(channel).unwrap_or_default(),
+    );
+    let mut found: Vec<(DateTime<Utc>, PolicyChange)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().to_str()?.to_string();
+            let id = name.strip_suffix(".json")?;
+            let question = crate::questions::read(&route, id)?;
+            let answer = crate::questions::stored_answer(&route, id)?;
+            if since.is_some_and(|since| answer.answered_at <= since)
+                || !crate::questions::carries_effect(&route, &question, &answer)
+            {
+                return None;
+            }
+            Some((
+                answer.answered_at,
+                change_for(&route, &question, &answer.answer)?,
+            ))
+        })
+        .collect();
+    found.sort_by_key(|(at, _)| *at);
+    found.into_iter().map(|(_, change)| change).collect()
+}
+
+/// File a card that proposes exactly `change` to the master of `route`'s project. Approving
+/// it, on the dashboard or the phone, applies exactly that and nothing else. Returns the
+/// question id, and whether it was asked now (the same change is asked once).
+pub fn ask_change(
+    route: &ProjectRoute,
+    identity: &AgentIdentity,
+    change: &PolicyChange,
+) -> Result<(String, bool)> {
+    change.check()?;
+    if *change == PolicyChange::default() {
+        bail!("a policy change must change something");
+    }
+    let canonical = serde_jcs::to_string(change)?;
+    let digest = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(canonical.as_bytes()));
+    let id = format!("policy-change-{}", &digest[..12]);
+    let says = change.describe();
+    let text = format!(
+        "Change the engine policy of {}: {says}.\n\n{APPROVE}: {says}.\nDecline: nothing changes.",
+        route.project_id
+    );
+    let asked = ask_with_changes(
+        route,
+        identity,
+        &id,
+        crate::questions::POLICY_CHANGE,
+        &text,
+        &[APPROVE.to_string(), "Decline".to_string()],
+        None,
+        std::iter::once((APPROVE.to_string(), change.clone())).collect(),
+    )?;
+    Ok((id, asked))
 }
 
 #[cfg(test)]

@@ -2227,6 +2227,10 @@ pub fn work_among(route: &ProjectRoute, agent: &str, tasks: Vec<Task>) -> Result
         if !dependencies_satisfied(route, &task.order)? {
             continue;
         }
+        // Account admin runs at most once: with any result in, it waits for the master.
+        if !task.results.is_empty() && work::is_account_admin(&task.order) {
+            continue;
+        }
         match task.state() {
             TaskState::Open | TaskState::Offered { .. } => {
                 // A seat's own orders (addressed to it, or filed by it unaddressed) are
@@ -10746,6 +10750,66 @@ mod work_over_files_tests {
             "oldest claim wins, and every machine computes that identically from the same files"
         );
     }
+    /// Josh, 9 Dec 2026: a password reset or account admin runs at most once. Sent back or
+    /// not, once a result is in it is never offered to a worker again; it waits for him.
+    #[test]
+    fn an_account_admin_order_with_a_result_is_never_claimed_again() {
+        assert!(work::is_account_admin(&Order {
+            payload: json!({"task": "Reset the admin password for the mail account"}),
+            ..order("x", None, false)
+        }));
+        assert!(!work::is_account_admin(&order("x", None, false)));
+        let (_t, route, ids) = signed_channel();
+        let mut admin = order("t-admin", Some("fang"), true);
+        admin.payload =
+            json!({"task": "change-password for the shop account (must-change-password)"});
+        issue_order(&route, &signed(&ids, admin)).unwrap();
+        let mut other = order("t-other", Some("fang"), true);
+        other.payload = json!({"task": "write the report"});
+        issue_order(&route, &signed(&ids, other)).unwrap();
+        assert_eq!(
+            work_for(&route, "fang").unwrap().len(),
+            2,
+            "before any result, it runs"
+        );
+        for id in ["t-admin", "t-other"] {
+            claim_order(&route, id, "fang").unwrap();
+            let mut result = TaskResult {
+                order_id: id.into(),
+                agent: "fang".into(),
+                revision: 1,
+                submitted_at: Utc::now(),
+                payload: json!({"done": false}),
+                signed_by: None,
+                signature: None,
+            };
+            ids["fang"].sign_result(&mut result);
+            submit_result(&route, &result).unwrap();
+            let mut review = Review {
+                order_id: id.into(),
+                revision: 1,
+                reviewer: "wisp".into(),
+                reviewed_at: Utc::now(),
+                accepted: false,
+                notes: Some("try again".into()),
+                signed_by: None,
+                signature: None,
+            };
+            ids["wisp"].sign_review(&mut review);
+            submit_review(&route, &review).unwrap();
+        }
+        let offered: Vec<String> = work_for(&route, "fang")
+            .unwrap()
+            .into_iter()
+            .map(|task| task.order.id)
+            .collect();
+        assert_eq!(
+            offered,
+            ["t-other"],
+            "the sent-back account-admin order waits for the master"
+        );
+    }
+
     /// The case that hid a dead worker for eighty minutes.
     ///
     /// A worker writes its first heartbeat within one interval of claiming, so a claim
