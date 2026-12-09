@@ -17,8 +17,11 @@ Reply with JSON only, no prose: a list of objects, one per item, in any order:
  "recommendation": "<tap only: what you recommend Josh taps>"}
 
 Requests (kind ask or route: an `ask:` or `vps:` from a project, or a `refused:` order). A `vps:`
-request is ferryvps work: deploys, restarts and files inside a project's own folders are routine and
-route to Ichabod; a root change that could lock the fleet out is a tap. Josh's rule: every
+request is ferryvps work: deploys and files inside a project's own folders are routine and route to
+Ichabod. Restarting a systemd service there needs root, which Ichabod does not have (it logs in as the
+project's user): that is a tap, to Ichabod, whose task is to file the steward request (`steward-ctl
+ask`) that applies it (9 Dec: Idle-ish waited two days on a restart Ichabod could never do). A root change that could lock the fleet out is a tap.
+A request with no ask:/vps: prefix is still a request: decide it the same way. Josh's rule: every
 request ends now in exactly one state. Pick one; leave is not allowed for a request.
 - answer: a question whose answer is in the knowledge given. Quote the sentence you answered from in
   the note.

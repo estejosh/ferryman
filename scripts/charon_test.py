@@ -145,5 +145,28 @@ charon.deadlines()
 assert charon.ended(CH, "r2"), "step 3 must end it without a model"
 assert any(c[:2] == ("channel", "order") and "r2-r" in c and "ichabod-beastly-swarm" in c for c in calls), "head work to Ichabod"
 
+# 9 Dec: a project's own request with no ask:/vps: prefix is still a request; a worker's order is not.
+def aged(tid):
+    old_t = charon.now().timestamp() - 3600
+    for n in os.listdir(TASKS / tid):
+        os.utime(TASKS / tid / n, (old_t, old_t))
+
+
+request("p1", "prism-setup-1209: seat new project prism")
+o = json.loads((TASKS / "p1" / "order.json").read_text()); o["issued_by"] = "claude-ai-josh"
+(TASKS / "p1" / "order.json").write_text(json.dumps(o)); aged("p1")
+request("w1", "Improvement 1 of 2 for ferryman")
+o = json.loads((TASKS / "w1" / "order.json").read_text()); o["issued_by"] = "ichabod-grouchly-swarm"
+(TASKS / "w1" / "order.json").write_text(json.dumps(o)); aged("w1")
+ids = [i[2] for i in charon.waiting()]
+assert "p1" in ids and "w1" not in ids, ids
+
+# A routed order not done after STUCK_H hours alarms Josh once a day, saying it was dropped.
+request("s1-r", "routed work", created="2026-12-01T00:00:00Z", files=["release.ichabod-beastly-swarm.json"])
+notes_sent.clear()
+assert charon.stuck_routed() and any("s1-r" in n and "dropped" in n for n in notes_sent), notes_sent
+notes_sent.clear()
+assert not charon.stuck_routed() and not notes_sent, "only once a day"
+
 tmp.cleanup()
 print("charon_test: ok")

@@ -268,6 +268,11 @@ def waiting():
                     items.append(("review", ch, tid, title, last))
             elif low.startswith(("ask:", "vps:", "refused:")) or "for charon" in low:
                 items.append(("ask" if low.startswith(("ask:", "vps:")) else "route", ch, tid, title, last))
+            elif (not is_worker(o.get("issued_by")) and not low.startswith("join request")
+                  and t.timestamp() - last > 1800):
+                # A project's own request that names no agent and has no prefix: nobody else ever
+                # picks it up (9 Dec: Prism's setup order sat unseen), so it is a request like any other.
+                items.append(("route", ch, tid, title, last))
     return items
 
 
@@ -569,6 +574,62 @@ def open_item(ch, tid):
     return not any(n.startswith(("result", "review", "kill", "cancel", "retire", "superseded")) for n in names)
 
 
+WORKER_PREFIXES = ("charon", "ichabod-", "beastly", "grouchly", "crane", "codex", "argus", "e2e")
+STUCK_H = 12                                                 # a routed request not done in this long alarms Josh
+
+
+def is_worker(agent):
+    """An agent of the fleet's own (its orders are work, not a project's request)."""
+    return (agent or "").lower().startswith(WORKER_PREFIXES)
+
+
+def stuck_routed():
+    """Josh, 9 Dec: "this cannot keep happening". A request Charon routed still has to be *done*:
+    each routed order (`<id>-r`) with no result after STUCK_H hours is listed to Josh, at most once a
+    day per order, with who holds it and how often it was dropped."""
+    t, out = now(), []
+    path = STATE / "stuck.json"
+    try:
+        told = json.loads(path.read_text())
+    except Exception:
+        told = {}
+    today = f"{t:%Y-%m-%d}"
+    for ch in sorted(os.listdir(COMMS)):
+        td = COMMS / ch / "tasks"
+        if not td.is_dir():
+            continue
+        for tid in os.listdir(td):
+            if not tid.endswith("-r"):
+                continue
+            tp = td / tid
+            try:
+                names = os.listdir(tp)
+                o = json.loads((tp / "order.json").read_text(encoding="utf-8-sig"))
+            except Exception:
+                continue
+            if any(n.startswith(("result", "review", "kill", "cancel", "retire", "superseded")) for n in names):
+                continue
+            if any(n.startswith("interrupt") and "kill" in (tp / n).read_text(errors="ignore") for n in names):
+                continue
+            try:
+                age = (t - dt.datetime.fromisoformat(o["created_at"][:19] + "+00:00")).total_seconds() / 3600
+            except Exception:
+                continue
+            key = f"{ch}/{tid}"
+            if age < STUCK_H or told.get(key) == today:
+                continue
+            told[key] = today
+            drops = sum(1 for n in names if n.startswith("release"))
+            out.append(f"{tid} ({ch[:-9] if ch.endswith('-ferryman') else ch}, {o.get('assigned_to') or 'anyone'}, "
+                       f"{age:.0f} h{', dropped' if drops else ''})")
+    path.write_text(json.dumps(told))
+    if out:
+        notify(f"{len(out)} routed requests not done after {STUCK_H} h: " + "; ".join(out[:15])
+               + (f"; and {len(out) - 15} more" if len(out) > 15 else ""),
+               level="act", state="waiting", subject="stuck")
+    return [f"stuck: {len(out)} routed requests alarmed"] if out else []
+
+
 def reraise():
     """Items put to Josh and still open after RERAISE_MIN minutes go to him again (run by deadlines)."""
     t, lines = now(), []
@@ -661,7 +722,7 @@ def deadlines():
     if (HOME / "stop").exists():
         return {"ran": False, "why": "stopped"}
     with exclusive():
-        lines = check_taps() + reraise()
+        lines = check_taps() + reraise() + stuck_routed()
         steps_path = STATE / "deadlines.json"
         try:
             steps = json.loads(steps_path.read_text())
