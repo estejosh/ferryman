@@ -10477,10 +10477,15 @@ engine.coder.model = "big-coder"
         swarm_order(&route, "sw6-b", &[]);
         swarm_order(&route, "sw6-c", &[]);
         swarm_repo(&route);
-        // The branch the order's worktree would create already exists, so `git worktree
-        // add -b` refuses.
+        // The branch the order's worktree needs is checked out somewhere else, so git
+        // refuses to check it out again. (A branch merely left behind is reused instead.)
         let branch = ferryman_channel::worktree::branch_name("sw6-b", "wisp");
-        run_git(&route.workspace, &["branch", &branch]);
+        let elsewhere = tempfile::tempdir().unwrap();
+        let elsewhere = elsewhere.path().join("elsewhere");
+        run_git(
+            &route.workspace,
+            &["worktree", "add", "-b", &branch, elsewhere.to_str().unwrap()],
+        );
 
         let first = work_once(&route, &config, &crate::Silent).await.unwrap();
 
