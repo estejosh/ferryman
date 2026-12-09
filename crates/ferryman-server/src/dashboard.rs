@@ -2470,15 +2470,12 @@ fn phone_signer(
     }))
 }
 
-/// POST /api/questions/{id}/answer - the master answers a question about access that is
-/// about to end: Renew, or Let it end.
-///
-/// Only `access` questions, and only with one of the buttons they were asked with. The other
-/// kinds keep the pages that answer them (a merge, a policy, a contract, a suggestion each
-/// do something more than record a word), and a free-text reply here would be a way to put
-/// words in the master's mouth that no button on the page offers. The answer is the master's
-/// own signed one, from the session's unlocked key; it renews nothing by itself - the
-/// channel counts it, if it verifies, the next time it works out when the access ends.
+/// POST /api/questions/{id}/answer - the master answers any card on the approvals list
+/// (every kind but the digest, ADR 0039), with one of the buttons it was asked with: a
+/// free-text reply here would put words in the master's mouth that no button offers. The
+/// answer is the master's own signed one, from the session's unlocked key, and what the
+/// card says it does is signed with it here: a policy change, a head's words, a seat's
+/// grant, a review delegation, a contract's lock or rejection.
 async fn answer_question(
     State(state): State<DashboardState>,
     headers: HeaderMap,
@@ -2811,8 +2808,8 @@ fn catch_up_policy_answers(state: &DashboardState, master: &ferryman_channel::Ag
                 && question.kind == ferryman_channel::questions::POLICY
                 && answer.answered_at > since
                 && answer.by.eq_ignore_ascii_case(master.name())
-                // The master's own key: a delegate's answer (the phone's) never sets
-                // policy, even if the question was re-signed as a policy one afterwards.
+                // The master's own key. A phone answer applies itself, exactly as its card
+                // said (`policy::effective` reads it); a bridge's never sets policy.
                 && answer.signed_by.eq_ignore_ascii_case(master.name())
             {
                 apply_policy_answer(&route, master, &question, &answer.answer);
