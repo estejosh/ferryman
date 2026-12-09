@@ -36,7 +36,11 @@ cannot be used without a fingerprint.
 - Scopes: only `approve` (and `deny`) on named step kinds. It cannot create orders, issue
   delegations, or sign releases. A delegate cannot delegate (existing rule).
 - Lost phone: revoke from the dashboard. That writes a master-signed revocation, exactly
-  as for any delegate; every approval from that key dated after the revocation is refused.
+  as for any delegate. Once a verifier holds that revocation, it refuses every decision
+  from the key, whatever the decision's `at` says. The phone's clock is never trusted to
+  order a decision against a revocation.
+- Biometrics prove that an enrolled fingerprint or face matched, not which enrolled person
+  it was. The phone must be used by Josh alone, with only his biometrics enrolled.
 
 ### The decision file
 
@@ -47,16 +51,22 @@ Each tap writes one signed file:
   id        the ask/order id being decided
   verdict   approve | deny
   shown     SHA-256 of the exact text the app displayed (summary + diff summary)
-  at        time on the phone
+  at        time on the phone (advisory only; see below)
+  expires   time after which the decision is void, set by the phone; signed
   nonce     random, one use
-  sig       ECDSA P-256 over the fields above
+  sig       ECDSA P-256 over all the fields above, including expires
 ```
 
-Ferryman verifies it like any signed file: the delegation exists and is unrevoked and
-unexpired, the key matches the roster, the scope covers this step kind, and the `shown`
-hash equals the hash Ferryman computes for the same item (so a tap approves what was
-displayed, not whatever the item later became; if the item changed, the decision is
-refused and the app re-prompts). A nonce is accepted once. A refusal says why.
+Ferryman verifies it like any signed file: the delegation exists and the verifier holds
+no revocation for it, the key matches the roster, the scope covers this step kind, the
+verifier's own clock is before `expires`, and the `shown` hash equals the hash Ferryman
+computes for the same item (so a tap approves what was displayed, not whatever the item
+later became; if the item changed, the decision is refused and the app re-prompts). A
+nonce is accepted once. A refusal says why.
+
+The verifier decides order from what it has seen, not from the phone's `at`. A decision
+is accepted only if the verifier has no revocation for the key when it verifies the
+decision. `expires` is signed, so the phone cannot extend it after the fact.
 
 ### Transport
 
@@ -88,7 +98,8 @@ passphrase (RULES.md). The app does not sign releases of anything; ADR 0018 is u
 ## What this does not defend against
 
 - A phone unlocked and handed over with the owner's biometric enrolled for someone else.
-  A tap approves what was shown; the user still has to read it.
+  A tap approves what was shown; the user still has to read it. Biometric proof does not
+  name the person; a second enrolled person on the phone is out of scope.
 - A compromised phone OS that shows false text with a true hash. Keystore protects the key,
   not the screen. Android Protected Confirmation (where present) is a later hardening.
 - Deleting a revocation file in a synced folder; the same limit as every master-signed
