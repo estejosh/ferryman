@@ -441,6 +441,7 @@ class MainActivity : AppCompatActivity() {
                 runOnUiThread { busy = false; toRelay() }
                 return@background
             }
+            val sending = queued().map { it.getString("key") }.toSet()
             sendQueued(t)
             val list = (0 until arr.length()).map { n ->
                 val o = arr.getJSONObject(n)
@@ -451,8 +452,7 @@ class MainActivity : AppCompatActivity() {
                 )
             }
             runOnUiThread {
-                val waiting = queued().map { it.getString("key") }.toSet()
-                items = list.filter { it.key !in waiting }
+                items = list.filter { it.key !in sending }
                 busy = false; offline = false; error = null; Why.detail = ""; updated = System.currentTimeMillis()
             }
         }
@@ -505,6 +505,7 @@ class MainActivity : AppCompatActivity() {
                 history = (listOf(Past(Item(q.getString("project"), q.getString("id"), q.getString("title"), q.getString("why"), emptyList()).who,
                     q.getString("title"), q.getString("answer"), System.currentTimeMillis(), "Sent when your computer was back.")) + history).take(20)
                 saveHistory(history)
+                notice = "Your kept answer went to your computer."
             }
         }
     }
