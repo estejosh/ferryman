@@ -100,7 +100,7 @@ import java.util.Date
 import javax.crypto.Cipher
 
 /** One question waiting for Josh. */
-data class Item(val project: String, val id: String, val title: String, val why: String, val options: List<String>) {
+data class Item(val project: String, val id: String, val title: String, val why: String, val options: List<String>, val kind: String = "") {
     val key get() = "$project/$id"
     val who get() = project.replaceFirstChar { it.uppercase() }
 
@@ -215,7 +215,7 @@ class MainActivity : AppCompatActivity() {
     private var history by mutableStateOf<List<Past>>(emptyList())
 
     /** An answer shown as sent but held back for UNDO_MS, so a slip can be taken back. */
-    private var held by mutableStateOf<Pair<Item, String>?>(null)
+    private var held by mutableStateOf<Pair<List<Item>, String>?>(null)
     private val main = Handler(Looper.getMainLooper())
     private var lastFingerprint = 0L
     private var notifOn by mutableStateOf(true)
@@ -230,7 +230,7 @@ class MainActivity : AppCompatActivity() {
         // Re-checked each time: the person may have just turned them on in Settings.
         notifOn = NotificationManagerCompat.from(this).areNotificationsEnabled()
     }
-    private val send = Runnable { held?.let { (item, answer) -> held = null; deliver(item, answer) } }
+    private val send = Runnable { held?.let { (batch, answer) -> held = null; deliver(batch, answer) } }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         // Dark app: light status and navigation icons, whatever the phone's theme.
@@ -454,6 +454,7 @@ class MainActivity : AppCompatActivity() {
                 Item(
                     o.optString("project"), o.optString("id"), o.optString("title"), o.optString("why"),
                     (0 until (opts?.length() ?: 0)).map { opts!!.getString(it) }.ifEmpty { listOf("Approve", "Decline") },
+                    o.optString("kind"),
                 )
             }
             runOnUiThread {
@@ -541,14 +542,16 @@ class MainActivity : AppCompatActivity() {
                 val waiting = queued()
                 val carried = waiting.filter { it.getString("key") in relayAsks }
                 val held = waiting.size - carried.size
-                items = asks.map { Item(it.project, it.id, it.text, "", it.options.ifEmpty { listOf("Approve", "Decline") }) }
+                items = asks.map { Item(it.project, it.id, it.text, "", it.options.ifEmpty { listOf("Approve", "Decline") }, it.kind) }
                     .filter { i -> waiting.none { it.getString("key") == i.key } }
                 busy = false; offline = false; error = null; Why.detail = ""; updated = System.currentTimeMillis()
                 if (held > 0) notice = (if (held == 1) "1 answer needs" else "$held answers need") +
                     " your home computer. It goes by itself when the computer is back."
-                carried.firstOrNull()?.let { q ->
-                    val item = Item(q.getString("project"), q.getString("id"), q.getString("title"), q.getString("why"), emptyList())
-                    deliverByRelay(item, q.getString("answer"))
+                // Kept answers that say the same go together, under one fingerprint.
+                carried.firstOrNull()?.getString("answer")?.let { a ->
+                    deliverByRelay(carried.filter { it.getString("answer") == a }.map { q ->
+                        Item(q.getString("project"), q.getString("id"), q.getString("title"), q.getString("why"), emptyList())
+                    }, a)
                 }
             }
         }
@@ -575,76 +578,116 @@ class MainActivity : AppCompatActivity() {
 
     /** Every answer asks for the fingerprint, every time, naming the exact answer and card
      *  (ADR 0039, 9 Dec 2026): every kind of question is signed here, so none rides on an
-     *  earlier touch. Then hold for Undo. */
-    private fun answer(item: Item, answer: String) {
+     *  earlier touch. A group of the same question across projects takes one fingerprint
+     *  for all of them, its prompt naming the action and how many. Then hold for Undo. */
+    private fun answer(batch: List<Item>, answer: String) {
         val go = {
             if (held != null) { main.removeCallbacks(send); send.run() }
-            held = item to answer
+            held = batch to answer
             main.postDelayed(send, UNDO_MS)
         }
-        fingerprint("$answer for ${item.who}?", item.risk?.let { "${it.label}: ${item.title}" } ?: item.title, null) { go() }
+        val item = Groups.merged(batch)
+        fingerprint(prompt(batch, answer), item.risk?.let { "${it.label}: ${item.title}" } ?: item.title, null) { go() }
     }
+
+    /** "Approve for Idle-ish?", or for a group "Approve all: Change the engine policy in 34 projects". */
+    private fun prompt(batch: List<Item>, answer: String) =
+        if (batch.size == 1) "$answer for ${batch[0].who}?" else "$answer all: ${Groups.action(batch)} in ${Groups.merged(batch).who}"
 
     private fun undo() {
         main.removeCallbacks(send)
         held = null
     }
 
-    private fun deliver(item: Item, answer: String) {
-        if (relayMode) return deliverByRelay(item, answer)
+    /**
+     * Send each answer of [batch] with [one], in turn. Once the connection drops, this answer
+     * and the rest are kept on the phone and sent by themselves later, as a single answer is:
+     * a group is never half lost. Returns what went and what was kept.
+     */
+    private fun sendEach(batch: List<Item>, answer: String, one: (Item) -> Unit): Pair<List<Item>, List<Item>> {
+        val sent = mutableListOf<Item>()
+        val kept = mutableListOf<Item>()
+        var refused: Api.Refused? = null
+        for ((n, item) in batch.withIndex()) {
+            if (kept.isNotEmpty()) { queue(item, answer); kept += item; continue }
+            try {
+                one(item); sent += item
+            } catch (e: java.io.IOException) {
+                queue(item, answer); kept += item
+            } catch (e: Api.Refused) {
+                if (batch.size == 1) throw e
+                refused = e
+            } catch (e: Api.SignedOut) {
+                if (batch.size > 1) batch.drop(n).forEach { queue(it, answer) }
+                throw e
+            }
+        }
+        refused?.let { r -> runOnUiThread { error = "One of the projects didn't take it: ${r.message}" } }
+        return sent to kept
+    }
+
+    private fun deliver(batch: List<Item>, answer: String) {
+        if (relayMode) return deliverByRelay(batch, answer)
         val t = token ?: return
         background {
-            try {
-                Api.answer(Vault.base(this), t, item.project, item.id, answer)
-            } catch (e: java.io.IOException) {
-                // Never lost and never asked again: kept on the phone, sent through ferryvps or
-                // to the computer as soon as one is reachable.
-                queue(item, answer)
-                runOnUiThread {
-                    items = items.filter { it.key != item.key }
-                    if (Signer.ready(this)) toRelay()
-                    else notice = "Your answer to ${item.who} (${done(answer)}) is kept on this phone. It goes to your computer by itself when it's back."
-                }
-                return@background
-            }
+            // Never lost and never asked again: what can't go now is kept on the phone, sent
+            // through ferryvps or to the computer as soon as one is reachable.
+            val (sent, kept) = sendEach(batch, answer) { Api.answer(Vault.base(this), t, it.project, it.id, answer) }
             runOnUiThread {
-                history = (listOf(Past(item.who, item.title, answer, System.currentTimeMillis(), item.why)) + history).take(20)
-                saveHistory(history)
-                items = items.filter { it.key != item.key }
-                refresh()
+                val gone = (sent + kept).map { it.key }.toSet()
+                items = items.filter { it.key !in gone }
+                if (sent.isNotEmpty()) {
+                    val m = Groups.merged(sent)
+                    history = (listOf(Past(m.who, m.title, answer, System.currentTimeMillis(), m.why)) + history).take(20)
+                    saveHistory(history)
+                }
+                if (kept.isEmpty()) refresh()
+                else if (Signer.ready(this)) toRelay()
+                else notice = "Your answer to ${Groups.merged(kept).who} (${done(answer)}) is kept on this phone. It goes to your computer by itself when it's back."
             }
         }
     }
 
-    private fun deliverByRelay(item: Item, answer: String) {
-        val ask = relayAsks[item.key] ?: run { queue(item, answer); return }
+    private fun deliverByRelay(batch: List<Item>, answer: String) {
+        val asks = relayAsks
+        val (known, gone) = batch.partition { it.key in asks }
+        gone.forEach { queue(it, answer) }
+        if (known.isEmpty()) return
         val send = {
             background {
+                // Each answer signed on its own, exactly as a single one, all inside the one
+                // fingerprint's 30 seconds before any is posted (posting 34 can outlast it).
+                // One the window ran out on is kept, and signed at the next fingerprint.
+                val bodies = mutableMapOf<String, ByteArray>()
                 try {
-                    Relay.answer(this, ask, answer)
-                } catch (e: java.io.IOException) {
-                    queue(item, answer)
-                    runOnUiThread {
-                        items = items.filter { it.key != item.key }
-                        notice = "Your answer to ${item.who} (${done(answer)}) is kept on this phone. It goes by itself when the phone is online again."
-                    }
-                    return@background
+                    known.forEach { bodies[it.key] = Relay.sign(this, asks.getValue(it.key), answer) }
+                } catch (e: android.security.keystore.UserNotAuthenticatedException) {
                 }
-                unqueue(item.key)
-                val more = queued().any { it.getString("key") in relayAsks }
+                val (sent, kept) = sendEach(known, answer) { Relay.post(bodies[it.key] ?: throw java.io.IOException("not signed in time")) }
+                sent.forEach { unqueue(it.key) }
+                val more = kept.isEmpty() && queued().any { it.getString("key") in relayAsks }
                 runOnUiThread {
-                    if (more) refreshFromRelay()
-                    history = (listOf(Past(item.who, item.title, answer, System.currentTimeMillis(), "Sent through the relay; it applies when a computer is on.")) + history).take(20)
-                    saveHistory(history)
-                    items = items.filter { it.key != item.key }
-                    notice = "Sent. It applies as soon as one of your computers is on."
+                    val done = (sent + kept).map { it.key }.toSet()
+                    items = items.filter { it.key !in done }
+                    if (sent.isNotEmpty()) {
+                        val m = Groups.merged(sent)
+                        history = (listOf(Past(m.who, m.title, answer, System.currentTimeMillis(), "Sent through the relay; it applies when a computer is on.")) + history).take(20)
+                        saveHistory(history)
+                    }
+                    if (kept.isNotEmpty()) {
+                        notice = "Your answer to ${Groups.merged(kept).who} (${done(answer)}) is kept on this phone. It goes by itself when the phone is online again."
+                    } else {
+                        if (more) refreshFromRelay()
+                        notice = "Sent. It applies as soon as one of your computers is on."
+                    }
                 }
             }
         }
         // answer() took this card's own fingerprint moments ago; the answer key needs one from
-        // the last 30 seconds, so only a slow Undo window asks again.
-        if (System.currentTimeMillis() - lastFingerprint > 25_000) {
-            fingerprint("$answer for ${item.who}?", item.title, null) { send() }
+        // the last 30 seconds, so only a slow Undo window asks again. A group needs time to
+        // sign each answer (StrongBox: up to ~300 ms each), so it asks sooner.
+        if (System.currentTimeMillis() - lastFingerprint > 25_000 - 300L * (known.size - 1)) {
+            fingerprint(prompt(known, answer), Groups.merged(known).title, null) { send() }
         } else {
             send()
         }
@@ -1097,13 +1140,16 @@ class MainActivity : AppCompatActivity() {
         var confirm by remember { mutableStateOf(false) }
         // Keep the list fresh while it is on screen.
         LaunchedEffect(Unit) { while (true) { delay(30_000); if (held == null) refresh() } }
-        val shown = items.filter { it.key != held?.first?.key }
+        val heldKeys = held?.first.orEmpty().map { it.key }.toSet()
+        val shown = items.filter { it.key !in heldKeys }
+        // The same question filed in many projects is one card (Groups).
+        val cards = Groups.group(shown)
         val side = Modifier.padding(horizontal = 16.dp)
         Scaffold(
             containerColor = Navy,
             contentWindowInsets = WindowInsets(0, 0, 0, 0),
             // Below the list, not over it: the answer just given, with time running out to undo it.
-            bottomBar = { held?.let { (item, a) -> UndoBar(item, a) } },
+            bottomBar = { held?.let { (batch, a) -> UndoBar(Groups.merged(batch), a) } },
         ) { pad ->
             PullToRefreshBox(
                 isRefreshing = busy && held == null, onRefresh = { refresh() },
@@ -1130,8 +1176,8 @@ class MainActivity : AppCompatActivity() {
                                     when {
                                         offline -> "Out of reach"
                                         shown.isEmpty() -> "Smooth sailing"
-                                        shown.size == 1 -> "1 question for you"
-                                        else -> "${shown.size} questions for you"
+                                        cards.size == 1 -> "1 question for you"
+                                        else -> "${cards.size} questions for you"
                                     },
                                     // Smaller on a narrow phone; with large text it wraps and the header grows, clear of the ferry.
                                     fontSize = if (LocalConfiguration.current.screenWidthDp < 400) 26.sp else 32.sp,
@@ -1185,7 +1231,7 @@ class MainActivity : AppCompatActivity() {
                     }
                     if (!notifOn) item { Box(side) { NotificationsOff() } }
                     if (shown.isEmpty() && !busy && !offline && error == null && updated != null) item { AllDone() }
-                    items(shown, key = { it.key }) { Box(side.animateItem()) { ApprovalCard(it) } }
+                    items(cards, key = { it[0].key }) { Box(side.animateItem()) { ApprovalCard(it) } }
                     // Below the questions: answering comes before updating.
                     if (updateReady && !updateLater) item { Box(side) { UpdateCard() } }
                     if (shown.isNotEmpty()) item {
@@ -1363,10 +1409,14 @@ class MainActivity : AppCompatActivity() {
     }
 
     @Composable
-    private fun ApprovalCard(item: Item) {
+    private fun ApprovalCard(group: List<Item>) {
+        // A group reads as one card: "34 projects ask", "Approve all", the projects a tap away.
+        val item = Groups.merged(group)
+        val many = group.size > 1
+        var open by remember { mutableStateOf(false) }
         val colour = tint(item.project)
         val haptic = LocalHapticFeedback.current
-        val press = { a: String -> haptic.performHapticFeedback(HapticFeedbackType.LongPress); answer(item, a) }
+        val press = { a: String -> haptic.performHapticFeedback(HapticFeedbackType.LongPress); answer(group, a) }
         Card(
             Modifier.fillMaxWidth(), shape = RoundedCornerShape(20.dp),
             colors = CardDefaults.cardColors(containerColor = Panel),
@@ -1382,13 +1432,17 @@ class MainActivity : AppCompatActivity() {
                             contentAlignment = Alignment.Center,
                         ) { Text(item.who.take(1), fontSize = 16.sp, fontWeight = FontWeight.Bold, color = Navy) }
                         Spacer(Modifier.width(10.dp))
-                        Text("${item.who} asks", fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = colour)
+                        Text(if (many) "${item.who} ask the same" else "${item.who} asks", fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = colour)
                     }
                     Text(item.title, fontSize = 21.sp, fontFamily = Display, fontWeight = FontWeight.Bold, color = Color.White, lineHeight = 27.sp)
                     item.risk?.let { RiskChip(it) }
                     // Always whole: nobody should approve a sentence that stops half-way.
                     item.suggest?.let { Labelled("They suggest", it, Color.White) }
                     if (item.reason.isNotBlank()) Labelled(if (item.suggest != null) "Why" else null, item.reason, Body)
+                    if (many) {
+                        Link(if (open) "Hide the projects" else "Show the ${item.who}", colour, 16) { open = !open }
+                        if (open) Text(group.map { it.who }.distinct().joinToString(", "), fontSize = 15.sp, color = Body, lineHeight = 21.sp)
+                    }
                     val (yes, rest) = item.options.partition { isApprove(it) }
                     Spacer(Modifier.height(4.dp))
                     yes.forEach {
@@ -1403,7 +1457,7 @@ class MainActivity : AppCompatActivity() {
                         ) {
                             Icon(Icons.Filled.Lock, null, Modifier.size(18.dp))
                             Spacer(Modifier.width(8.dp))
-                            Text(it, fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
+                            Text(if (many) "$it all" else it, fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
                         }
                     }
                     if (rest.isNotEmpty()) {
@@ -1416,7 +1470,7 @@ class MainActivity : AppCompatActivity() {
                                     modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp), shape = RoundedCornerShape(16.dp),
                                     colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White),
                                     border = androidx.compose.foundation.BorderStroke(1.dp, Color(0xFF3A4A5E)),
-                                ) { Text(it, fontSize = 16.sp) }
+                                ) { Text(if (many) "$it all" else it, fontSize = 16.sp) }
                             }
                         }
                     }
