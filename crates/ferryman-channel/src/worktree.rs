@@ -360,7 +360,14 @@ pub fn create_worktree(repo: &Path, order_id: &str, agent: &str) -> Result<(Path
     // (beastly, 8-9 Dec: 134 times, idle-ish's order among them). Its commits may be the
     // earlier revision's work, so it is checked out again rather than deleted.
     let kept = crate::proc::command("git")
-        .args(["-C", repo_dir, "rev-parse", "--verify", "--quiet", END_OF_OPTIONS])
+        .args([
+            "-C",
+            repo_dir,
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            END_OF_OPTIONS,
+        ])
         .arg(format!("refs/heads/{branch}"))
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -383,7 +390,10 @@ pub fn create_worktree(repo: &Path, order_id: &str, agent: &str) -> Result<(Path
         .status()
         .with_context(|| format!("git worktree add {branch} from {base}"))?;
     if !status.success() {
-        bail!("git worktree add {branch} ({}) failed", if kept { "kept branch" } else { base.as_str() });
+        bail!(
+            "git worktree add {branch} ({}) failed",
+            if kept { "kept branch" } else { base.as_str() }
+        );
     }
     Ok((dir, branch))
 }
@@ -839,7 +849,10 @@ mod tests {
         run_git(&dir, &["add", "work.txt"]);
         run_git(&dir, &["commit", "-q", "-m", "earlier revision"]);
         let kept = head_of(&dir).unwrap();
-        run_git(&repo, &["worktree", "remove", "--force", dir.to_str().unwrap()]);
+        run_git(
+            &repo,
+            &["worktree", "remove", "--force", dir.to_str().unwrap()],
+        );
         assert!(!dir.exists());
 
         let (again, same) = create_worktree(&repo, "ENG-11", "wisp").unwrap();
