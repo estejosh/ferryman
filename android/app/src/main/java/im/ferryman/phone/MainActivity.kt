@@ -520,6 +520,16 @@ class MainActivity : AppCompatActivity() {
                 runOnUiThread { relayMode = false; notice = null; refresh() }
                 return@background
             }
+            // Signed in through ferryvps only (no session with the computer): once it answers
+            // again, one fingerprint signs in there and sends what was kept.
+            if (t == null && Api.answers(Vault.base(this))) {
+                runOnUiThread {
+                    relayMode = false; relayKey = null; busy = false
+                    notice = "Your home computer is back. Open with your fingerprint to carry on there."
+                    screen = Screen.Locked
+                }
+                return@background
+            }
             val asks = Relay.asks(key)
             runOnUiThread {
                 relayAsks = asks.associateBy { "${it.project}/${it.id}" }
