@@ -442,6 +442,7 @@ textarea.notes:focus{border-color:var(--accent-dim)}
       <button data-page="fleet">Fleet</button>
       <button data-page="vault">Vault</button>
       <button data-page="connect">Connect an AI app <span class="pill">beta</span></button>
+      <button data-page="custody">This PC signs</button>
       <button data-page="identity">Identity</button>
       <button data-page="licence">Licence</button>
       <button data-page="setup">Setup</button>
@@ -2833,6 +2834,58 @@ function wireLicence() {
   });
 }
 
+/* ---------- This PC signs: the custodian (ADR 0039, card 285) ---------- */
+
+// Opened from the phone too: https://<this computer>:8443/#custody, after signing in.
+pages.custody = async () => {
+  const d = await api("/api/custody");
+  const p = (t) => `<p style="margin:0 0 10px">${t}</p>`;
+  const recent = d.recent.length ? d.recent.map((l) => `<div class="row"><div style="flex:1;min-width:0">
+      <div class="t">${esc(l.question)} <span class="m">${esc(l.at.slice(0, 16).replace("T", " "))} UTC</span></div>
+      <div class="m">Approved by ${esc(l.answered_by)}. Signed: ${esc(l.signed.join("; ") || "nothing new")}</div>
+    </div></div>`).join("") : `<div class="row"><div class="m">Nothing signed yet.</div></div>`;
+  let body;
+  if (!d.available) body = p(esc(d.unavailable));
+  else if (!d.is_master) body = p(`Only the fleet's master can turn this on. You are signed in as ${esc(state.me || "someone else")}.`);
+  else if (d.on) body = p("On. This PC holds your master key and signs only what you approve on those cards, exactly as shown.")
+    + p("Stop deletes the kept key from this PC and forgets it. Cards you approve after that wait until you turn this on again, or approve them here while signed in.")
+    + `<button class="btn" id="custody-off" type="button" style="width:100%;max-width:320px">Stop</button>`;
+  else body = p("When this is on, this PC keeps your master key and signs only what you approve, exactly as the card shows it, with your fingerprint on the phone or here on the dashboard:")
+    + `<ul style="margin:0 0 10px 18px;padding:0"><li>setting up a new project under you;</li><li>letting another computer pass your phone's cards through the relay.</li></ul>`
+    + p("It never signs anything else. Every signature is written to a log on this PC, shown below.")
+    + p("The key is kept with Windows' protection for your account on this PC, so it is back after a restart without your password. Anyone who controls your Windows account on this PC could use it, as they can while you are signed in here.")
+    + p("Turning it on also lets your phone answer the fleet's own cards (where new projects are set up). That is signed once, now.")
+    + `<button class="btn primary" id="custody-on" type="button" style="width:100%;max-width:320px">Turn on</button>`;
+  return `
+    <div class="head"><div><h1>Let this PC sign what you approve on your phone <span class="badge ${d.on ? "good" : ""}">${d.on ? "On" : "Off"}</span></h1></div></div>
+    <div class="panel"><div class="row"><div style="flex:1;min-width:0">${body}
+      <div class="m" id="custody-msg" role="status" style="margin-top:8px"></div></div></div></div>
+    <h2>Last signatures</h2>
+    <div class="panel">${recent}</div>`;
+};
+
+function wireCustody() {
+  for (const [id, path] of [["#custody-on", "/api/custody/on"], ["#custody-off", "/api/custody/off"]]) {
+    const b = $(id);
+    if (!b) continue;
+    b.addEventListener("click", async () => {
+      b.disabled = true;
+      try {
+        const r = await api(path, { method: "POST" });
+        await render();
+        const m = $("#custody-msg");
+        if (m && r.on) m.textContent = r.note ? `On. Your phone cannot answer the fleet's cards yet: ${r.note}`
+          : r.phone_in_fleet_home ? "On. Your phone may now answer the fleet's cards." : "On.";
+        if (m && !r.on) m.textContent = "Stopped. The key is gone from this PC.";
+      } catch (err) {
+        const m = $("#custody-msg");
+        if (m) m.textContent = `Could not: ${err.message}`;
+        b.disabled = false;
+      }
+    });
+  }
+}
+
 /* ---------- Setup: project folders and another computer (M12) ---------- */
 
 const LANE_TEXT = {
@@ -4020,6 +4073,7 @@ async function render() {
   wireAllowance();
   wireGpu();
   wireLicence();
+  wireCustody();
   wireSetup();
 }
 

@@ -190,6 +190,14 @@ struct ProjectParam {
 fn find_project_route(current: &ProjectRoute, id: &str) -> Option<ProjectRoute> {
     // The index knows where projects actually are; the scan below only knows what sits
     // next to this one.
+    // The fleet home is no project in the index, but its cards (custody, ADR 0039) are
+    // answered here like any other.
+    if id == ferryman_channel::fleethome::PROJECT
+        && let Some(root) = ferryman_channel::ferry::find_root()
+        && ferryman_channel::fleethome::exists(&root)
+    {
+        return Some(ferryman_channel::fleethome::route(&root));
+    }
     if let Some(root) = ferryman_channel::ferry::find_root()
         && let Some(entry) = root
             .projects()
@@ -482,6 +490,9 @@ pub fn router(state: DashboardState) -> Router {
         .route("/api/team/invite", post(invite_teammate))
         .route("/api/questions/{id}/answer", post(answer_question))
         .route("/api/phone/signer", post(make_phone_signer))
+        .route("/api/custody", get(custody_get))
+        .route("/api/custody/on", post(custody_on))
+        .route("/api/custody/off", post(custody_off))
         .route("/api/approvals", get(approvals))
         .route("/api/master/init", post(master_init))
         .route("/api/master/claim-all", post(master_claim_all))
@@ -687,6 +698,8 @@ pub async fn serve(state: DashboardState, addr: std::net::SocketAddr) -> anyhow:
         println!("Paste it into the sign-up form. It is not stored, is never sent to you");
         println!("over HTTP, and stops working as soon as one operator exists.\n");
     }
+    // The custodian: holds the master's key only if the switch was turned on (ADR 0039).
+    crate::custody::start();
     axum::serve(listener, router(state))
         .with_graceful_shutdown(shutdown_signal())
         .await?;
@@ -2266,7 +2279,7 @@ struct SignerBody {
 }
 
 /// What the phone may do for its master, renewed from the phone each time (ADR 0039).
-const PHONE_SCOPES: &[&str] = &[
+pub(crate) const PHONE_SCOPES: &[&str] = &[
     ferryman_channel::delegation::IMPROVE,
     ferryman_channel::delegation::REVIEW,
     ferryman_channel::delegation::ORDERS,
@@ -2306,6 +2319,66 @@ async fn make_phone_signer(
         &body,
     )
     .map(Json)
+}
+
+fn custody_root() -> Result<ferryman_channel::ferry::Root, DashboardError> {
+    ferryman_channel::ferry::find_root().ok_or_else(|| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "no ferry root on this computer".to_string(),
+        )
+    })
+}
+
+/// GET /api/custody - the "Let this PC sign what you approve on your phone" switch: whether
+/// this PC can hold the key, whether it does, and the last signatures (ADR 0039, card 285).
+async fn custody_get(
+    State(state): State<DashboardState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, DashboardError> {
+    let current = session_identity(&state, &headers)?;
+    let root = custody_root()?;
+    let fleet = ferryman_channel::fleethome::route(&root);
+    let is_master = ferryman_channel::master::read_master(&fleet)
+        .ok()
+        .flatten()
+        .is_some_and(|m| m.master.eq_ignore_ascii_case(current.name()));
+    let mut log = crate::custody::log(&root);
+    let recent: Vec<_> = log.drain(log.len().saturating_sub(10)..).rev().collect();
+    Ok(Json(json!({
+        "available": crate::custody::available(),
+        "unavailable": crate::custody::UNAVAILABLE,
+        "on": crate::custody::is_on(),
+        "kept": crate::custody::kept(&root),
+        "is_master": is_master,
+        "recent": recent,
+    })))
+}
+
+/// POST /api/custody/on - keep the signed-in master's key on this PC (DPAPI, this Windows
+/// account) and sign with it exactly the custody cards they approve.
+async fn custody_on(
+    State(state): State<DashboardState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, DashboardError> {
+    let current = session_identity(&state, &headers)?;
+    let root = custody_root()?;
+    let on = crate::custody::turn_on(&root, &current)
+        .map_err(|error| (StatusCode::FORBIDDEN, format!("{error:#}")))?;
+    Ok(Json(
+        json!({ "on": true, "phone_in_fleet_home": on.phone_in_fleet_home, "note": on.note }),
+    ))
+}
+
+/// POST /api/custody/off - delete the kept key and drop it from memory.
+async fn custody_off(
+    State(state): State<DashboardState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, DashboardError> {
+    session_identity(&state, &headers)?;
+    let root = custody_root()?;
+    let was = crate::custody::turn_off(&root).map_err(internal)?;
+    Ok(Json(json!({ "on": false, "was_on": was })))
 }
 
 /// The work of [`make_phone_signer`], apart from finding this machine's keys.
@@ -2461,6 +2534,13 @@ fn phone_signer(
                 format!("write {}: {error}", path.display()),
             )
         })?;
+    // The fleet home too, `improve` only: its cards (custody) are answered from the phone.
+    if ferryman_channel::fleethome::exists(root)
+        && let Err(error) =
+            crate::custody::admit_phone(root, &fleet, current, &[delegation::IMPROVE.to_string()])
+    {
+        problems.push(format!("fleet: {error:#}"));
+    }
     Ok(json!({
         "key_list": list,
         "name": phone,
@@ -2572,6 +2652,20 @@ async fn answer_question(
         )
         .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, format!("{error:#}")))?;
     }
+    // A custody card (fleet home) approved here is done now, with this session's key: the
+    // same exact-words check and the same log as the custodian's.
+    let custody = if recorded.answer == "Approve"
+        && (question.kind == crate::custody::SETUP || question.kind == crate::custody::RELAY_HOME)
+        && let Some(root) = ferryman_channel::ferry::find_root()
+    {
+        crate::custody::run(&root, &current)
+            .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, format!("{error:#}")))?
+            .into_iter()
+            .flat_map(|line| line.signed)
+            .collect()
+    } else {
+        Vec::new()
+    };
     let _ = ferryman_channel::ledger::append_ledger_entry(
         &route,
         &current,
@@ -2588,6 +2682,7 @@ async fn answer_question(
         "id": id,
         "answer": recorded.answer,
         "answered_at": recorded.answered_at.to_rfc3339(),
+        "signed": custody,
     })))
 }
 
@@ -2905,10 +3000,16 @@ async fn approvals(State(state): State<DashboardState>) -> Json<Value> {
     let mut items: Vec<(chrono::DateTime<chrono::Utc>, Value)> = Vec::new();
     let mut routes: Vec<ProjectRoute> = ferryman_channel::ferry::find_root()
         .map(|root| {
-            root.projects()
+            let mut routes: Vec<ProjectRoute> = root
+                .projects()
                 .iter()
                 .filter_map(|entry| entry.route(&root).ok().map(|(route, _)| route))
-                .collect()
+                .collect();
+            // The fleet home's cards: custody (set up a project, a relay home).
+            if ferryman_channel::fleethome::exists(&root) {
+                routes.push(ferryman_channel::fleethome::route(&root));
+            }
+            routes
         })
         .unwrap_or_default();
     if !routes
