@@ -411,7 +411,7 @@ class MainActivity : AppCompatActivity() {
                     val down = e is java.io.IOException || (e is Api.Refused && e.code >= 500)
                     if (!down || !Signer.ready(this)) throw e
                     relayKey = Signer.openKey(this)
-                    runOnUiThread { relayMode = true; screen = Screen.Home; refresh() }
+                    runOnUiThread { relayMode = true; notice = AWAY; screen = Screen.Home; refresh() }
                     return@background
                 }
                 // Opened now, inside this fingerprint's 30 seconds: if beastly drops out later
@@ -437,10 +437,11 @@ class MainActivity : AppCompatActivity() {
                 Api.approvals(Vault.base(this), t)
             } catch (e: java.io.IOException) {
                 // Home computer out of reach, but this phone is a signer: carry on through ferryvps, calmly.
-                if (relayKey == null) throw e
-                runOnUiThread { relayMode = true; offline = false; notice = AWAY; refreshFromRelay() }
+                if (!Signer.ready(this)) throw e
+                runOnUiThread { busy = false; toRelay() }
                 return@background
             }
+            sendQueued(t)
             val list = (0 until arr.length()).map { n ->
                 val o = arr.getJSONObject(n)
                 val opts = o.optJSONArray("options")
@@ -449,7 +450,62 @@ class MainActivity : AppCompatActivity() {
                     (0 until (opts?.length() ?: 0)).map { opts!!.getString(it) }.ifEmpty { listOf("Approve", "Decline") },
                 )
             }
-            runOnUiThread { items = list; busy = false; offline = false; error = null; Why.detail = ""; updated = System.currentTimeMillis() }
+            runOnUiThread {
+                val waiting = queued().map { it.getString("key") }.toSet()
+                items = list.filter { it.key !in waiting }
+                busy = false; offline = false; error = null; Why.detail = ""; updated = System.currentTimeMillis()
+            }
+        }
+    }
+
+    /** Beastly is out of reach: carry on through ferryvps (ADR 0039). The keys that open the
+     *  asks need a fingerprint from the last 30 seconds, so without them it asks for one. */
+    private fun toRelay() {
+        if (relayKey != null) {
+            relayMode = true; offline = false; notice = AWAY
+            refreshFromRelay()
+        } else {
+            relayMode = false; token = null
+            notice = "Your home computer isn't reachable. Open Ferry with your fingerprint to carry on through ferryvps."
+            screen = Screen.Locked
+        }
+    }
+
+    // Answers that could not be sent yet: kept on the phone, sent by themselves, never asked again.
+    private fun queued(): List<JSONObject> = try {
+        val a = JSONArray(getSharedPreferences("ferry", MODE_PRIVATE).getString("queued", "[]"))
+        (0 until a.length()).map { a.getJSONObject(it) }
+    } catch (e: Exception) {
+        emptyList()
+    }
+
+    private fun setQueued(q: List<JSONObject>) =
+        getSharedPreferences("ferry", MODE_PRIVATE).edit().putString("queued", JSONArray(q).toString()).apply()
+
+    private fun queue(item: Item, answer: String) = setQueued(
+        queued().filter { it.getString("key") != item.key } + JSONObject()
+            .put("key", item.key).put("project", item.project).put("id", item.id)
+            .put("title", item.title).put("why", item.why).put("answer", answer),
+    )
+
+    private fun unqueue(key: String) = setQueued(queued().filter { it.getString("key") != key })
+
+    /** Straight to beastly, on a background thread that just reached it. */
+    private fun sendQueued(t: String) {
+        for (q in queued()) {
+            try {
+                Api.answer(Vault.base(this), t, q.getString("project"), q.getString("id"), q.getString("answer"))
+            } catch (e: java.io.IOException) {
+                return
+            } catch (e: Api.Refused) {
+                // Already answered elsewhere, or the question is gone: nothing left to send.
+            }
+            unqueue(q.getString("key"))
+            runOnUiThread {
+                history = (listOf(Past(Item(q.getString("project"), q.getString("id"), q.getString("title"), q.getString("why"), emptyList()).who,
+                    q.getString("title"), q.getString("answer"), System.currentTimeMillis(), "Sent when your computer was back.")) + history).take(20)
+                saveHistory(history)
+            }
         }
     }
 
@@ -457,11 +513,27 @@ class MainActivity : AppCompatActivity() {
         val key = relayKey ?: return
         busy = true
         background {
+            // Home again? Then straight to it.
+            val t = token
+            if (t != null && runCatching { Api.approvals(Vault.base(this), t) }.isSuccess) {
+                runOnUiThread { relayMode = false; notice = null; refresh() }
+                return@background
+            }
             val asks = Relay.asks(key)
             runOnUiThread {
                 relayAsks = asks.associateBy { "${it.project}/${it.id}" }
+                val waiting = queued()
+                val carried = waiting.filter { it.getString("key") in relayAsks }
+                val held = waiting.size - carried.size
                 items = asks.map { Item(it.project, it.id, it.text, "", it.options.ifEmpty { listOf("Approve", "Decline") }) }
+                    .filter { i -> waiting.none { it.getString("key") == i.key } }
                 busy = false; offline = false; error = null; Why.detail = ""; updated = System.currentTimeMillis()
+                if (held > 0) notice = (if (held == 1) "1 answer needs" else "$held answers need") +
+                    " your home computer. It goes by itself when the computer is back."
+                carried.firstOrNull()?.let { q ->
+                    val item = Item(q.getString("project"), q.getString("id"), q.getString("title"), q.getString("why"), emptyList())
+                    deliverByRelay(item, q.getString("answer"))
+                }
             }
         }
     }
@@ -512,10 +584,13 @@ class MainActivity : AppCompatActivity() {
             try {
                 Api.answer(Vault.base(this), t, item.project, item.id, answer)
             } catch (e: java.io.IOException) {
-                // Never let a lost answer look sent: the question stays, with a plain line why.
+                // Never lost and never asked again: kept on the phone, sent through ferryvps or
+                // to the computer as soon as one is reachable.
+                queue(item, answer)
                 runOnUiThread {
-                    error = "Your answer to ${item.who} (${done(answer)}) didn't reach your computer. The question is still here: answer it again once you're connected."
-                    refresh()
+                    items = items.filter { it.key != item.key }
+                    if (Signer.ready(this)) toRelay()
+                    else notice = "Your answer to ${item.who} (${done(answer)}) is kept on this phone. It goes to your computer by itself when it's back."
                 }
                 return@background
             }
@@ -529,11 +604,23 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun deliverByRelay(item: Item, answer: String) {
-        val ask = relayAsks[item.key] ?: return
+        val ask = relayAsks[item.key] ?: run { queue(item, answer); return }
         val send = {
             background {
-                Relay.answer(this, ask, answer)
+                try {
+                    Relay.answer(this, ask, answer)
+                } catch (e: java.io.IOException) {
+                    queue(item, answer)
+                    runOnUiThread {
+                        items = items.filter { it.key != item.key }
+                        notice = "Your answer to ${item.who} (${done(answer)}) is kept on this phone. It goes by itself when the phone is online again."
+                    }
+                    return@background
+                }
+                unqueue(item.key)
+                val more = queued().any { it.getString("key") in relayAsks }
                 runOnUiThread {
+                    if (more) refreshFromRelay()
                     history = (listOf(Past(item.who, item.title, answer, System.currentTimeMillis(), "Sent through the relay; it applies when a computer is on.")) + history).take(20)
                     saveHistory(history)
                     items = items.filter { it.key != item.key }
@@ -950,6 +1037,7 @@ class MainActivity : AppCompatActivity() {
                 if (error == null) Text("Your questions stay hidden until you unlock.", color = Muted, fontSize = 14.sp, textAlign = TextAlign.Center)
                 Spacer(Modifier.height(28.dp))
                 error?.let { ErrorBox(it); Spacer(Modifier.height(16.dp)) }
+                if (error == null) notice?.let { NoticeBox(it) { notice = null }; Spacer(Modifier.height(16.dp)) }
                 Button(
                     onClick = { unlock() }, enabled = !busy,
                     modifier = Modifier.fillMaxWidth().height(58.dp), shape = RoundedCornerShape(16.dp),
