@@ -96,6 +96,26 @@ enum RelayCommand {
     },
 }
 
+#[derive(Subcommand, Debug, Clone)]
+enum CustodyCommand {
+    /// File a custody card in the fleet home. Signs nothing with the master's key.
+    Ask {
+        #[command(subcommand)]
+        what: CustodyAsk,
+    },
+    /// Whether this PC keeps the master's key, and the last things it signed.
+    Status,
+}
+
+#[derive(Subcommand, Debug, Clone)]
+enum CustodyAsk {
+    /// "Set up <project> under you": master, the fleet's workers, the phone.
+    Setup { project: String },
+    /// "Let <machine> pass your phone's cards and answers through the relay". Run it on
+    /// that machine: it signs its own relay keys beside the card.
+    RelayHome { machine: String },
+}
+
 /// Carrying one human identity between the machines that person works from.
 #[derive(Subcommand, Clone)]
 enum Operator {
@@ -779,6 +799,12 @@ enum Command {
     Relay {
         #[command(subcommand)]
         command: RelayCommand,
+    },
+    /// The custodian (ADR 0039, card 285): beastly signs with the master's key exactly what
+    /// the master approved on a card. File those cards, or see what it signed.
+    Custody {
+        #[command(subcommand)]
+        command: CustodyCommand,
     },
     /// Print this project's persistent memory — the synced memory bank and the
     /// durable append-only log — so an agent that has lost its context (or a
@@ -5511,6 +5537,7 @@ async fn run(cli: Cli) -> Result<()> {
             let state = ferryman_server::relay::RelayState::open(&dir, &master, &master_key)?;
             ferryman_server::relay::serve(state, listen).await?;
         }
+        Command::Custody { command } => custody(command)?,
         Command::Relay {
             command: RelayCommand::Sync { url, every },
         } => loop {
@@ -15957,6 +15984,65 @@ fn keep_leads_while_busy(routes: Vec<(ferryman_channel::ProjectRoute, String)>) 
             }
         });
     });
+}
+
+fn custody(command: CustodyCommand) -> Result<()> {
+    use ferryman_server::custody;
+    let root = ferryman_channel::ferry::find_root().context("no ferry root here or above")?;
+    match command {
+        CustodyCommand::Ask { what } => {
+            let me = ferryman_ops::fleethome::machine_identity(&root)?;
+            let (id, new) = match what {
+                CustodyAsk::Setup { project } => custody::ask_setup(&root, &me, &project)?,
+                CustodyAsk::RelayHome { machine } => {
+                    if !ferryman_channel::canonical_agent_name(me.name())
+                        .eq_ignore_ascii_case(&machine)
+                    {
+                        bail!(
+                            "run this on {machine}: only it can vouch for its own relay keys                              (this machine is {})",
+                            me.name()
+                        );
+                    }
+                    let encryption = ferryman_channel::secrets::EncryptionIdentity::load_or_create(
+                        me.name(),
+                        &root.fleet_local(),
+                    )?;
+                    custody::ask_relay_home(&root, &me, &encryption.public_key_hex())?
+                }
+            };
+            println!(
+                "{} card {id} in the fleet home: approve it on the phone or the dashboard",
+                if new { "filed" } else { "already filed:" }
+            );
+        }
+        CustodyCommand::Status => {
+            println!(
+                "custody: {}",
+                if !custody::available() {
+                    custody::UNAVAILABLE
+                } else if custody::kept(&root) {
+                    "on (this PC keeps the master's key for approved actions)"
+                } else {
+                    "off"
+                }
+            );
+            let log = custody::log(&root);
+            for line in log.iter().rev().take(10) {
+                println!(
+                    "  {}  {}  {}  by {}: {}",
+                    line.at.format("%Y-%m-%d %H:%M"),
+                    line.project,
+                    line.question,
+                    line.answered_by,
+                    line.signed.join("; ")
+                );
+            }
+            if log.is_empty() {
+                println!("  nothing signed yet");
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

@@ -126,10 +126,13 @@ pub fn home(root: &ferryman_channel::ferry::Root) -> Result<Home> {
         std::fs::write(&mark, list.issued_at.to_rfc3339())?;
     }
     // Only projects this master masters: another master's ask text never goes to the phone.
+    // The fleet home too: its cards (custody: set up a project, a relay home) are the
+    // master's, and a new project has no master of its own to answer in.
     let routes = root
         .projects()
         .iter()
         .filter_map(|entry| entry.route(root).ok().map(|(route, _)| route))
+        .chain(std::iter::once(fleet.clone()))
         .filter(|route| {
             ferryman_channel::master::read_master(route)
                 .ok()

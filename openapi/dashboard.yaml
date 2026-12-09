@@ -298,6 +298,35 @@ paths:
         '400': {description: a key is not what it says, or a name the relay would not take}
         '401': {description: no active session}
         '403': {description: the signed-in person is not the fleet's master}
+  /api/custody:
+    get:
+      summary: The "Let this PC sign what you approve on your phone" switch (ADR 0039, card 285)
+      description: >
+        Whether this PC can keep the master's key (Windows only), whether it holds it now,
+        whether a kept key is on disk, whether the signed-in person is the fleet's master, and
+        the last ten lines of the custody log (what was signed, for which card, answered by whom).
+      responses:
+        '200': {description: '`available`, `unavailable`, `on`, `kept`, `is_master`, `recent`'}
+        '401': {description: no active session}
+  /api/custody/on:
+    post:
+      summary: Turn the custodian on
+      description: >
+        Fleet master only. Keeps the signed-in master's key on this PC under Windows DPAPI
+        (this Windows account), holds it, and from then on signs exactly the custody cards
+        (project-setup, relay-home) the master approves on the phone or here. The first time,
+        it also lets the phone answer the fleet home's cards (an `improve` delegation there).
+      responses:
+        '200': {description: '`on`, `phone_in_fleet_home`, `note`'}
+        '401': {description: no active session}
+        '403': {description: not Windows, or the signed-in person is not the fleet's master}
+  /api/custody/off:
+    post:
+      summary: Turn the custodian off
+      description: Deletes the kept key and drops it from memory.
+      responses:
+        '200': {description: '`on` (false), `was_on`'}
+        '401': {description: no active session}
         '409': {description: another phone holds the name, or no project took the phone}
   /api/master/init:
     post:

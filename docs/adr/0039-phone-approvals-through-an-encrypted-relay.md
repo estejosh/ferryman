@@ -231,3 +231,54 @@ What this does not defend against, beyond the list above: a peer who can write t
 can delete an answer or a change file, which undoes that derived effect (the same limit as any
 signed record in a synced folder); and a replaced phone key no longer verifies the old phone's
 approvals, so the master re-approves what should stand.
+
+## Amendment, 9 Dec 2026 (card 285): custody
+
+Josh, 9 Dec, card 285: "Yes, key service on beastly." Some approvals cannot be carried by the
+answer alone, because what they make needs the master's own signature: setting up a new
+project (it has no master yet, so nothing in it can delegate) and changing the relay key list
+(the relay and every home check it against the master's key). Beastly may now hold the
+master's key and sign exactly those, and only after the master approved them.
+
+- **The custodian** runs inside the dashboard process on beastly, which the watchdog already
+  keeps alive (`dashboard_watch`). Every 30 seconds it reads the fleet home's custody cards. A
+  card counts only when `questions::approved` holds: an Approve from the master's own key (the
+  dashboard) or from the phone's key under its `improve` delegation, bound by `shown` to the
+  words the verifier writes itself. It then does that action once with the master's key.
+- **What it may sign**, and nothing else (there is no call that signs bytes for a caller):
+  - `project-setup`, id `setup-<project>`: "Set up <project> under you: you become its master,
+    the fleet's workers may work it, and your phone may answer its cards." It declares the
+    master, grants the head project's workers (as `ferry intake accept` does), pins the focus,
+    and delegates the phone in that project (the scopes "make this phone a signer" grants).
+  - `relay-home`, id `relay-home-<machine>`: "Let <machine> pass your phone's cards and answers
+    through the relay, as <first home> does." It signs a relay key list adding that machine as
+    a home, with the keys the machine signed for itself beside the card
+    (`fleet/custody/relay-home-<machine>.json`, which counts only if the master admitted that
+    machine to the fleet and the key is the one the fleet roster holds).
+  The cards are asked in the fleet home, which the master masters (`ferry custody ask setup
+  <project>`, `ferry custody ask relay-home <machine>` run on that machine). The relay sync now
+  serves the fleet home's cards to the phone, and the dashboard lists and answers them; an
+  Approve on the dashboard is done at once with the signed-in key, by the same code.
+- **The switch.** The dashboard's "This PC signs" page (`/#custody`, usable from the phone over
+  Tailscale) has a one-time "Turn on". It keeps the signed-in master's key on beastly and holds
+  it; the first time, it also signs the phone's `improve` delegation in the fleet home (the one
+  bootstrap done by hand). "Stop" deletes the kept key and drops it from memory. The passphrase
+  goes from the browser to beastly over Tailscale, never through the relay. Windows only.
+- **Storage.** The seed is sealed (XChaCha20-Poly1305) in `fleet/local/custody.dpapi`, which is
+  never synced, under a random wrapping key kept in Windows Credential Manager, which Windows
+  protects with DPAPI for Josh's account. So the key is back after a reboot without the
+  passphrase, and work does not stop.
+- **The log.** Every action is one JSON line in `fleet/local/custody.log`: time, project,
+  card, action, who answered (`josh via phone-josh`), and what was signed (or why nothing
+  was). The log is also the record that an approval was done, so nothing is signed twice.
+  `ferry custody status` and the switch page show the last lines.
+
+### The trade-off
+
+- A stolen copy of the key file is useless off beastly's Windows account: the wrapping key
+  never leaves Josh's DPAPI-protected credentials there.
+- Anyone who controls Josh's Windows account on beastly can use the key, and so can anything
+  that compromises beastly while the dashboard runs. That was already true while Josh was
+  signed in to the dashboard; with the switch on it is true all the time. The custodian limits
+  what it will sign, not what an attacker with the account could do with the key.
+- Stop removes both halves. Turning it off is the answer to a lost or suspect beastly.
