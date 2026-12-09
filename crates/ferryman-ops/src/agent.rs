@@ -1551,6 +1551,10 @@ struct TaskHeartbeat {
     agent: String,
     run: String,
     pid: u32,
+    /// Signs the worker's presence, refreshed with every beat: a pass waits for its slowest
+    /// run (up to two hours), and a worker whose presence went quiet meanwhile was taken
+    /// for hung and killed with its claims (beastly, 8-9 Dec: 19 kills).
+    identity: Option<AgentIdentity>,
 }
 
 impl TaskHeartbeat {
@@ -1564,6 +1568,18 @@ impl TaskHeartbeat {
         };
         if let Err(error) = ferryman_channel::write_heartbeat(&self.route, &heartbeat) {
             tracing::warn!("could not write heartbeat for {}: {error:#}", self.order_id);
+        }
+        if let Some(identity) = &self.identity {
+            // Rate-limited inside: at most one write per PRESENCE_REFRESH_SECS.
+            let _ = ferryman_channel::receipts::refresh_presence(
+                &self.route,
+                identity,
+                &ferryman_channel::receipts::machine_label(),
+                env!("CARGO_PKG_VERSION"),
+                None,
+                crate::governor::paused().is_some(),
+                chrono::Utc::now(),
+            );
         }
     }
 }
@@ -3349,6 +3365,21 @@ pub async fn work_once(
             }
         };
     }
+    // Claims this machine holds and has not worked yet: ones left from earlier passes (a
+    // failed or backed-off run keeps its claim) plus this pass's. New orders are claimed only
+    // while that stays within the width plus one, so a stuck or slow worker cannot sit on
+    // dozens of orders others could do (beastly, 8-9 Dec: 30-40 claims released per kill).
+    let mut held_ahead = waiting
+        .iter()
+        .filter(|task| {
+            matches!(
+                task.state(),
+                TaskState::Claimed { .. }
+                    | TaskState::ChangesRequested { .. }
+                    | TaskState::Stale { .. }
+            )
+        })
+        .count();
     for task in waiting {
         let id = task.order.id.clone();
         // Trust boundary: never act on an order whose signature does not verify.
@@ -3393,6 +3424,9 @@ pub async fn work_once(
                 if next_engine(route, config, &task, &[]).is_err() {
                     continue;
                 }
+                if held_ahead > width {
+                    continue;
+                }
                 or_settle!(
                     ferryman_channel::claim_order(route, &id, &config.agent),
                     None
@@ -3418,11 +3452,14 @@ pub async fn work_once(
                 // attempted, in a chain whose whole value is recording what happened, is
                 // worse than no entry: it is evidence for something untrue.
                 or_settle!(append_claim_entry(route, &identity, config, &id), Some(&id));
+                held_ahead += 1;
                 batch.push(task);
                 if batch.len() >= width {
-                    acted +=
+                    let done =
                         run_batch(route, config, &identity, std::mem::take(&mut batch), report)
                             .await;
+                    held_ahead = held_ahead.saturating_sub(done);
+                    acted += done;
                 }
             }
             // clippy would fold this `if` into a match guard. A guard cannot hold an
@@ -3433,9 +3470,11 @@ pub async fn work_once(
             | TaskState::Stale { .. } => {
                 batch.push(task);
                 if batch.len() >= width {
-                    acted +=
+                    let done =
                         run_batch(route, config, &identity, std::mem::take(&mut batch), report)
                             .await;
+                    held_ahead = held_ahead.saturating_sub(done);
+                    acted += done;
                 }
             }
             // The operator ended this one. The only thing left to do is stop holding it,
@@ -5400,6 +5439,7 @@ async fn do_work(
         agent: config.agent.clone(),
         run: ferryman_channel::new_run_id(),
         pid: 0,
+        identity: Some(identity.clone()),
     };
     // The read receipt, at the last moment before the engine is given the order: from
     // here on the order is being acted on, not merely sitting on this machine. Best
@@ -10243,6 +10283,33 @@ engine.coder.model = "big-coder"
     }
 
     /// With the default of one, a pass does what it always did: one order at a time.
+    /// A worker whose runs keep failing keeps their claims (they are retried), but it does
+    /// not go on claiming more: at most its width plus one held and not worked.
+    #[tokio::test]
+    async fn a_worker_that_cannot_finish_does_not_hoard_claims() {
+        hermetic_machine();
+        let comms = tempfile::tempdir().unwrap();
+        let config_text = format!(
+            "{SWARM_BASE}engines = [\"down\"]
+             engine.down.base_url = \"fake://down\"
+             engine.down.model = \"m\"
+"
+        );
+        let (route, config) = swarm_channel(comms.path(), "hoard-a", &[], &config_text);
+        for id in ["hoard-b", "hoard-c", "hoard-d", "hoard-e", "hoard-f"] {
+            swarm_order(&route, id, &[]);
+        }
+        for _ in 0..3 {
+            let _ = work_once(&route, &config, &crate::Silent).await;
+        }
+        let held = ferryman_channel::list_tasks(&route)
+            .unwrap()
+            .iter()
+            .filter(|task| task.holder() == Some("wisp"))
+            .count();
+        assert!(held <= 2, "width 1 holds at most 2 claims, held {held}");
+    }
+
     #[tokio::test]
     async fn with_max_parallel_one_orders_run_one_after_another() {
         hermetic_machine();
@@ -10410,10 +10477,21 @@ engine.coder.model = "big-coder"
         swarm_order(&route, "sw6-b", &[]);
         swarm_order(&route, "sw6-c", &[]);
         swarm_repo(&route);
-        // The branch the order's worktree would create already exists, so `git worktree
-        // add -b` refuses.
+        // The branch the order's worktree needs is checked out somewhere else, so git
+        // refuses to check it out again. (A branch merely left behind is reused instead.)
         let branch = ferryman_channel::worktree::branch_name("sw6-b", "wisp");
-        run_git(&route.workspace, &["branch", &branch]);
+        let elsewhere = tempfile::tempdir().unwrap();
+        let elsewhere = elsewhere.path().join("elsewhere");
+        run_git(
+            &route.workspace,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                &branch,
+                elsewhere.to_str().unwrap(),
+            ],
+        );
 
         let first = work_once(&route, &config, &crate::Silent).await.unwrap();
 

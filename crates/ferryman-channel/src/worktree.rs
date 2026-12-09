@@ -354,21 +354,46 @@ pub fn create_worktree(repo: &Path, order_id: &str, agent: &str) -> Result<(Path
             repo.display()
         );
     }
-    let status = crate::proc::command("git")
+    let path = dir.to_str().context("worktree path is not valid UTF-8")?;
+    // The branch can outlive its checkout: a worker killed mid-run, or a revision whose
+    // worktree was tidied away after hand-in. `add -b` then refused it on every retry
+    // (beastly, 8-9 Dec: 134 times, idle-ish's order among them). Its commits may be the
+    // earlier revision's work, so it is checked out again rather than deleted.
+    let kept = crate::proc::command("git")
         .args([
             "-C",
             repo_dir,
-            "worktree",
-            "add",
-            "-b",
-            &branch,
-            dir.to_str().context("worktree path is not valid UTF-8")?,
-            &base,
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            END_OF_OPTIONS,
         ])
+        .arg(format!("refs/heads/{branch}"))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .status()
-        .with_context(|| format!("git worktree add -b {branch} {base}"))?;
+        .is_ok_and(|status| status.success());
+    if kept {
+        let _ = crate::proc::command("git")
+            .args(["-C", repo_dir, "worktree", "prune"])
+            .stderr(Stdio::null())
+            .status();
+    }
+    let mut add = crate::proc::command("git");
+    add.args(["-C", repo_dir, "worktree", "add"]);
+    if kept {
+        add.args([path, &branch]);
+    } else {
+        add.args(["-b", &branch, path, &base]);
+    }
+    let status = add
+        .status()
+        .with_context(|| format!("git worktree add {branch} from {base}"))?;
     if !status.success() {
-        bail!("git worktree add -b {branch} {base} failed");
+        bail!(
+            "git worktree add {branch} ({}) failed",
+            if kept { "kept branch" } else { base.as_str() }
+        );
     }
     Ok((dir, branch))
 }
@@ -811,6 +836,31 @@ mod tests {
         full.extend_from_slice(args);
         let status = crate::proc::command("git").args(&full).status().unwrap();
         assert!(status.success(), "git {args:?} failed");
+    }
+
+    /// A branch whose checkout is gone (a killed worker, a tidied revision) is checked out
+    /// again, with its commits, instead of `add -b` failing on every retry.
+    #[test]
+    fn a_branch_left_without_its_checkout_is_checked_out_again() {
+        let repo = temp_repo();
+        run_git(&repo, &["branch", "-M", "main"]);
+        let (dir, branch) = create_worktree(&repo, "ENG-11", "wisp").unwrap();
+        fs::write(dir.join("work.txt"), "earlier revision").unwrap();
+        run_git(&dir, &["add", "work.txt"]);
+        run_git(&dir, &["commit", "-q", "-m", "earlier revision"]);
+        let kept = head_of(&dir).unwrap();
+        run_git(
+            &repo,
+            &["worktree", "remove", "--force", dir.to_str().unwrap()],
+        );
+        assert!(!dir.exists());
+
+        let (again, same) = create_worktree(&repo, "ENG-11", "wisp").unwrap();
+        assert_eq!(same, branch);
+        assert_eq!(head_of(&again).unwrap(), kept, "the earlier commit is kept");
+        assert!(again.join("work.txt").exists());
+        let _ = remove_worktree(&repo, &branch);
+        let _ = fs::remove_dir_all(&repo);
     }
 
     #[test]
