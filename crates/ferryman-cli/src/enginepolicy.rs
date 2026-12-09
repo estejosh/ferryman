@@ -764,13 +764,20 @@ fn ask_cards(which: &ImproveProject, change: &policy::PolicyChange) -> Result<()
     let me = ferryman_ops::identity::machine_name()?;
     let mut filed = 0;
     for (project, channel, attachment) in projects(which)? {
-        let route = match ferryman_channel::route_for(&channel) {
-            Ok(route) => route,
-            Err(error) => {
-                println!("  {project}: skipped - {error:#}");
-                continue;
+        // A channel-only stand-in: the channel folder holds no checkout settings, so
+        // `route_for` on it fails, and a card needs only the channel and the roster.
+        let route = ferryman_channel::route_for(&channel).unwrap_or_else(|_| {
+            ferryman_channel::ProjectRoute {
+                project_id: project.clone(),
+                workspace: channel.clone(),
+                attachment: attachment.clone(),
+                communications: channel.clone(),
+                shared_remote: String::new(),
+                git_remote: String::new(),
+                git_visibility: String::new(),
+                agents: ferryman_channel::read_agent_roster(&channel).unwrap_or_default(),
             }
-        };
+        });
         let masters = ferryman_channel::master::read_master(&route)
             .ok()
             .flatten()
