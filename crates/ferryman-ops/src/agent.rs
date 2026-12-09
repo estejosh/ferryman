@@ -10484,7 +10484,13 @@ engine.coder.model = "big-coder"
         let elsewhere = elsewhere.path().join("elsewhere");
         run_git(
             &route.workspace,
-            &["worktree", "add", "-b", &branch, elsewhere.to_str().unwrap()],
+            &[
+                "worktree",
+                "add",
+                "-b",
+                &branch,
+                elsewhere.to_str().unwrap(),
+            ],
         );
 
         let first = work_once(&route, &config, &crate::Silent).await.unwrap();
