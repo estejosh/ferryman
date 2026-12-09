@@ -154,7 +154,12 @@ pub fn ask_list(machine: &str, routes: &[ProjectRoute]) -> AskList {
         .flat_map(|route| {
             questions::pending(route)
                 .into_iter()
-                .filter(|q| questions::on_the_phone(&q.kind))
+                // Every kind but the digest (ADR 0039, 9 Dec 2026); an engine-policy card
+                // asked before its change was written down exactly stays on the dashboard.
+                .filter(|q| {
+                    questions::on_the_phone(&q.kind)
+                        && ferryman_channel::policy::phone_ready(route, q)
+                })
                 .map(|q| Ask {
                     project: route.project_id.clone(),
                     id: q.id,
@@ -497,20 +502,18 @@ mod tests {
     }
 
     #[test]
-    fn answers_that_sign_more_stay_off_the_phone() {
+    fn every_kind_but_the_digest_goes_to_the_phone() {
+        assert!(!questions::on_the_phone(questions::DIGEST));
         for kind in [
-            questions::DIGEST,
             questions::POLICY,
+            questions::POLICY_CHANGE,
             questions::HEAD,
             questions::SEAT,
             questions::DELEGATE_REVIEW,
-        ] {
-            assert!(!questions::on_the_phone(kind), "{kind}");
-        }
-        for kind in [
             questions::CLARIFY,
             questions::MERGE,
             questions::ACCESS,
+            questions::CONTRACT,
             "release",
         ] {
             assert!(questions::on_the_phone(kind), "{kind}");

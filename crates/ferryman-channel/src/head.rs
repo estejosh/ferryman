@@ -118,6 +118,27 @@ pub fn record_said_via(
 pub enum Order {
     Said(Said),
     Message(Box<Message>),
+    /// The master's Approve on the card that proposed this agent (question `head-<agent>`,
+    /// words [`approval_text`]), from the dashboard or the phone, carried whole so every
+    /// machine checks it (ADR 0039, 9 Dec 2026).
+    Approval(Box<Approval>),
+}
+
+/// A head card and the master's answer to it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Approval {
+    pub question: crate::questions::Question,
+    pub answer: crate::questions::Answer,
+}
+
+/// The words of the card that asks the master to make `agent` head of `project`: exactly
+/// what an Approve does.
+#[must_use]
+pub fn approval_text(agent: &str, project: &str) -> String {
+    format!(
+        "Make {} head agent of {project}",
+        crate::canonical_agent_name(agent)
+    )
 }
 
 impl Order {
@@ -126,6 +147,7 @@ impl Order {
         match self {
             Self::Said(said) => &said.id,
             Self::Message(message) => &message.id,
+            Self::Approval(approval) => &approval.question.id,
         }
     }
 
@@ -134,6 +156,7 @@ impl Order {
         match self {
             Self::Said(said) => said.at,
             Self::Message(message) => message.created_at,
+            Self::Approval(approval) => approval.answer.answered_at,
         }
     }
 
@@ -143,6 +166,7 @@ impl Order {
         match self {
             Self::Said(said) => Some(&said.who),
             Self::Message(message) => message.signed_by.as_deref(),
+            Self::Approval(approval) => Some(&approval.answer.by),
         }
     }
 
@@ -158,6 +182,7 @@ impl Order {
                     .find_map(|key| payload.get(key).and_then(|v| v.as_str()))
                     .map_or_else(|| payload.to_string(), str::to_owned),
             },
+            Self::Approval(approval) => approval.question.text.clone(),
         }
     }
 
@@ -165,11 +190,18 @@ impl Order {
         match self {
             Self::Said(said) => &said.project_id,
             Self::Message(message) => &message.project_id,
+            Self::Approval(approval) => &approval.question.project_id,
         }
     }
 
     /// Signed by `master`, by the key the channel knows them by, for this project.
-    fn is_the_masters(&self, master: &str, project_id: &str, roster: &[AgentRoute]) -> bool {
+    fn is_the_masters(
+        &self,
+        channel: &Path,
+        master: &str,
+        project_id: &str,
+        roster: &[AgentRoute],
+    ) -> bool {
         if self.project_id() != project_id
             || !self.by().is_some_and(|by| by.eq_ignore_ascii_case(master))
         {
@@ -185,12 +217,29 @@ impl Order {
                 roster,
             ),
             Self::Message(message) => crate::verify_message(message, roster),
+            // The card said exactly "make <agent> head", its asker signed it, and the answer
+            // carries an effect: the master's own key, or their phone under its delegation.
+            Self::Approval(approval) => {
+                let route = crate::questions::route_at(channel, project_id, roster.to_vec());
+                let (question, answer) = (&approval.question, &approval.answer);
+                let exact = question
+                    .id
+                    .strip_prefix("head-")
+                    .is_some_and(|agent| question.text == approval_text(agent, project_id));
+                return exact
+                    && answer.answer == "Approve"
+                    && crate::questions::question_holds(&route, question)
+                    && crate::questions::carries_effect(&route, question, answer);
+            }
         };
         check == SignatureCheck::Valid
     }
 
     /// Whether these words are about `agent`: addressed to it, or naming it.
     fn names(&self, agent: &str) -> bool {
+        if let Self::Approval(approval) = self {
+            return approval.question.id == format!("head-{}", crate::canonical_agent_name(agent));
+        }
         if let Self::Message(message) = self
             && message.recipient.eq_ignore_ascii_case(agent)
         {
@@ -227,9 +276,17 @@ fn head_payload(head: &Head) -> String {
     )
 }
 
-fn holds(head: &Head, project_id: &str, master: &str, roster: &[AgentRoute]) -> bool {
+fn holds(
+    channel: &Path,
+    head: &Head,
+    project_id: &str,
+    master: &str,
+    roster: &[AgentRoute],
+) -> bool {
     head.project_id == project_id
-        && head.order.is_the_masters(master, project_id, roster)
+        && head
+            .order
+            .is_the_masters(channel, master, project_id, roster)
         && head.order.names(&head.agent)
         && crate::check_signature(
             Some(&head.agent),
@@ -269,7 +326,7 @@ pub fn current(channel: &Path, project_id: &str) -> Result<Option<Head>> {
         let Ok(head) = serde_json::from_slice::<Head>(&fs::read(&path)?) else {
             continue;
         };
-        if holds(&head, project_id, &master, &roster)
+        if holds(channel, &head, project_id, &master, &roster)
             && best
                 .as_ref()
                 .is_none_or(|best| head.order.at() > best.order.at())
@@ -303,7 +360,7 @@ pub fn held_at(channel: &Path, project_id: &str, agent: &str, at: DateTime<Utc>)
         .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
         .filter_map(|path| fs::read(path).ok())
         .filter_map(|bytes| serde_json::from_slice::<Head>(&bytes).ok())
-        .filter(|head| holds(head, project_id, &master, &roster) && head.order.at() <= at)
+        .filter(|head| holds(channel, head, project_id, &master, &roster) && head.order.at() <= at)
         .max_by_key(|head| head.order.at())
         .is_some_and(|head| head.agent.eq_ignore_ascii_case(agent))
 }
@@ -331,7 +388,18 @@ fn orders(channel: &Path, project_id: &str) -> Vec<Order> {
         .into_iter()
         .filter_map(|bytes| serde_json::from_slice::<Message>(&bytes).ok())
         .map(|message| Order::Message(Box::new(message)));
-    said.chain(messages).collect()
+    let route = crate::questions::route_at(
+        channel,
+        project_id,
+        crate::read_agent_roster(channel).unwrap_or_default(),
+    );
+    let approvals = crate::questions::list_with_prefix(&route, "head-")
+        .into_iter()
+        .filter_map(|(question, _)| {
+            let answer = crate::questions::stored_answer(&route, &question.id)?;
+            Some(Order::Approval(Box::new(Approval { question, answer })))
+        });
+    said.chain(messages).chain(approvals).collect()
 }
 
 /// Take the role the master gave this agent.
@@ -361,7 +429,7 @@ pub fn claim(
             .into_iter()
             .filter(|order| {
                 order.at() > Utc::now() - Duration::days(LOOKBACK_DAYS)
-                    && order.is_the_masters(&master, project_id, &roster)
+                    && order.is_the_masters(channel, &master, project_id, &roster)
                     && order.names(name)
             })
             .max_by_key(Order::at)
@@ -372,7 +440,7 @@ pub fn claim(
                 )
             })?,
     };
-    if !order.is_the_masters(&master, project_id, &roster) {
+    if !order.is_the_masters(channel, &master, project_id, &roster) {
         bail!("those words were not signed by {master}, {project_id}'s master");
     }
     if !order.names(name) {
@@ -391,7 +459,7 @@ pub fn claim(
             .sign(head_payload(&head).as_bytes())
             .to_bytes(),
     );
-    if !holds(&head, project_id, &master, &roster) {
+    if !holds(channel, &head, project_id, &master, &roster) {
         bail!(
             "{name}'s key is not the one {project_id}'s channel knows it by, so no machine \
              would honour this claim"

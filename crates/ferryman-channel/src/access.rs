@@ -299,7 +299,9 @@ pub fn level_of(channel: &Path, project_id: &str, agent: &str) -> Level {
 
 /// The level of each of `names` (canonical), computed once over one read of the channel.
 ///
-/// Order: the master is Orchestrator; then the master's explicit grant; then a name that
+/// Order: the master is Orchestrator; then the master's explicit grant; then a seat, app or
+/// unadmitted name the master approved on its seat card ([`crate::seat::approved`]) is a
+/// Member; then a name that
 /// registered as an app ([`APP_ROLE`]) is a Worker; then the current head is Orchestrator; then a name the master has not admitted is a Worker as soon as the
 /// project has any Worker grant (the roster is unsigned and trusted on first use, so a
 /// Worker that registered a fresh name would otherwise start as a Member); else Member.
@@ -325,13 +327,18 @@ fn resolve_levels(channel: &Path, project_id: &str, names: &[String]) -> BTreeMa
         .ok()
         .flatten()
         .map(|head| canonical_agent_name(&head.agent));
+    let questions = crate::questions::route_at(channel, project_id, roster.clone());
     names
         .iter()
         .map(|name| {
+            let held_back = apps.contains(name) || (restrict && !admitted.contains(name));
             let level = if master.as_deref() == Some(name.as_str()) {
                 Level::Orchestrator
             } else if let Some(grant) = grants.get(name) {
                 grant.level
+            } else if held_back && crate::seat::approved(&questions, name) {
+                // The master's Approve on the seat's card, from the dashboard or the phone.
+                Level::Member
             } else if apps.contains(name) {
                 Level::Worker
             } else if head.as_deref() == Some(name.as_str()) {

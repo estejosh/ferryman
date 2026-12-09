@@ -347,11 +347,28 @@ pub enum IntakeCommand {
     },
 }
 
-/// Once the project is set up (in the ferry root), seat it with ONE master signing: every
-/// identity on the head's roster (the fleet's live workers, the head, and the connector
-/// that asked) goes on its roster with the master's grant, and it joins the fleet focus.
-/// Not set up yet: nothing to seat, and no signing is asked for.
-fn seat(project: &str) -> Result<()> {
+/// File the card that asks the master to seat `requester` as a Member of the set-up
+/// `project`: the exact action, approved on the phone or the dashboard (ADR 0039). Asked by
+/// this machine's agent in that project. Returns the card's id when it is there.
+fn ask_seat(route: &ProjectRoute, requester: &str) -> Result<String> {
+    let me = ferryman_ops::identity::machine_name()?;
+    let Some(identity) = AgentIdentity::load_existing(&me, &route.attachment)? else {
+        bail!("{me} has no key in {}", route.project_id);
+    };
+    ferryman_channel::seat::ask_approval(route, &identity, requester)?;
+    Ok(format!(
+        "seat-{}",
+        ferryman_channel::canonical_agent_name(requester)
+    ))
+}
+
+/// Once the project is set up (in the ferry root), seat it. First, always, a card for the
+/// master: seat the requester as a Member, approved on the phone or the dashboard. Then,
+/// only where the master's key is at hand (unlocked here, or a person at this terminal),
+/// ONE master signing: every identity on the head's roster (the fleet's live workers, the
+/// head, and the connector that asked) goes on its roster with the master's grant, and it
+/// joins the fleet focus. Not set up yet: nothing to seat, and no signing is asked for.
+fn seat(project: &str, requester: Option<&str>) -> Result<()> {
     use ferryman_ops::fleet;
     let Some(root) = ferryman_channel::ferry::find_root() else {
         return Ok(());
@@ -364,11 +381,37 @@ fn seat(project: &str) -> Result<()> {
     else {
         return Ok(());
     };
-    if !root.read().projects.iter().any(|e| e.project_id == project) {
+    let Some(entry) = root
+        .read()
+        .projects
+        .into_iter()
+        .find(|e| e.project_id == project)
+    else {
         println!(
             "not set up yet: run `ferry enable`, then `ferry intake accept {project}` again to seat it"
         );
         return Ok(());
+    };
+    if let Some(requester) = requester {
+        match entry
+            .route(&root)
+            .and_then(|(route, _)| ask_seat(&route, requester))
+        {
+            Ok(id) => println!(
+                "  card {id}: \"{}\" - approve it on the phone or the dashboard",
+                ferryman_channel::seat::approval_text(project, requester)
+            ),
+            Err(why) => println!("  no seat card filed for {requester}: {why:#}"),
+        }
+    }
+    {
+        use std::io::IsTerminal;
+        if crate::held_operator().is_none() && !std::io::stdin().is_terminal() {
+            println!(
+                "  the master's key is not here: the seat waits for that card, and the fleet's                  workers are enrolled the next time this runs where the key is"
+            );
+            return Ok(());
+        }
     }
     let master = fleet::dominant_master(&root).context("no master to sign with")?;
     let identities: Vec<fleet::Identity> = ferryman_channel::read_agent_roster(&head.channel)?
@@ -442,7 +485,8 @@ pub fn command(command: IntakeCommand) -> Result<()> {
             println!(
                 "accepted '{project}': it is in line; set it up with `ferry enable` and seat its app"
             );
-            seat(&project)?;
+            let requester = read(&dir, &project)?.map(|request| request.by);
+            seat(&project, requester.as_deref())?;
         }
         IntakeCommand::Reject {
             project,
@@ -494,6 +538,47 @@ mod tests {
             "a sweep with no key must not move the deadline on"
         );
         assert!(notify_head(&head, None, &request).is_err());
+    }
+
+    /// Accepting a join files the master's seat card for the requester, the exact action,
+    /// so the phone or the dashboard can approve it with no master key at this machine.
+    #[test]
+    fn accepting_a_join_files_the_seat_card() {
+        let dir = tempfile::tempdir().unwrap();
+        let communications = dir.path().join("comms");
+        std::fs::create_dir_all(&communications).unwrap();
+        let mut route = ProjectRoute {
+            project_id: "prism".into(),
+            workspace: dir.path().join("prism"),
+            attachment: dir.path().join("attachment"),
+            communications,
+            shared_remote: String::new(),
+            git_remote: String::new(),
+            git_visibility: String::new(),
+            agents: Vec::new(),
+        };
+        let josh = AgentIdentity::from_seed("josh", [1; 32]);
+        let me = ferryman_ops::identity::machine_name().unwrap();
+        let machine = AgentIdentity::load_or_create(&me, &route.attachment).unwrap();
+        for identity in [&josh, &machine] {
+            let agent = ferryman_channel::AgentRoute {
+                name: identity.name().into(),
+                role: "operator".into(),
+                capabilities: Vec::new(),
+                public_key: Some(identity.public_key_hex()),
+                encryption_key: None,
+            };
+            ferryman_channel::register_agent(&route, &agent).unwrap();
+            route.agents.push(agent);
+        }
+        ferryman_channel::master::initialize_master(&route, &josh, "josh").unwrap();
+
+        let id = ask_seat(&route, "prism-chat").unwrap();
+        assert_eq!(id, "seat-prism-chat");
+        let card = ferryman_channel::questions::read(&route, &id).unwrap();
+        assert_eq!(card.kind, ferryman_channel::questions::SEAT);
+        assert_eq!(card.text, "Seat prism-chat as a Member of prism.");
+        assert_eq!(card.options, ["Approve", "Decline"]);
     }
 
     #[test]

@@ -437,6 +437,46 @@ pub fn active(
         .then_some(delegation)
 }
 
+/// The words of the card that asks the master to let `agent` review in `project`
+/// (question `review-<agent>`): exactly what an Approve grants.
+#[must_use]
+pub fn review_text(agent: &str, project: &str) -> String {
+    format!(
+        "Let {} accept or send back hand-ins on {project} for you. It reviews under your          name in this project only and can never accept its own work.",
+        crate::canonical_agent_name(agent)
+    )
+}
+
+/// A `review` delegation the master gave on a card rather than as a file: their Approve to
+/// `review-<signer>`, from the dashboard or the phone (ADR 0039, 9 Dec 2026). It stands
+/// until the master revokes the agent, or signs a delegation file for it after the answer
+/// (which then decides alone).
+fn review_by_card(
+    communications: &Path,
+    project_id: &str,
+    actor: &str,
+    signer: &str,
+) -> Option<Authority> {
+    let roster = crate::read_agent_roster(communications).ok()?;
+    let route = crate::questions::route_at(communications, project_id, roster.clone());
+    let agent = crate::canonical_agent_name(signer);
+    let answer = crate::questions::approved(
+        &route,
+        &format!("review-{agent}"),
+        &review_text(&agent, project_id),
+        "Approve",
+    )?;
+    let superseded =
+        read(communications, signer).is_some_and(|file| file.issued_at > answer.answered_at);
+    (answer.by.eq_ignore_ascii_case(actor)
+        && !superseded
+        && !crate::master::is_revoked_in(communications, &roster, &agent))
+    .then(|| Authority::Delegated {
+        principal: answer.by.clone(),
+        delegate: agent,
+    })
+}
+
 /// May `signer` take an action in `scope` under `actor`'s name?
 #[must_use]
 pub fn authority(
@@ -450,6 +490,25 @@ pub fn authority(
     if actor.eq_ignore_ascii_case(signer) {
         return Authority::Own;
     }
+    let by_file = authority_by_file(communications, project_id, actor, signer, scope, now);
+    if scope == REVIEW
+        && !by_file.allowed()
+        && let Some(card) = review_by_card(communications, project_id, actor, signer)
+    {
+        return card;
+    }
+    by_file
+}
+
+/// [`authority`] from the delegation file alone.
+fn authority_by_file(
+    communications: &Path,
+    project_id: &str,
+    actor: &str,
+    signer: &str,
+    scope: &str,
+    now: DateTime<Utc>,
+) -> Authority {
     let Some(delegation) = read(communications, signer) else {
         return Authority::Refused(format!("{signer} holds no delegation from {actor}"));
     };

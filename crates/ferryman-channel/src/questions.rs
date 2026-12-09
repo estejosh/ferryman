@@ -44,26 +44,33 @@ pub const ACCESS: &str = "access";
 /// it cost. A notice; its one button only says it was read.
 pub const DIGEST: &str = "digest";
 /// A proposal that an agent be head of the project: Approve or Decline. The question id is
-/// `head-<agent>`. Approving makes the master's dashboard sign the words that name the agent,
-/// which the agent then claims; see [`crate::head`].
+/// `head-<agent>` and its words are [`crate::head::approval_text`]. An Approve from the
+/// master's own key (dashboard) or their phone counts as the master naming the agent; see
+/// [`crate::head`].
 pub const HEAD: &str = "head";
-/// A chat seat waiting to become a Member: Approve or Decline. The question id is
-/// `seat-<alias>`. Approving makes the master's dashboard sign the seat's Member grant, so
-/// the master taps once and never needs a terminal; see [`crate::seat::approve`].
+/// A seat waiting to become a Member: Approve or Decline. The question id is `seat-<alias>`
+/// and its words are [`crate::seat::approval_text`]. An Approve from the dashboard or the
+/// phone makes the seat a Member; see [`crate::seat::approved`].
 pub const SEAT: &str = "seat";
 
-/// The master lets the project's head agent accept or send back hand-ins under the
-/// master's name: Approve or Decline. The question id is `review-<agent>`. Approving makes
-/// the master's dashboard sign a `review` delegation to that agent in this project only; it
-/// still never accepts its own work. See [`crate::delegation`].
+/// The master lets an agent accept or send back hand-ins under the master's name: Approve or
+/// Decline. The question id is `review-<agent>` and its words are
+/// [`crate::delegation::review_text`]. An Approve from the dashboard or the phone is a
+/// `review` delegation to that agent in this project only; it still never accepts its own
+/// work. See [`crate::delegation::authority`].
 pub const DELEGATE_REVIEW: &str = "delegate-review";
+/// One exact change to the engine policy, proposed for the master: Approve or Decline. The
+/// change is written beside it ([`crate::policy::ask_change`]) and its words say exactly
+/// what it does; an Approve applies exactly that, and never the adversary's terms.
+pub const POLICY_CHANGE: &str = "policy-change";
 
-/// Whether a question of this kind may be answered on the phone through the relay. The
-/// kinds whose dashboard answer signs something more (a policy, a head, a seat, a review
-/// delegation) stay on the dashboard, and the digest is a notice.
+/// Whether a question of this kind may be answered on the phone through the relay. Every
+/// kind but the digest, which is a notice (ADR 0039, 9 Dec 2026: an owner who must be at
+/// the PC to sign is not served by Ferryman). Each phone answer names what it was shown, so
+/// it signs exactly the action on the card.
 #[must_use]
 pub fn on_the_phone(kind: &str) -> bool {
-    ![DIGEST, POLICY, HEAD, SEAT, DELEGATE_REVIEW].contains(&kind)
+    kind != DIGEST
 }
 
 /// The agent a [`DELEGATE_REVIEW`] question would let review, read from its id.
@@ -270,7 +277,7 @@ pub fn list_raw(route: &ProjectRoute) -> Vec<(Question, bool)> {
     out
 }
 
-fn question_holds(route: &ProjectRoute, question: &Question) -> bool {
+pub(crate) fn question_holds(route: &ProjectRoute, question: &Question) -> bool {
     question.project_id == route.project_id
         && question.asked_by.eq_ignore_ascii_case(&question.signed_by)
         && check_signature(
@@ -307,6 +314,95 @@ fn answer_holds(route: &ProjectRoute, question: &Question, answer: &Answer) -> b
             &answer_payload(answer),
             &route.agents,
         ) == SignatureCheck::Valid
+}
+
+/// A route for a channel read by path alone (an access level, a head, a delegation, a
+/// policy), so the answers in it can be checked.
+pub(crate) fn route_at(
+    channel: &std::path::Path,
+    project_id: &str,
+    roster: Vec<crate::AgentRoute>,
+) -> ProjectRoute {
+    ProjectRoute {
+        project_id: project_id.to_string(),
+        workspace: PathBuf::new(),
+        attachment: PathBuf::new(),
+        communications: channel.to_path_buf(),
+        shared_remote: String::new(),
+        git_remote: String::new(),
+        git_visibility: String::new(),
+        agents: roster,
+    }
+}
+
+/// The answer file for `id`, as written, checked or not.
+pub(crate) fn stored_answer(route: &ProjectRoute, id: &str) -> Option<Answer> {
+    serde_json::from_slice(&fs::read(answer_path(route, id)).ok()?).ok()
+}
+
+/// Whether `answer` may carry an effect by itself (ADR 0039, 9 Dec 2026): the master's,
+/// given after the ask, and signed either by the master's own key (the dashboard) or by a
+/// phone key (P-256, Keystore) under the master's `improve` delegation that names what it
+/// was shown. A machine-held delegate's answer (a bridge) never does: it records a word,
+/// and whatever it should change that bridge signs itself.
+///
+/// The phone's delegation is judged at the time of the answer, so an approval outlives the
+/// delegation's expiry; a revocation of it, or of the phone, ends it.
+pub(crate) fn carries_effect(route: &ProjectRoute, question: &Question, answer: &Answer) -> bool {
+    let Ok(Some(master)) = crate::master::read_master(route) else {
+        return false;
+    };
+    if answer.question_id != question.id
+        || answer.project_id != route.project_id
+        || !answer.by.eq_ignore_ascii_case(&master.master)
+        || answer.answered_at.timestamp() < question.asked_at.timestamp()
+        || answer
+            .shown
+            .as_ref()
+            .is_some_and(|shown| *shown != shown_hash(question))
+        || check_signature(
+            Some(&answer.signed_by),
+            Some(&answer.signature),
+            &answer_payload(answer),
+            &route.agents,
+        ) != SignatureCheck::Valid
+    {
+        return false;
+    }
+    if answer.signed_by.eq_ignore_ascii_case(&master.master) {
+        return true;
+    }
+    let phone = route
+        .agents
+        .iter()
+        .find(|agent| agent.name.eq_ignore_ascii_case(&answer.signed_by))
+        .and_then(|agent| agent.public_key.as_deref())
+        .is_some_and(delegation::is_phone_key);
+    answer.shown.is_some()
+        && phone
+        && delegation::authority(
+            &route.communications,
+            &route.project_id,
+            &answer.by,
+            &answer.signed_by,
+            delegation::IMPROVE,
+            answer.answered_at,
+        )
+        .allowed()
+}
+
+/// The master's `yes` to exactly the action `text` states, asked under `id`: the answer,
+/// when one stands that [`carries_effect`]. The words are the verifier's own, made from
+/// what it is checking, so an asker cannot show one action and have another approved: the
+/// answer's `shown` binds the words, and the words must be these.
+#[must_use]
+pub fn approved(route: &ProjectRoute, id: &str, text: &str, yes: &str) -> Option<Answer> {
+    let question = read(route, id)?;
+    if question.text != text.trim() {
+        return None;
+    }
+    let answer = stored_answer(route, id)?;
+    (answer.answer == yes && carries_effect(route, &question, &answer)).then_some(answer)
 }
 
 /// One question by id, when it verifies.
@@ -455,9 +551,12 @@ pub fn accept_signed(route: &ProjectRoute, answer: &Answer) -> Result<Accepted> 
     }
     if !on_the_phone(&question.kind) {
         return Ok(Accepted::Refused(format!(
-            "{} is a {} question, answered on the dashboard only",
+            "{} is a {} notice, not a question",
             answer.question_id, question.kind
         )));
+    }
+    if let Some(why) = held_back(route, &question, &answer.answer) {
+        return Ok(Accepted::Refused(why));
     }
     if !answer_holds(route, &question, answer) {
         return Ok(Accepted::Refused(format!(
@@ -467,6 +566,27 @@ pub fn accept_signed(route: &ProjectRoute, answer: &Answer) -> Result<Accepted> 
     }
     crate::atomic_json(&answer_path(route, &question.id), answer)?;
     Ok(Accepted::Filed)
+}
+
+/// Why a phone answer cannot take effect yet, when it cannot: an engine-policy question
+/// asked before its changes were written down exactly (only the dashboard can apply that
+/// one), or a contract Lock the adversary stands against (the dashboard's override does
+/// that). Refused, the question stays open for another tap.
+fn held_back(route: &ProjectRoute, question: &Question, answer: &str) -> Option<String> {
+    if !crate::policy::phone_ready(route, question) {
+        return Some(format!(
+            "{} was asked before its policy change was written down exactly; answer it on              the dashboard",
+            question.id
+        ));
+    }
+    if question.kind == CONTRACT
+        && answer.eq_ignore_ascii_case(crate::interface::LOCK)
+        && let Some(contract) = crate::interface::contract_for_question(route, &question.id)
+    {
+        let (policy, _) = crate::policy::effective(&route.communications, &route.project_id);
+        return crate::adversary::lock_refusal(route, &policy, &contract);
+    }
+    None
 }
 
 /// What [`accept_signed`] did with an answer.
@@ -844,25 +964,348 @@ mod tests {
             Accepted::Refused(_)
         ));
 
-        // A kind whose answer signs more is never filed from the phone.
+        // The digest is a notice: nothing from the phone is filed against it.
         ask(
             &route,
             &wisp,
-            "p1",
-            POLICY,
-            "Block the free tier?",
-            &options,
+            "d1",
+            DIGEST,
+            "Yesterday's improvements",
+            &["Read".to_string()],
             None,
         )
         .unwrap();
-        let p1 = read(&route, "p1").unwrap();
-        let policy = phone_answer(&route, &phone, "p1", Some(shown_hash(&p1)));
-        fs::remove_file(answer_path(&route, "p1")).unwrap();
+        let d1 = read(&route, "d1").unwrap();
+        let mut read_it = phone_answer(&route, &phone, "d1", Some(shown_hash(&d1)));
+        fs::remove_file(answer_path(&route, "d1")).unwrap();
+        read_it.answer = "Read".into();
+        read_it.signature = phone_sign(&phone, &answer_payload(&read_it));
         assert!(matches!(
-            accept_signed(&route, &policy).unwrap(),
+            accept_signed(&route, &read_it).unwrap(),
             Accepted::Refused(_)
         ));
-        assert!(!answer_path(&route, "p1").exists());
+        assert!(!answer_path(&route, "d1").exists());
+    }
+
+    /// The phone's Approve to a card, as the relay files it: signed by the phone key, naming
+    /// what it was shown.
+    fn approve_on_phone(
+        route: &ProjectRoute,
+        key: &p256::ecdsa::SigningKey,
+        id: &str,
+        option: &str,
+    ) -> Accepted {
+        let question = read(route, id).unwrap();
+        let mut answer = Answer {
+            question_id: id.into(),
+            project_id: route.project_id.clone(),
+            answer: option.into(),
+            by: "josh".into(),
+            answered_at: Utc::now(),
+            signed_by: "phone-josh".into(),
+            signature: String::new(),
+            shown: Some(shown_hash(&question)),
+        };
+        answer.signature = phone_sign(key, &answer_payload(&answer));
+        accept_signed(route, &answer).unwrap()
+    }
+
+    /// A channel mastered by josh, with wisp asking, grouchly an agent, prism-chat a seat and
+    /// josh's phone delegated `improve`, as "make this phone a signer" leaves it.
+    fn phone_fleet(
+        dir: &Path,
+    ) -> (
+        ProjectRoute,
+        AgentIdentity,
+        AgentIdentity,
+        p256::ecdsa::SigningKey,
+    ) {
+        crate::licensing::use_machine_state_dir_per_thread(dir.join("state"));
+        let josh = person("josh", 1);
+        let wisp = person("wisp", 2);
+        let grouchly = person("grouchly", 3);
+        let mut route = route(dir, &[&josh, &wisp, &grouchly]);
+        let (phone, public) = phone_key(7);
+        for (name, role, key) in [
+            ("phone-josh", crate::DELEGATE_ROLE, public),
+            (
+                "prism-chat",
+                crate::access::SEAT_ROLE,
+                person("prism-chat", 4).public_key_hex(),
+            ),
+        ] {
+            let agent = AgentRoute {
+                name: name.into(),
+                role: role.into(),
+                capabilities: Vec::new(),
+                public_key: Some(key),
+                encryption_key: None,
+            };
+            crate::register_agent(&route, &agent).unwrap();
+            route.agents.push(agent);
+        }
+        delegation::grant(
+            &route.communications,
+            "demo",
+            &josh,
+            "phone-josh",
+            &[delegation::IMPROVE.to_string()],
+            Some(Utc::now() + chrono::Duration::days(30)),
+        )
+        .unwrap();
+        (route, wisp, grouchly, phone)
+    }
+
+    #[test]
+    fn a_phone_approve_seats_a_member_and_a_forged_or_inexact_one_does_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let (route, wisp, _, phone) = phone_fleet(dir.path());
+        let level = || crate::access::level_of(&route.communications, "demo", "prism-chat");
+        assert_eq!(
+            level(),
+            crate::access::Level::Worker,
+            "a seat starts as a Worker"
+        );
+        assert!(crate::seat::ask_approval(&route, &wisp, "prism-chat").unwrap());
+        assert_eq!(
+            read(&route, "seat-prism-chat").unwrap().text,
+            "Seat prism-chat as a Member of demo."
+        );
+
+        // Another P-256 key signing as the phone: refused at the door, and no Member even
+        // if the file is put there by hand.
+        let (thief, _) = phone_key(8);
+        assert!(matches!(
+            approve_on_phone(&route, &thief, "seat-prism-chat", "Approve"),
+            Accepted::Refused(_)
+        ));
+        let question = read(&route, "seat-prism-chat").unwrap();
+        let mut forged = Answer {
+            question_id: "seat-prism-chat".into(),
+            project_id: "demo".into(),
+            answer: "Approve".into(),
+            by: "josh".into(),
+            answered_at: Utc::now(),
+            signed_by: "phone-josh".into(),
+            signature: String::new(),
+            shown: Some(shown_hash(&question)),
+        };
+        forged.signature = phone_sign(&thief, &answer_payload(&forged));
+        crate::atomic_json(&answer_path(&route, "seat-prism-chat"), &forged).unwrap();
+        assert_eq!(level(), crate::access::Level::Worker);
+        // A worker's own key answering for josh.
+        forged.signed_by = "wisp".into();
+        forged.signature = wisp.sign_bytes(answer_payload(&forged).as_bytes());
+        crate::atomic_json(&answer_path(&route, "seat-prism-chat"), &forged).unwrap();
+        assert_eq!(level(), crate::access::Level::Worker);
+        fs::remove_file(answer_path(&route, "seat-prism-chat")).unwrap();
+
+        // The phone's own Approve: a Member on every machine that reads the channel.
+        assert_eq!(
+            approve_on_phone(&route, &phone, "seat-prism-chat", "Approve"),
+            Accepted::Filed
+        );
+        assert_eq!(level(), crate::access::Level::Member);
+
+        // A card whose words are not the exact action approves nothing.
+        let mut vague = read(&route, "seat-prism-chat").unwrap();
+        vague.text = "Let prism-chat help out.".into();
+        vague.signature = wisp.sign_bytes(question_payload(&vague).as_bytes());
+        crate::atomic_json(&question_path(&route, "seat-prism-chat"), &vague).unwrap();
+        fs::remove_file(answer_path(&route, "seat-prism-chat")).unwrap();
+        assert_eq!(
+            approve_on_phone(&route, &phone, "seat-prism-chat", "Approve"),
+            Accepted::Filed
+        );
+        assert_eq!(level(), crate::access::Level::Worker);
+    }
+
+    #[test]
+    fn a_phone_approve_names_a_head_and_lets_an_agent_review() {
+        let dir = tempfile::tempdir().unwrap();
+        let (route, wisp, grouchly, phone) = phone_fleet(dir.path());
+        let channel = route.communications.clone();
+
+        // Head: the agent claims on the phone's Approve, and every machine accepts the claim.
+        ask(
+            &route,
+            &wisp,
+            "head-grouchly",
+            HEAD,
+            &crate::head::approval_text("grouchly", "demo"),
+            &["Approve".to_string(), "Decline".to_string()],
+            None,
+        )
+        .unwrap();
+        assert!(crate::head::claim(&channel, "demo", &grouchly, None).is_err());
+        assert_eq!(
+            approve_on_phone(&route, &phone, "head-grouchly", "Approve"),
+            Accepted::Filed
+        );
+        let head = crate::head::claim(&channel, "demo", &grouchly, None).unwrap();
+        assert!(matches!(head.order, crate::head::Order::Approval(_)));
+        assert_eq!(
+            crate::head::current(&channel, "demo")
+                .unwrap()
+                .unwrap()
+                .agent,
+            "grouchly"
+        );
+        // Another agent cannot claim on it.
+        assert!(crate::head::claim(&channel, "demo", &wisp, Some("head-grouchly")).is_err());
+
+        // Review: an Approve is a `review` delegation in this project, and nothing more.
+        let review = || {
+            delegation::authority(
+                &channel,
+                "demo",
+                "josh",
+                "wisp",
+                delegation::REVIEW,
+                Utc::now(),
+            )
+        };
+        assert!(!review().allowed());
+        ask(
+            &route,
+            &grouchly,
+            "review-wisp",
+            DELEGATE_REVIEW,
+            &delegation::review_text("wisp", "demo"),
+            &["Approve".to_string(), "Decline".to_string()],
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            approve_on_phone(&route, &phone, "review-wisp", "Decline"),
+            Accepted::Filed
+        );
+        assert!(!review().allowed(), "Decline grants nothing");
+        fs::remove_file(answer_path(&route, "review-wisp")).unwrap();
+        assert_eq!(
+            approve_on_phone(&route, &phone, "review-wisp", "Approve"),
+            Accepted::Filed
+        );
+        assert!(review().allowed());
+        assert!(
+            !delegation::authority(
+                &channel,
+                "demo",
+                "josh",
+                "wisp",
+                delegation::IMPROVE,
+                Utc::now()
+            )
+            .allowed(),
+            "review only"
+        );
+    }
+
+    #[test]
+    fn a_phone_approved_policy_card_applies_exactly_its_change_and_keeps_the_adversary() {
+        use crate::policy::{self, AdversaryMode, Policy, PolicyChange, Role};
+        let dir = tempfile::tempdir().unwrap();
+        let (route, wisp, _, phone) = phone_fleet(dir.path());
+        let channel = route.communications.clone();
+        let josh = person("josh", 1);
+        policy::set_policy(
+            &channel,
+            "demo",
+            Some(Policy {
+                adversary: AdversaryMode::Blocking,
+                ..Policy::default()
+            }),
+            &josh,
+        )
+        .unwrap();
+        // A card may not touch the adversary's terms.
+        let mut sneaky = PolicyChange::default();
+        sneaky
+            .prefer
+            .insert("adversary".into(), vec!["name:cheap".into()]);
+        assert!(policy::ask_change(&route, &wisp, &sneaky).is_err());
+
+        let change = PolicyChange {
+            subscription_roles: Some(Role::BUILDING.to_vec()),
+            ..PolicyChange::default()
+        };
+        let (id, asked) = policy::ask_change(&route, &wisp, &change).unwrap();
+        assert!(asked);
+        let card = read(&route, &id).unwrap();
+        assert!(card.text.contains(
+            "let subscription engines do plan, build, review and chore work, only within each \
+             engine's weekly cap"
+        ));
+        assert!(policy::phone_ready(&route, &card));
+        assert!(
+            policy::effective(&channel, "demo")
+                .0
+                .subscription_roles
+                .is_empty()
+        );
+        assert_eq!(
+            approve_on_phone(&route, &phone, &id, "Approve"),
+            Accepted::Filed
+        );
+        let (now, _) = policy::effective(&channel, "demo");
+        assert_eq!(now.subscription_roles, Role::BUILDING.to_vec());
+        assert!(
+            now.protect_subscriptions,
+            "within each engine's cap, as the card said"
+        );
+        assert_eq!(
+            now.adversary,
+            AdversaryMode::Blocking,
+            "the adversary's terms stand"
+        );
+
+        // A Block on an engine-down card blocks exactly that engine.
+        let down = policy::EngineDown {
+            engine: "kimi",
+            model: None,
+            machine: "grouchly",
+            failures: 3,
+            error: "500",
+            orders: &[],
+            started: Utc::now(),
+            until: Utc::now() + chrono::Duration::hours(1),
+        };
+        assert!(policy::ask_engine_down(&route, &wisp, &down).unwrap());
+        let (engine_down, _) = list_with_prefix(&route, "engine-down-")
+            .into_iter()
+            .next()
+            .unwrap();
+        assert_eq!(
+            approve_on_phone(&route, &phone, &engine_down.id, "Block kimi"),
+            Accepted::Filed
+        );
+        let (now, _) = policy::effective(&channel, "demo");
+        assert!(
+            now.never.contains(&"name:kimi".to_string()),
+            "{:?}",
+            now.never
+        );
+        assert_eq!(now.subscription_roles, Role::BUILDING.to_vec());
+
+        // An older card, with no change written beside it, stays on the dashboard.
+        ask(
+            &route,
+            &wisp,
+            "free-tier-old",
+            POLICY,
+            "Block it?",
+            &["Block gemini".to_string(), "Keep using it".to_string()],
+            None,
+        )
+        .unwrap();
+        assert!(!policy::phone_ready(
+            &route,
+            &read(&route, "free-tier-old").unwrap()
+        ));
+        assert!(matches!(
+            approve_on_phone(&route, &phone, "free-tier-old", "Block gemini"),
+            Accepted::Refused(_)
+        ));
     }
 
     #[test]

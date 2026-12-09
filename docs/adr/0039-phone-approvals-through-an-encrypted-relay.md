@@ -181,3 +181,53 @@ until the steps below replace it.
 Someone who is not Josh runs `ferry enable`, pairs their phone with the code, switches
 their computer off, and approves an ask on their phone; when the computer is back the
 answer is in their channel. Josh's phone and machines kept working throughout.
+
+## Amendment, 9 Dec 2026: every approval is signable from the phone and from the PC
+
+Josh, 9 Dec: if the owner must be at their PC to sign, that defeats Ferryman's premise. This
+is a firm principle from now on:
+
+- **Requiring the owner to be at the PC to sign defeats Ferryman's premise.**
+- **Every approval type can be signed from the phone and from the PC** (the dashboard, and the
+  tray app, which opens the dashboard). No type may be limited to one of them.
+- **Each phone approval shows the exact action and needs a fingerprint every time.** The card
+  says in plain words what Approve does ("Seat prism-chat as a Member of prism.", "Make
+  grouchly head agent of hone", the exact engine-policy change), the answer's `shown` hash
+  binds those words, and the app asks for the fingerprint on every answer, naming it.
+- **No new feature may require the PC (or only the phone) to sign**, and reviewers must flag
+  any change that does.
+
+This replaces the old list of dashboard-only questions (engine policy, head, seat, review
+delegation; `questions::on_the_phone`). Only the daily digest stays off the phone, because
+it is a notice, not a question.
+
+### How a phone answer takes effect with no master key at home
+
+Nothing at home holds the master's key unattended, so the answer itself is the authority,
+and every machine checks it rather than trusting the machine that filed it:
+
+- An answer carries an effect only when it is the master's, given after the ask, and signed by
+  the master's own key (dashboard) or by a phone (P-256) key under the master's `improve`
+  delegation, naming what it was shown. A bridge's answer never does. The phone's delegation
+  is judged at the time of the answer, so an approval outlives the delegation's expiry; a
+  revocation ends it.
+- The verifier writes the card's words itself from what it checks and requires the card to
+  say exactly that, so an asker cannot show one action and have another approved.
+- Seat: an Approve to `seat-<alias>` makes the name a Member (a master-signed level still
+  comes first). Head: the agent claims on the Approve to `head-<agent>`, carried whole in its
+  head file. Review: an Approve to `review-<agent>` is a `review` delegation in that project
+  only, until the agent is revoked or a later delegation file decides. Contract: a Lock on the
+  contract's card locks exactly that digest; the adversary's say is taken when the phone
+  answer is filed, and on the dashboard by the normal lock.
+- Engine policy: each card that changes the policy has its exact change written beside it
+  (`policy-changes/<question>.json`) and spelled out on the card; an approval after the
+  signed policy applies exactly that, and never the adversary's terms. A card asked before
+  this existed stays on the dashboard. `ferry engines policy set ... --ask` files such a card.
+- The dashboard path is unchanged: it still signs the grant, the words, the delegation and
+  the policy with the master's key, and now locks or rejects a contract when its card is
+  answered there.
+
+What this does not defend against, beyond the list above: a peer who can write the channel
+can delete an answer or a change file, which undoes that derived effect (the same limit as any
+signed record in a synced folder); and a replaced phone key no longer verifies the old phone's
+approvals, so the master re-approves what should stand.

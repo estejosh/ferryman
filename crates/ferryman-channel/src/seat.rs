@@ -110,6 +110,50 @@ pub fn approve(route: &ProjectRoute, master: &AgentIdentity, alias: &str) -> Res
     crate::access::set_level(route, master, alias, Level::Member).map(|_| ())
 }
 
+/// The words of the card that asks the master to seat `alias` (question id `seat-<alias>`):
+/// exactly the action an Approve takes.
+#[must_use]
+pub fn approval_text(project: &str, alias: &str) -> String {
+    format!(
+        "Seat {} as a Member of {project}.",
+        canonical_agent_name(alias)
+    )
+}
+
+/// File the card that asks the master to seat `alias` as a Member. Approving it, on the
+/// dashboard or the phone, is the Member grant: see [`approved`]. Returns whether it was
+/// asked now.
+///
+/// # Errors
+/// As [`crate::questions::ask`].
+pub fn ask_approval(route: &ProjectRoute, asker: &AgentIdentity, alias: &str) -> Result<bool> {
+    let name = canonical_agent_name(alias);
+    crate::questions::ask(
+        route,
+        asker,
+        &format!("seat-{name}"),
+        crate::questions::SEAT,
+        &approval_text(&route.project_id, &name),
+        &["Approve".to_string(), "Decline".to_string()],
+        None,
+    )
+}
+
+/// Whether the master approved seating `alias` as a Member on its card, from the dashboard
+/// or the phone (ADR 0039, 9 Dec 2026). Every machine checks the answer itself; a master
+/// signed level for the name, when there is one, still comes first.
+#[must_use]
+pub fn approved(route: &ProjectRoute, alias: &str) -> bool {
+    let name = canonical_agent_name(alias);
+    crate::questions::approved(
+        route,
+        &format!("seat-{name}"),
+        &approval_text(&route.project_id, &name),
+        "Approve",
+    )
+    .is_some()
+}
+
 /// The names on the roster under [`SEAT_ROLE`], canonical.
 #[must_use]
 pub fn names(route: &ProjectRoute) -> Vec<String> {

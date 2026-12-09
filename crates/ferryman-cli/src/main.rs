@@ -7574,20 +7574,7 @@ fn seat_command(command: SeatCommand) -> Result<()> {
             let agent = ferryman_ops::identity::resolve(agent, &route.attachment)?;
             let identity = signing_identity(&route, &agent)?;
             let id = format!("seat-{}", ferryman_channel::canonical_agent_name(&alias));
-            let charter = ferryman_channel::seat::charter(&route, &alias)
-                .map(|c| c.text)
-                .unwrap_or_default();
-            let asked = ferryman_channel::questions::ask(
-                &route,
-                &identity,
-                &id,
-                ferryman_channel::questions::SEAT,
-                &format!(
-                    "Let the chat seat {alias} file requests on {project} as a Member. {charter}"
-                ),
-                &["Approve".to_string(), "Decline".to_string()],
-                None,
-            )?;
+            let asked = ferryman_channel::seat::ask_approval(&route, &identity, &alias)?;
             println!(
                 "{} {id} in {project}",
                 if asked { "asked" } else { "already asked" }
@@ -14029,7 +14016,7 @@ fn channel(command: Channel) -> Result<()> {
                         &identity,
                         &id,
                         ferryman_channel::questions::HEAD,
-                        &format!("Make {candidate} head agent of {}", route.project_id),
+                        &ferryman_channel::head::approval_text(&candidate, &route.project_id),
                         &["Approve".to_string(), "Decline".to_string()],
                         None,
                     )?;
@@ -14055,11 +14042,7 @@ fn channel(command: Channel) -> Result<()> {
                         &identity,
                         &id,
                         ferryman_channel::questions::DELEGATE_REVIEW,
-                        &format!(
-                            "Let {candidate} accept or send back hand-ins on {} for you
-It reviews under your name in this project only and can never accept its own work. Revoke it any time on the Teammates page.",
-                            route.project_id
-                        ),
+                        &ferryman_channel::delegation::review_text(&candidate, &route.project_id),
                         &["Approve".to_string(), "Decline".to_string()],
                         None,
                     )?;

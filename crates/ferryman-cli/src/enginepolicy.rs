@@ -180,6 +180,14 @@ pub(crate) enum PolicyCommand {
         ///   ferry engines policy set --bias 'nvidia*=3' --bias 'claude-sonnet*=2'
         #[arg(long, value_name = "SELECTOR=WEIGHT")]
         bias: Vec<String>,
+        /// Sign nothing: file a card that proposes exactly this change, for the master to
+        /// approve on the phone or the dashboard (ADR 0039). With `--all`, one card in each
+        /// project the fleet's master masters. Takes `--role`/`--prefer`,
+        /// `--protect-subscriptions` and `--allow-subscriptions-for`.
+        ///
+        ///   ferry engines policy set --all --allow-subscriptions-for plan,build,review,chore --ask
+        #[arg(long)]
+        ask: bool,
     },
     /// Go back to auto, signed.
     Clear {
@@ -551,7 +559,54 @@ pub(crate) async fn command(command: PolicyCommand) -> Result<()> {
             routing,
             threshold,
             bias,
+            ask,
         } => {
+            if ask {
+                let others = improve.is_some()
+                    || review.is_some()
+                    || !never.is_empty()
+                    || !machines.is_empty()
+                    || cap_usd.is_some()
+                    || never_applies_to.is_some()
+                    || auto_merge.is_some()
+                    || adversary.is_some()
+                    || !adversary_agents.is_empty()
+                    || !adversary_never.is_empty()
+                    || !effort.is_empty()
+                    || !width.is_empty()
+                    || routing.is_some()
+                    || !threshold.is_empty()
+                    || !bias.is_empty();
+                if others {
+                    bail!(
+                        "a card proposes --role/--prefer, --protect-subscriptions and                          --allow-subscriptions-for; sign the rest as the master"
+                    );
+                }
+                let mut change = policy::PolicyChange {
+                    protect_subscriptions,
+                    subscription_roles: parse_roles(
+                        "--allow-subscriptions-for",
+                        &allow_subscriptions_for,
+                    )?,
+                    ..policy::PolicyChange::default()
+                };
+                if !prefer.is_empty() {
+                    let roles: Vec<Role> = if roles.is_empty() {
+                        Role::BUILDING.to_vec()
+                    } else {
+                        roles
+                            .iter()
+                            .map(|role| Role::parse(role))
+                            .collect::<Result<_>>()?
+                    };
+                    for role in roles {
+                        change
+                            .prefer
+                            .insert(role.as_str().to_string(), prefer.clone());
+                    }
+                }
+                return ask_cards(&which, &change);
+            }
             let efforts = parse_efforts(&effort)?;
             let widths = parse_widths(&width)?;
             let thresholds = parse_thresholds(&threshold)?;
@@ -698,6 +753,50 @@ pub(crate) async fn command(command: PolicyCommand) -> Result<()> {
             sign_each(&which, "cleared - back to auto", |_, _, _| Ok(None))
         }
     }
+}
+
+/// File a card proposing exactly `change` in each project `which` means (`--all`: every
+/// project the fleet's master masters), asked by this machine's agent. Signs nothing.
+fn ask_cards(which: &ImproveProject, change: &policy::PolicyChange) -> Result<()> {
+    change.check()?;
+    let master = ferryman_channel::ferry::find_root()
+        .and_then(|root| ferryman_ops::fleet::dominant_master(&root));
+    let me = ferryman_ops::identity::machine_name()?;
+    let mut filed = 0;
+    for (project, channel, attachment) in projects(which)? {
+        let route = match ferryman_channel::route_for(&channel) {
+            Ok(route) => route,
+            Err(error) => {
+                println!("  {project}: skipped - {error:#}");
+                continue;
+            }
+        };
+        let masters = ferryman_channel::master::read_master(&route)
+            .ok()
+            .flatten()
+            .map(|declared| declared.master);
+        if which.all && (masters.is_none() || masters != master) {
+            continue;
+        }
+        let Some(identity) = ferryman_channel::AgentIdentity::load_existing(&me, &attachment)?
+        else {
+            println!("  {project}: skipped - {me} has no key in this project");
+            continue;
+        };
+        match policy::ask_change(&route, &identity, change) {
+            Ok((id, true)) => {
+                filed += 1;
+                println!("  {project}: card {id} filed");
+            }
+            Ok((id, false)) => println!("  {project}: card {id} was already filed"),
+            Err(error) => println!("  {project}: skipped - {error:#}"),
+        }
+    }
+    println!(
+        "{filed} card(s) filed: \"{}\". Approving one, on the phone or the dashboard,          changes exactly that in its project.",
+        change.describe()
+    );
+    Ok(())
 }
 
 /// Sign `change` of each project's current policy as its master. `None` is auto.

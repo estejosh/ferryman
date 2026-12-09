@@ -396,6 +396,26 @@ fn check_lock(route: &ProjectRoute, contract: &InterfaceContract) -> LockCheck {
     }
 }
 
+/// The master's Lock on the contract's own card, from the dashboard or the phone (ADR 0039,
+/// 9 Dec 2026): the card names the contract's digest, so the answer locks exactly what it
+/// showed. Read as a lock by every machine; the adversary's say was taken when the answer was
+/// filed ([`crate::questions::accept_signed`], or [`lock`] on the dashboard).
+fn locked_by_card(route: &ProjectRoute, contract: &InterfaceContract) -> Option<Lock> {
+    let answer = questions::approved(
+        route,
+        &question_id(&route.project_id, contract),
+        &question_text(&route.project_id, contract),
+        LOCK,
+    )?;
+    Some(Lock {
+        by: answer.by,
+        at: answer.answered_at,
+        digest: digest(&route.project_id, contract),
+        signed_by: answer.signed_by,
+        signature: answer.signature,
+    })
+}
+
 /// One contract, when it is genuine: signed by its proposer and, if locked, locked by the
 /// master over exactly what it says now. A forged, unsigned or edited-after-lock file is
 /// `None`, exactly like any other signed channel file that does not verify.
@@ -405,7 +425,7 @@ pub fn read_contract(route: &ProjectRoute, name: &str, version: &str) -> Option<
     match check_lock(route, &contract) {
         LockCheck::Valid(lock) => contract.lock = Some(lock),
         LockCheck::EditedAfterLock => return None,
-        LockCheck::Forged | LockCheck::Absent => {}
+        LockCheck::Forged | LockCheck::Absent => contract.lock = locked_by_card(route, &contract),
     }
     Some(contract)
 }
