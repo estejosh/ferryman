@@ -73,10 +73,10 @@ object Relay {
     }
 
     /**
-     * Answer an ask: signed with the answer key (needs a fingerprint in the last 30
-     * seconds) over what this phone showed, sealed to the home machines, left on the relay.
+     * An answer to an ask, ready for [post]: signed with the answer key (needs a fingerprint
+     * in the last 30 seconds) over what this phone showed, sealed to the home machines.
      */
-    fun answer(c: Context, ask: Ask, words: String) {
+    fun sign(c: Context, ask: Ask, words: String): ByteArray {
         val shown = Seal.shownHash(ask.id, ask.text, ask.options)
         val at = Seal.nowRfc3339()
         val answer = JSONObject()
@@ -90,8 +90,12 @@ object Relay {
             .put("signature", Signer.sign(Seal.answerPayload(ask.id, ask.project, "josh", at, shown, words)))
         val homes = Signer.homeKeys(c)
         if (homes.isEmpty()) throw IllegalStateException("No home machine to send it to: make this phone a signer again.")
-        val sealed = Seal.seal(JSONObject().put("answer", answer).toString().toByteArray(), homes)
-        val (code, _) = request("POST", "/v1/answers", sealed.toString().toByteArray())
+        return Seal.seal(JSONObject().put("answer", answer).toString().toByteArray(), homes).toString().toByteArray()
+    }
+
+    /** Leave a [sign]ed answer on the relay. */
+    fun post(sealed: ByteArray) {
+        val (code, _) = request("POST", "/v1/answers", sealed)
         if (code != 201) throw Api.Refused(code, "The relay didn't take the answer (code $code). Try again.")
     }
 
