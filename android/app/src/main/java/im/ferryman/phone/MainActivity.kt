@@ -437,7 +437,12 @@ class MainActivity : AppCompatActivity() {
                 Api.approvals(Vault.base(this), t)
             } catch (e: java.io.IOException) {
                 // Home computer out of reach, but this phone is a signer: carry on through ferryvps, calmly.
-                if (!Signer.ready(this)) throw e
+                if (!Signer.ready(this)) {
+                    // An answer is kept and the notice says so: no red alarm next to it.
+                    if (queued().isEmpty()) throw e
+                    runOnUiThread { busy = false; offline = true; error = null }
+                    return@background
+                }
                 runOnUiThread { busy = false; toRelay() }
                 return@background
             }
