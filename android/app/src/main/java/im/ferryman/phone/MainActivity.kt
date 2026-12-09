@@ -650,8 +650,8 @@ class MainActivity : AppCompatActivity() {
 
     private fun deliverByRelay(batch: List<Item>, answer: String) {
         val asks = relayAsks
-        val (known, gone) = batch.partition { it.key in asks }
-        gone.forEach { queue(it, answer) }
+        val (known, lost) = batch.partition { it.key in asks }
+        lost.forEach { queue(it, answer) }
         if (known.isEmpty()) return
         val send = {
             background {
@@ -667,8 +667,8 @@ class MainActivity : AppCompatActivity() {
                 sent.forEach { unqueue(it.key) }
                 val more = kept.isEmpty() && queued().any { it.getString("key") in relayAsks }
                 runOnUiThread {
-                    val done = (sent + kept).map { it.key }.toSet()
-                    items = items.filter { it.key !in done }
+                    val gone = (sent + kept).map { it.key }.toSet()
+                    items = items.filter { it.key !in gone }
                     if (sent.isNotEmpty()) {
                         val m = Groups.merged(sent)
                         history = (listOf(Past(m.who, m.title, answer, System.currentTimeMillis(), "Sent through the relay; it applies when a computer is on.")) + history).take(20)

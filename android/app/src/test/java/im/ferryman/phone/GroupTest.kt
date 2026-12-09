@@ -18,7 +18,7 @@ class GroupTest {
         assertEquals(listOf("idle-ish", "ferryman", "hone"), cards[0].map { it.project })
         val m = Groups.merged(cards[0])
         assertEquals("Change the engine policy for all 3 projects: let subscription engines do plan, build, review and chore work.", m.title)
-        assertEquals("Approve: they do. Decline: nothing changes in all 3 projects.", m.why)
+        assertEquals("Approve: they do. Decline: nothing changes for all 3 projects.", m.why)
         assertEquals("3 projects", m.who)
         assertEquals("Change the engine policy", Groups.action(cards[0]))
     }
