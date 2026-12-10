@@ -166,7 +166,9 @@ fn answer_payload(answer: &Answer) -> String {
 pub fn shown_hash(question: &Question) -> String {
     let body = serde_json::to_string(&(&question.id, &question.text, &question.options))
         .unwrap_or_default();
-    hex::encode(Sha256::digest(format!("ferryman-shown-v1\n{body}").as_bytes()))
+    hex::encode(Sha256::digest(
+        format!("ferryman-shown-v1\n{body}").as_bytes(),
+    ))
 }
 
 fn dir(route: &ProjectRoute) -> PathBuf {
@@ -586,24 +588,55 @@ mod tests {
         route.agents.push(agent);
         let month = Some(Utc::now() + chrono::Duration::days(30));
         let improve = vec![delegation::IMPROVE.to_string()];
-        delegation::grant(&route.communications, "demo", &josh, "phone-josh", &improve, month)
-            .unwrap();
+        delegation::grant(
+            &route.communications,
+            "demo",
+            &josh,
+            "phone-josh",
+            &improve,
+            month,
+        )
+        .unwrap();
         let options = vec!["Yes".to_string(), "No".to_string()];
-        ask(&route, &wisp, "q1", "license", "Ship under MIT?", &options, None).unwrap();
-        ask(&route, &wisp, "q2", "license", "Ship under GPL?", &options, None).unwrap();
+        ask(
+            &route,
+            &wisp,
+            "q1",
+            "license",
+            "Ship under MIT?",
+            &options,
+            None,
+        )
+        .unwrap();
+        ask(
+            &route,
+            &wisp,
+            "q2",
+            "license",
+            "Ship under GPL?",
+            &options,
+            None,
+        )
+        .unwrap();
         let q1 = read(&route, "q1").unwrap();
         let q2 = read(&route, "q2").unwrap();
 
         // Accepted: the phone's key, delegated, answering what it showed.
         let good = phone_answer(&route, &phone, "q1", Some(shown_hash(&q1)));
-        assert_eq!(answer_to(&route, &q1).unwrap().from(), "josh via phone-josh");
+        assert_eq!(
+            answer_to(&route, &q1).unwrap().from(),
+            "josh via phone-josh"
+        );
         // Without `shown` it still counts (the dashboard's answers carry none).
         phone_answer(&route, &phone, "q1", None);
         assert!(answer_to(&route, &q1).is_some());
 
         // A replay: the same signed answer copied onto another question.
         crate::atomic_json(&answer_path(&route, "q2"), &good).unwrap();
-        assert!(answer_to(&route, &q2).is_none(), "an answer is bound to its question");
+        assert!(
+            answer_to(&route, &q2).is_none(),
+            "an answer is bound to its question"
+        );
 
         // Another P-256 key signing as the phone.
         phone_answer(&route, &thief, "q1", Some(shown_hash(&q1)));
@@ -616,7 +649,10 @@ mod tests {
         changed.signature = wisp.sign_bytes(question_payload(&changed).as_bytes());
         crate::atomic_json(&question_path(&route, "q1"), &changed).unwrap();
         let changed = read(&route, "q1").expect("re-signed by its asker, it is a question");
-        assert!(answer_to(&route, &changed).is_none(), "a tap answers what it was shown");
+        assert!(
+            answer_to(&route, &changed).is_none(),
+            "a tap answers what it was shown"
+        );
         crate::atomic_json(&question_path(&route, "q1"), &q1).unwrap();
         assert!(answer_to(&route, &q1).is_some());
 
@@ -625,7 +661,10 @@ mod tests {
         folded.answer = format!("{}\nshown:{}", folded.answer, shown_hash(&q1));
         folded.shown = None;
         crate::atomic_json(&answer_path(&route, "q1"), &folded).unwrap();
-        assert!(answer_to(&route, &q1).is_none(), "shown cannot be moved out of the way");
+        assert!(
+            answer_to(&route, &q1).is_none(),
+            "shown cannot be moved out of the way"
+        );
 
         // A high-S twin of a good signature is refused.
         let mut twin = phone_answer(&route, &phone, "q1", Some(shown_hash(&q1)));
@@ -639,17 +678,37 @@ mod tests {
 
         // Expired.
         let past = Some(Utc::now() - chrono::Duration::minutes(1));
-        delegation::grant(&route.communications, "demo", &josh, "phone-josh", &improve, past)
-            .unwrap();
+        delegation::grant(
+            &route.communications,
+            "demo",
+            &josh,
+            "phone-josh",
+            &improve,
+            past,
+        )
+        .unwrap();
         phone_answer(&route, &phone, "q1", Some(shown_hash(&q1)));
-        assert!(answer_to(&route, &q1).is_none(), "an expired delegation answers nothing");
+        assert!(
+            answer_to(&route, &q1).is_none(),
+            "an expired delegation answers nothing"
+        );
 
         // Revoked.
-        delegation::grant(&route.communications, "demo", &josh, "phone-josh", &improve, month)
-            .unwrap();
+        delegation::grant(
+            &route.communications,
+            "demo",
+            &josh,
+            "phone-josh",
+            &improve,
+            month,
+        )
+        .unwrap();
         assert!(answer_to(&route, &q1).is_some());
         delegation::revoke(&route.communications, "demo", &josh, "phone-josh", "lost").unwrap();
-        assert!(answer_to(&route, &q1).is_none(), "a revoked delegation answers nothing");
+        assert!(
+            answer_to(&route, &q1).is_none(),
+            "a revoked delegation answers nothing"
+        );
     }
 
     #[test]
