@@ -2871,7 +2871,7 @@ fn check_p256(key: &[u8], signature_hex: &str, payload: &str) -> SignatureCheck 
         .flatten();
     let der = p256::ecdsa::Signature::from_der(&bytes).ok();
     let holds = [raw, der].into_iter().flatten().any(|signature| {
-        signature.normalize_s().is_none()
+        signature.normalize_s() == signature
             && verifying.verify(payload.as_bytes(), &signature).is_ok()
     });
     if holds {
