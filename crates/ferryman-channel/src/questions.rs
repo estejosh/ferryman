@@ -736,7 +736,7 @@ mod tests {
     /// A P-256 key, as Android Keystore makes it, and its roster hex (SEC1, compressed).
     fn phone_key(seed: u8) -> (p256::ecdsa::SigningKey, String) {
         let key = p256::ecdsa::SigningKey::from_slice(&[seed; 32]).unwrap();
-        let public = hex::encode(key.verifying_key().to_encoded_point(true).as_bytes());
+        let public = hex::encode(key.verifying_key().to_sec1_point(true).as_bytes());
         (key, public)
     }
 
@@ -744,7 +744,7 @@ mod tests {
     fn phone_sign(key: &p256::ecdsa::SigningKey, payload: &str) -> String {
         use p256::ecdsa::signature::Signer as _;
         let signature: p256::ecdsa::Signature = key.sign(payload.as_bytes());
-        let signature = signature.normalize_s().unwrap_or(signature);
+        let signature = signature.normalize_s();
         hex::encode(signature.to_der().as_bytes())
     }
 

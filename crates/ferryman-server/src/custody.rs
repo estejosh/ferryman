@@ -738,7 +738,7 @@ mod tests {
 
     fn phone_key(seed: u8) -> (p256::ecdsa::SigningKey, String) {
         let key = p256::ecdsa::SigningKey::from_slice(&[seed; 32]).unwrap();
-        let public = hex::encode(key.verifying_key().to_encoded_point(true).as_bytes());
+        let public = hex::encode(key.verifying_key().to_sec1_point(true).as_bytes());
         (key, public)
     }
 
@@ -876,7 +876,7 @@ mod tests {
             shown: Some(shown_hash(&question)),
         };
         let signature: p256::ecdsa::Signature = key.sign(answer_payload(&answer).as_bytes());
-        let signature = signature.normalize_s().unwrap_or(signature);
+        let signature = signature.normalize_s();
         answer.signature = hex::encode(signature.to_der().as_bytes());
         answer
     }
