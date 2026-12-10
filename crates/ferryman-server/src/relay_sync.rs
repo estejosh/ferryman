@@ -484,7 +484,7 @@ mod tests {
         let at = Utc::now().timestamp();
         let signature: p256::ecdsa::Signature =
             key.sign(request_payload(method, path, &body, at).as_bytes());
-        let signature = signature.normalize_s().unwrap_or(signature);
+        let signature = signature.normalize_s();
         let response = reqwest::Client::new()
             .request(
                 reqwest::Method::from_bytes(method.as_bytes()).unwrap(),
@@ -530,7 +530,7 @@ mod tests {
         let beastly = AgentIdentity::from_seed("beastly", [2; 32]);
         let beastly_enc = EncryptionIdentity::from_seed("beastly", [3; 32]);
         let phone = p256::ecdsa::SigningKey::from_slice(&[4; 32]).unwrap();
-        let phone_public = hex::encode(phone.verifying_key().to_encoded_point(true).as_bytes());
+        let phone_public = hex::encode(phone.verifying_key().to_sec1_point(true).as_bytes());
         let phone_enc = EncryptionIdentity::from_seed("phone-josh", [5; 32]);
 
         // A project mastered by josh, with the phone delegated to answer.
@@ -645,7 +645,7 @@ mod tests {
             use p256::ecdsa::signature::Signer as _;
             let signature: p256::ecdsa::Signature =
                 phone.sign(questions::answer_payload(&answer).as_bytes());
-            let signature = signature.normalize_s().unwrap_or(signature);
+            let signature = signature.normalize_s();
             answer.signature = hex::encode(signature.to_der().as_bytes());
         }
         let to = vec![home.encryption.public_key_hex()];
@@ -714,7 +714,7 @@ mod tests {
             use p256::ecdsa::signature::Signer as _;
             let signature: p256::ecdsa::Signature =
                 thief.sign(questions::answer_payload(&forged).as_bytes());
-            let signature = signature.normalize_s().unwrap_or(signature);
+            let signature = signature.normalize_s();
             forged.signature = hex::encode(signature.to_der().as_bytes());
         }
         let envelope = serde_json::to_vec(&AnswerEnvelope { answer: forged }).unwrap();
