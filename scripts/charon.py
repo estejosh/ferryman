@@ -208,6 +208,7 @@ def once(key, **kw):
         return
     notify(**kw)
     n[key] = now().isoformat()
+    NOTES.parent.mkdir(parents=True, exist_ok=True)
     NOTES.write_text(json.dumps(n))
 
 
@@ -353,8 +354,9 @@ def waiting(access=False):
                 o = json.loads((tp / "order.json").read_text(encoding="utf-8-sig"))
             except Exception:
                 continue
-            if o.get("assigned_to") and not handed_in:
+            if o.get("assigned_to") not in (None, "", "charon") and not handed_in:
                 continue                        # a direct order sits in its agent's line; not a request
+            # an order addressed to Charon itself is a request: Charon has no line of its own (11 Dec, SAM)
             title = ((o.get("payload") or {}).get("task") or "").strip().splitlines()
             title = title[0].lstrip("# ").strip() if title else tid
             low = title.lower()
