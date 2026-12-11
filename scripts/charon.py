@@ -68,7 +68,11 @@ RUNNING = threading.Event()
 # Agents that take orders from a queue, so a request routed to them waits in a line that moves.
 # Cerberus (steward.ferryvps) has no queue: it acts on a steward request Josh taps, so it is never a
 # routing target; ferryvps file deploys go to Ichabod, because beastly is the machine with SSH there.
-ROUTABLE = {"Crane": "ichabod-grouchly-swarm", "Ichabod": "ichabod-beastly-swarm"}
+ROUTABLE = {"Crane": "ichabod-grouchly-swarm", "Ichabod": "ichabod-beastly-swarm", "SAM": "sam-own-ai"}
+# Josh, 11 Dec: "Sam has to work on their own ai, not mine". SAM's requests go to SAM's own agent, which
+# runs only on SAM's AI account; until it is connected, they wait in its line, never on Josh's engines.
+SAM_RE = re.compile(r"\[sam\]|thinkspeakeasy|speakeasy", re.I)
+OWN_AI = {"sam-own-ai"}                         # lines that wait for an account, not a stuck worker
 DEADLINE_MIN = 15
 GROUCHLY_WORDS = ("grouchly", "n8n", "heltec", "flash", "usb", "sensecap")                              # each escalation step, in minutes
 RETRY_MIN = 5                                   # shortest gap between paid calls: failed or not
@@ -713,6 +717,8 @@ def route(ch, tid, to, task, note):
     dup = same_request(ch, tid)
     if dup:
         return dup
+    if alias != "SAM" and (ch == "sem-ferryman" or SAM_RE.search(f"{task} {order_text(ch, tid)}")):
+        alias = "SAM"
     ident, new = ROUTABLE[alias], f"{tid}-r"[:120]
     f = scratch(f"{new}.md", f"{task.strip()}\n\nFrom Ferryman: {note}\nRequest: {tid} in {ch}.\n"
                              f"If this is outside your charter, refuse it with the reason; it comes back to Charon.\n")
@@ -735,8 +741,10 @@ def route(ch, tid, to, task, note):
         quiet = None
     text = (f"Accepted by Ferryman and queued for {alias} as order {new}, number {place} in its line. "
             + (f"{alias} is paused now and starts it when the pause lifts. " if r["paused"] else "")
+            + ("It runs only on SAM's own AI account (Josh's rule, 11 Dec) and starts once that is connected; "
+               "you do not need to ask again. " if ident in OWN_AI else "")
             + (f"{alias} has not reported for {quiet:.0f} minutes; its worker's stuck-order check names the cause if it does not start. "
-               if quiet and quiet > 30 else "")
+               if quiet and quiet > 30 and ident not in OWN_AI else "")
             + line_note(ident)
             + f"Why {alias}: {note}")
     return close(ch, tid, text, f"routed to {alias} ({new}, #{place})")
@@ -878,7 +886,7 @@ def stuck_routed():
             except Exception:
                 continue
             key = f"{ch}/{tid}"
-            if age * 60 < ROUTED_MIN or held(names) or told.get(key) == today:
+            if age * 60 < ROUTED_MIN or held(names) or told.get(key) == today or o.get("assigned_to") in OWN_AI:
                 continue                         # young, or an agent has it in hand
             told[key] = today
             drops = sum(1 for n in names if n.startswith("release"))

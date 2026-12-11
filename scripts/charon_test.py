@@ -278,6 +278,16 @@ assert {r["order"]: r["verdict"] for r in log} == {"x1": "grant", "x2": "tap", "
 assert any("AGENTMAIL_HONEHELP" in r["request"] for r in log) and all("value" not in r for r in log)
 assert charon.access_pass() == [], "each request is decided once"
 
+# Josh, 11 Dec: SAM's work runs on SAM's own AI, never on Josh's engines.
+request("s1", "ask: [sam] redeploy the dashboard assistant")
+calls.clear()
+out = charon.route(CH, "s1", "Ichabod", "ask: [sam] redeploy the dashboard assistant", "deploy")
+assert "routed to SAM (s1-r" in out, out
+order = next(c for c in calls if c[:2] == ("channel", "order"))
+assert order[order.index("--to") + 1] == "sam-own-ai"
+said = next(c for c in calls if c[:2] == ("channel", "submit"))
+assert "SAM's own AI account" in said[said.index("--result") + 1]
+
 # Josh, 11 Dec: cards in plain words; a repeat request is answered from the first, never queued twice.
 assert charon.plain("ask: [sam] run add_pb_ids.py on beastly (o-claude-ai-josh-1797020022925)") == "Run add_pb_ids.py on beastly"
 assert "refused-vps" not in charon.scrub("Charon could not decide refused-vps-hone-heard-readonly-1125 now")
@@ -299,7 +309,7 @@ assert not any(c[:2] == ("channel", "order") for c in calls), "a done repeat is 
 (TASKS / "d1-r" / "review.001.json").unlink()
 creq("d3", "ask: [sam] deploy the dashboard assistant upgrade to the server", "2026-12-11T13:00:00Z")
 assert charon.route(CH, "d3", "Ichabod", "deploy", "note").endswith("same as d1")
-creq("d4", "ask: [sam] something else entirely different here", "2026-12-11T14:00:00Z")
+creq("d4", "ask: [hone] something else entirely different here", "2026-12-11T14:00:00Z")
 assert "routed to Ichabod" in charon.route(CH, "d4", "Ichabod", "x", "note")
 # A routed order accepted: the chat that asked is told, in the channel.
 calls.clear()
