@@ -180,6 +180,15 @@ class SafetyTests(unittest.TestCase):
         (task / "result.w.001.json").write_text(json.dumps({"payload": {"output": "done", "evidence": ev}}))
         self.assertTrue(charon.dossier("review", "proj-ferryman", "r")["code"])
 
+    def test_past_the_cap_requests_are_queued_without_a_model(self):
+        items = [("ask", "proj-ferryman", "a", "", 0), ("review", "proj-ferryman", "r", "", 0),
+                 ("ask", "proj-ferryman", "t", "", 0)]
+        texts = {"a": "run a report", "t": "flash the board"}
+        with patch.object(charon, "order_text", side_effect=lambda ch, tid: texts[tid]),              patch.object(charon, "route", return_value="routed") as route,              patch.object(charon, "tap", return_value="tapped") as tap,              patch.object(charon, "decide") as decide:
+            done = charon.queue_requests_free(items, {}, "2026-12-11")
+        self.assertEqual(done, ["routed", "tapped"])
+        route.assert_called_once(); tap.assert_called_once(); decide.assert_not_called()
+
     def test_review_of_docs_only_is_not_code(self):
         task = charon.COMMS / "proj-ferryman" / "tasks" / "r"
         task.mkdir(parents=True)

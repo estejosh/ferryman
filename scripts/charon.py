@@ -412,11 +412,9 @@ def dossier(kind, ch, tid):
     d["files"] = sorted(set(files))[:40]
     # Missing evidence is never evidence of no code. A review with no hand-in patch at all, or a
     # patch that names no changed file, is treated as code (stricter): it goes to Josh, unmerged and
-    # unaccepted, rather than being accepted on an assumption. A result whose own git evidence says no
-    # commit was made (a refusal, a read-only run) is not code: it is judged, never parked on Josh.
-    # ponytail: trusts the worker-recorded head_before/head_after; a patch that does exist still counts. A patch that exists and is docs,
+    # unaccepted, rather than being accepted on an assumption. A patch that exists and is docs,
     # tests or dependencies only is the one thing left to the model.
-    d["code"] = kind == "review" and d.get("changed_commits") is not False and not (patches and files) or (bool(files) and not all(LIGHT.search(f) for f in files))
+    d["code"] = (kind == "review" and d.get("changed_commits") is not False and not (patches and files)) or (bool(files) and not all(LIGHT.search(f) for f in files))
     return d
 
 
@@ -1059,7 +1057,11 @@ def wake(reason="n8n"):
     if day >= lim["per_day_usd"]:
         once(f"day-cap-{today}", level="act", state="waiting", subject="limit",
              text=f"Charon hit today's limit (${day:.2f} of ${lim['per_day_usd']:.2f}) and resumes tomorrow. {len(items)} items waiting.")
-        return {"ran": False, "why": "day limit", "day": day}
+        return {"ran": False, "why": "day limit", "day": day, "done": queue_requests_free(items, seen, today)}
+    if day >= RESERVE_FOR_REQUESTS * lim["per_day_usd"]:   # old reviews never starve new requests
+        items = [i for i in items if i[0] in REQUESTS]
+        if not items:
+            return {"ran": False, "why": "rest of today kept for requests", "day": day, "heartbeat": True}
     budget = round(min(lim["per_wake_usd"], lim["per_day_usd"] - day, lim["per_month_usd"] - month), 2)
     if budget < 0.05:
         return {"ran": False, "why": "budget too small", "budget": budget}
@@ -1069,6 +1071,32 @@ def wake(reason="n8n"):
     # asks first, then routing, then reviews; newest first within each (Josh: clear newest first)
     items.sort(key=lambda i: ({"ask": 0, "route": 1, "review": 2}[i[0]], -i[4]))
     return judge(items[:PER_WAKE_ITEMS], budget, lim, day, month, reason)
+
+
+RESERVE_FOR_REQUESTS = 0.75   # Josh 305: reviews stop at this share of the day cap; the rest is for requests
+
+
+def queue_requests_free(items, seen, today):
+    """Past the day cap a request still never waits for tomorrow: with no model call, it is queued
+    for the agent that does that kind of work, or put to Josh as one tap if it names tier 2 or 3.
+    The agent refuses what is not its; a refusal comes back to Charon when it has budget again."""
+    # ponytail: keyword routing only (home/TIER_WORDS); the model judges refusals once budget returns
+    done = []
+    for kind, ch, tid, *_ in items:
+        if kind not in REQUESTS or seen.get(f"{ch}/{tid}") == today:
+            continue
+        text = order_text(ch, tid)
+        note = "Queued by Ferryman without a review: today's judging budget is spent."
+        if any(w in text.lower() for w in TIER_WORDS):
+            done.append(tap(ch, tid, home(text), text, note, ""))
+        else:
+            done.append(route(ch, tid, home(text), text, note))
+        seen[f"{ch}/{tid}"] = today
+    if done:
+        (STATE / "seen.json").write_text(json.dumps(seen))
+        for line in done:
+            log(line)
+    return done
 
 
 def judge(items, budget, lim, day, month, reason="manual", model="sonnet", general=False):
