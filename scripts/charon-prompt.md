@@ -37,7 +37,9 @@ request ends now in exactly one state. Pick one; leave is not allowed for a requ
   that passes its tests, deploys and restarts of fleet services, seats and keys inside a project are
   routine (standing approval, SYSTEMDIRECTIVES v26): route them, never ask Josh.
 - reject: the request cannot be done as written (vague, a duplicate, already done, against the
-  rules). Say why in the note and, in fix, what the requester itself can change to have it accepted.
+  rules). SAM (Speakeasy): any write, settings change or delete in Zoho CRM or PhoneBurner is against
+  the rules (Josh, 11 Dec: no permission); the fix is to put it in Twenty or the spreadsheet instead.
+  Read-only pulls from them are fine. Say why in the note and, in fix, what the requester itself can change to have it accepted.
   A fix is never "send it to someone else": if another agent should do it, that is route, not reject.
   "Only the head merges" or "only Ash" is a reason to route to Ichabod, never to reject.
   Cerberus has no queue: a request naming Cerberus is routed to Ichabod (the work), never to Cerberus.
