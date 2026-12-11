@@ -33,6 +33,7 @@ the copy at ~/.local/share/charon/charon.py; put this file there and restart the
 """
 import contextlib
 import datetime as dt
+import difflib
 import fcntl
 import fnmatch
 import json
@@ -515,6 +516,7 @@ def act(v, d, josh):
     if verdict == "accept":
         ok, o = ferry("channel", "review", tid, "--accept", "--notes", f"Charon: {note}", ch=ch)
         if ok:
+            tell_requester(ch, tid)
             return f"{tid}: accepted ({note})"
         return ask_josh(ch, tid, f"accept not filed: {note}")
     if verdict == "send_back":
@@ -602,6 +604,103 @@ def scratch(name, text):
 
 
 PERSON_CHATS = ("claude-ai-josh", "hone-chat")   # chat seats that speak for Josh
+DUP_DAYS, DUP_RATIO = 14, 0.9                    # how far back, and how alike, a repeat request is
+
+
+def plain(text):
+    """A request's first line in words Josh reads (rule 317): no ids, paths, or [project] tags."""
+    first = (text or "").strip().splitlines()[0] if (text or "").strip() else ""
+    first = re.sub(r"^\s*#*\s*(ask|route)\s*:\s*", "", first, flags=re.I)
+    first = re.sub(r"\[[\w -]+\]\s*", "", first)
+    first = scrub(first)
+    return (first[:1].upper() + first[1:])[:140] or "A request from the fleet"
+
+
+def scrub(text):
+    """Drop order ids, file paths and machine names' jargon from a sentence meant for Josh."""
+    text = re.sub(r"\(?\b(o|ask|tap|left|refused|ci)-[\w-]*\d{3,}[\w-]*\)?|\b[A-Za-z]:\\\S+|\S+/\S+\.\w+", "", text or "")
+    return " ".join(text.split()).strip(" .,:;-")
+
+
+def result_text(ch, tid):
+    """The newest result's words, for a requester to read."""
+    td = COMMS / ch / "tasks" / tid
+    try:
+        res = sorted(n for n in os.listdir(td) if n.startswith("result.") and "sync-conflict" not in n)
+        p = json.loads((td / res[-1]).read_text(encoding="utf-8-sig")).get("payload") or {}
+    except Exception:
+        return ""
+    return str(p.get("text") or p.get("summary") or p.get("result") or "").strip()
+
+
+def _key(text):
+    first = (text or "").strip().splitlines()[0].lower() if (text or "").strip() else ""
+    return re.sub(r"\d+", "#", re.sub(r"\W+", " ", first)).strip()
+
+
+def same_request(ch, tid):
+    """Josh, 11 Dec: SAM's chat asked for the same thing again and again. A request that repeats one
+    the same requester filed in the last DUP_DAYS days is never queued twice and never reaches Josh:
+    if the earlier one was done, this one gets that answer; if it is still queued, it points there."""
+    me = order_json(ch, tid)
+    who, key = me.get("issued_by") or "", _key(order_text(ch, tid))
+    if not who or len(key) < 12:
+        return None
+    td, cutoff = COMMS / ch / "tasks", now() - dt.timedelta(days=DUP_DAYS)
+    best = None
+    for other in os.listdir(td):
+        if other == tid or other.endswith("-r") or not (td / f"{other}-r").is_dir():
+            continue
+        try:
+            if dt.datetime.fromtimestamp((td / other).stat().st_mtime, dt.timezone.utc) < cutoff:
+                continue
+        except OSError:
+            continue
+        o = order_json(ch, other)
+        if o.get("issued_by") != who or order_created(ch, other) >= order_created(ch, tid):
+            continue
+        if difflib.SequenceMatcher(None, key, _key(order_text(ch, other))).ratio() >= DUP_RATIO:
+            if best is None or order_created(ch, other) > order_created(ch, best):
+                best = other
+    if not best:
+        return None
+    names = os.listdir(td / f"{best}-r")
+    killed = any(n.startswith("interrupt") and "kill" in (td / f"{best}-r" / n).read_text(errors="ignore")
+                 for n in names)
+    done = any(n.startswith("review") for n in names) and _accepted(ch, f"{best}-r")
+    if done:
+        said = result_text(ch, f"{best}-r")
+        return close(ch, tid, f"You asked this before and it is done. The answer then: {said[:900]}",
+                     f"answered from {best}")
+    if killed:
+        return None                                   # the earlier one was stopped: queue this one
+    return close(ch, tid, f"You asked this before and it is already in the queue ({best}-r). Nothing new "
+                          "was queued; the answer comes back to you when that one is done.", f"same as {best}")
+
+
+def _accepted(ch, tid):
+    td = COMMS / ch / "tasks" / tid
+    for n in sorted(os.listdir(td), reverse=True):
+        if n.startswith("review.") and "sync-conflict" not in n:
+            try:
+                return bool(json.loads((td / n).read_text(encoding="utf-8-sig")).get("accepted"))
+            except Exception:
+                return False
+    return False
+
+
+def tell_requester(ch, tid):
+    """A routed order is done: tell the chat that asked, so it sees the answer and stops re-asking.
+    The original request was closed when it was queued; without this the chat only ever read "queued"."""
+    if not tid.endswith("-r"):
+        return
+    orig = tid[:-2]
+    who = order_json(ch, orig).get("issued_by") or ""
+    if who not in PERSON_CHATS:
+        return
+    said = result_text(ch, tid)
+    ferry("channel", "send", "--from", "charon", "--to", who, "--body",
+          f"Done: {plain(order_text(ch, orig))} (your request {orig}). {said[:900]}", ch=ch)
 
 
 def route(ch, tid, to, task, note):
@@ -611,6 +710,9 @@ def route(ch, tid, to, task, note):
                   or ROUTABLE[a] == to), None)
     if not alias:                                     # Cerberus and other no-queue names: never a dead end
         return leave_request(ch, tid, {"order": task}, f"no queue at '{to}'")
+    dup = same_request(ch, tid)
+    if dup:
+        return dup
     ident, new = ROUTABLE[alias], f"{tid}-r"[:120]
     f = scratch(f"{new}.md", f"{task.strip()}\n\nFrom Ferryman: {note}\nRequest: {tid} in {ch}.\n"
                              f"If this is outside your charter, refuse it with the reason; it comes back to Charon.\n")
@@ -669,9 +771,16 @@ def left_items():
 def ask_josh(ch, tid, note):
     """A hand-in or review Charon cannot decide: one tap for Josh, and a notice so it is never only in
     a file. Re-raised every RERAISE_MIN minutes by deadlines() while it stays open."""
+    text = order_text(ch, tid)
+    # Josh, 11 Dec: a card read "Charon could not decide ...: it IS routine for Ichabod". If Charon
+    # itself calls it routine, it routes it; Josh never sees it.
+    if re.search(r"\broutine\b", note, re.I) and not any(w in f"{note} {text}".lower() for w in TIER_WORDS):
+        return route(ch, tid, home(f"{text} {note}"), text or note, f"Routine, so routed without asking Josh. {note}")
     qid = f"left-{tid}"[:120]
-    f = scratch(f"{qid}.md", f"Charon could not decide {tid} in {ch[:-9] if ch.endswith('-ferryman') else ch}: {note}\n"
-                             "Tell Charon what to do on the dashboard, or act on it yourself.")
+    who = home(f"{text} {note}")
+    # Rule 317: what happens, why it matters, what No does. No ids, paths or jargon.
+    f = scratch(f"{qid}.md", f"{plain(text or note)}. Ferryman could not settle this on its own: {scrub(note)[:300]}. "
+                             f"Approve: {who} carries it out. Decline: it stops here, not done.")
     try:
         ok, out = ferry("channel", "head", "tap", "--id", qid, "--text-file", str(f), "--order", tid,
                         "--agent", "charon", ch=ch)
@@ -680,7 +789,7 @@ def ask_josh(ch, tid, note):
     left = left_items()
     left[f"{ch}/{tid}"] = {"ch": ch, "tid": tid, "note": note, "at": now().isoformat()}
     (STATE / "left.json").write_text(json.dumps(left))
-    notify(f"Needs you: {tid} ({ch[:-9] if ch.endswith('-ferryman') else ch}). Charon could not decide it: {note[:160]}",
+    notify(f"Needs you: {plain(text or note)}. Approve and {who} does it; Decline stops it.",
            level="act", state="waiting", subject="ask")
     return f"{tid}: could not decide; put to Josh" + ("" if ok else f" (tap not filed: {out[-80:]})")
 
@@ -889,6 +998,32 @@ def unanswered(minutes=DEADLINE_MIN * 3):
     return out
 
 
+def left_answer(ch, tid):
+    """Josh's answer to a could-not-decide card, or "" while he has not answered."""
+    ok, out = ferry("channel", "head", "tap", "--id", f"left-{tid}"[:120], ch=ch)
+    answer = out.strip().splitlines()[-1].strip().lower() if ok and out.strip() else ""
+    return "" if answer in ("", "pending", "unknown") else answer
+
+
+def left_carry(ch, tid, answer):
+    """Until 11 Dec nothing read these answers: Josh tapped Approve and the card came back every
+    RERAISE_MIN minutes. Approve: a hand-in is accepted, anything else goes to its agent. Otherwise:
+    a hand-in is sent back, anything else is closed undone."""
+    has_result = any(n.startswith("result.") for n in os.listdir(COMMS / ch / "tasks" / tid))
+    if answer == "approve":
+        if has_result:
+            ok, _ = ferry("channel", "review", tid, "--accept", "--notes", "Josh approved it", ch=ch)
+            if ok:
+                tell_requester(ch, tid)
+            return f"{tid}: Josh approved; accepted" if ok else f"{tid}: Josh approved; accept not filed"
+        text = order_text(ch, tid)
+        return route(ch, tid, home(text), text, "Josh approved.")
+    if has_result:
+        ferry("channel", "review", tid, "--notes", f"Josh answered '{answer}': redo it", ch=ch)
+        return f"{tid}: Josh said {answer}; sent back"
+    return close(ch, tid, f"Josh answered '{answer}': not done.", f"{answer} by Josh")
+
+
 def reraise():
     """Items put to Josh and still open after RERAISE_MIN minutes go to him again (run by deadlines)."""
     t, lines = now(), []
@@ -898,10 +1033,14 @@ def reraise():
 
     left = left_items()
     for key, r in list(left.items()):
-        if not open_item(r["ch"], r["tid"]):
+        answer = left_answer(r["ch"], r["tid"])
+        if answer:
+            lines.append(left_carry(r["ch"], r["tid"], answer))
+            del left[key]
+        elif not open_item(r["ch"], r["tid"]):
             del left[key]
         elif stale(r["at"]):
-            notify(f"Still waiting for you: {r['tid']}. Charon could not decide it: {r['note'][:160]}",
+            notify(f"Still waiting for you: {plain(order_text(r['ch'], r['tid']) or r['note'])}.",
                    level="act", state="waiting", subject="ask")
             r["at"] = t.isoformat()
             lines.append(f"{r['tid']}: re-raised to Josh")
@@ -926,9 +1065,11 @@ def taps():
 def tap(ch, tid, to, task, note, recommendation):
     """Tier 2 or 3: one tap for Josh on Needs your approval. Approve routes it, reject closes it."""
     qid = f"tap-{tid}"[:120]
-    first = " ".join(task.strip().splitlines()[0].lstrip("# ").split())[:110] if task.strip() else tid
-    f = scratch(f"{qid}.md", f"{first}\nRecommendation: {recommendation or 'approve'} (then {to or 'Crane'} does it).\n"
-                             f"Why it needs you: {note}\nRequest {tid} in {ch[:-9] if ch.endswith('-ferryman') else ch}.")
+    first = plain(task) if task.strip() else "A request from the fleet"
+    # Rule 317: what happens, why it matters, what No does. No ids, paths or jargon.
+    f = scratch(f"{qid}.md", f"{first}. Approve: {to or 'Crane'} does it. Decline: it is not done. "
+                             f"Why you are asked: {scrub(note)[:240]}. "
+                             f"Ferryman suggests: {scrub(recommendation) or 'approve'}.")
     try:
         ok, out = ferry("channel", "head", "tap", "--id", qid, "--text-file", str(f), "--order", tid,
                         "--agent", "charon", ch=ch)
