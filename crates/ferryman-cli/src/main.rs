@@ -2821,6 +2821,18 @@ enum HeadAction {
         #[arg(long)]
         order: Option<String>,
     },
+    /// Answer an agent's `ask` question in the master's name, as their delegate. For the
+    /// lead (Charon) deciding routine asks under standing approval (Josh, 11 Dec 2026: "I
+    /// don't want to personally approve or deny every request"). Refused unless the master
+    /// has delegated `improve` to this agent in this project, and for any kind but `ask`.
+    Decide {
+        /// The question id.
+        #[arg(long)]
+        id: String,
+        /// The answer, one of the question's options (e.g. `approve`).
+        #[arg(long)]
+        answer: String,
+    },
     /// Ask the master to make an agent head of this project. It shows on the dashboard's
     /// home page under "Needs your approval", with Approve and Decline.
     Ask {
@@ -14117,6 +14129,41 @@ fn channel(command: Channel) -> Result<()> {
                         }
                     }
                 },
+                Some(HeadAction::Decide { id, answer }) => {
+                    let agent = ferryman_ops::identity::resolve(agent, &route.attachment)?;
+                    let identity = signing_identity(&route, &agent)?;
+                    let Some(question) = ferryman_channel::questions::read(&route, &id) else {
+                        anyhow::bail!("there is no question {id} in {}", route.project_id);
+                    };
+                    // ponytail: only plain asks; engine-policy, seat, head, contract and release
+                    // questions keep their own flows and stay with the master.
+                    if question.kind != "ask" {
+                        anyhow::bail!(
+                            "{id} is a {} question; only `ask` questions are decided by the lead",
+                            question.kind
+                        );
+                    }
+                    if !question
+                        .options
+                        .iter()
+                        .any(|o| o.eq_ignore_ascii_case(answer.trim()))
+                    {
+                        anyhow::bail!(
+                            "{answer:?} is not one of {id}'s options: {}",
+                            question.options.join(", ")
+                        );
+                    }
+                    let master = ferryman_channel::master::read_master(&route)?
+                        .with_context(|| format!("{} has no master", route.project_id))?;
+                    let got = ferryman_channel::questions::answer(
+                        &route,
+                        &id,
+                        answer.trim(),
+                        &master.master,
+                        &identity,
+                    )?;
+                    println!("{}", got.answer);
+                }
                 Some(HeadAction::StepDown) => {
                     let agent = ferryman_ops::identity::resolve(agent, &route.attachment)?;
                     if ferryman_channel::head::step_down(&route.communications, &agent)? {

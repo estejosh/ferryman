@@ -15,6 +15,7 @@ import charon  # noqa: E402
 
 charon.STATE = Path(tmp.name) / "state"
 charon.LEDGER = charon.STATE / "ledger.jsonl"
+charon.NOTES = charon.STATE / "notes.json"
 CH = "ferryman-ferryman"
 TASKS = charon.COMMS / CH / "tasks"
 calls = []
@@ -30,12 +31,20 @@ def fake_ferry(*args, ch=None):
         (TASKS / new).mkdir(parents=True, exist_ok=True)
         (TASKS / new / "order.json").write_text(json.dumps(
             {"id": new, "assigned_to": to, "created_at": "2026-12-04T16:00:00.123456789Z", "payload": {"task": "ask: routed copy"}}))
+    if args[:3] == ("channel", "head", "decide"):
+        qid = args[args.index("--id") + 1]
+        if qid in REFUSE:
+            return False, "charon cannot answer for josh: no improve delegation"
+        (charon.COMMS / ch / "questions" / f"{qid}.answer.json").write_text("{}")
+        decided.append((ch, qid))
     if args[:2] == ("channel", "submit"):
         (TASKS / args[2] / "result.charon.001.json").write_text("{}")
     return True, "ok"
 
 
 ANSWERS = {}
+REFUSE = set()
+decided = []
 charon.ferry = fake_ferry
 notes_sent = []
 charon.notify = lambda text, *a, **k: notes_sent.append(text)
@@ -197,6 +206,34 @@ assert charon.line_note("ichabod-grouchly-swarm", {"ichabod-grouchly-swarm": (Tr
 # The watchdog number per project.
 u = charon.unanswered()
 assert u["ferryman"]["routed"] >= 1, u
+
+# 11 Dec (Josh: "I don't want to personally approve or deny every request"): a routine ask to Josh
+# that waited ASK_MIN is decided by the lead; tier 2/3, young, non-ask and refused ones are not.
+QD = charon.COMMS / "shelf-stable-ferryman" / "questions"
+QD.mkdir(parents=True)
+old_t = (charon.now() - charon.dt.timedelta(minutes=30)).isoformat()
+
+
+def ask(qid, text, kind="ask", at=old_t):
+    (QD / f"{qid}.json").write_text(json.dumps({"id": qid, "kind": kind, "text": text, "asked_at": at,
+                                                "options": ["approve", "reject", "send back"]}))
+
+
+ask("a1", "Where is the MEGA S4 access key for backups from Beastly?\nRecommendation: tell agents the env var name.")
+ask("a2", "Top up DeepSeek: spend $20 on the paid key")
+ask("a3", "Where is the thing?", at=charon.now().isoformat())
+ask("a4", "Change the engine policy", kind="policy-change")
+ask("a5", "Which bucket for the art backup?")
+REFUSE.add("a5")
+notes_sent.clear()
+out = charon.decide_asks()
+assert decided == [("shelf-stable-ferryman", "a1")], decided
+assert out == ["a1: decided for Josh (approve, routine)"], out
+assert any("decided for you" in n and "MEGA S4" in n for n in notes_sent), notes_sent
+assert any("shelf-stable" in n and "Teammates" in n for n in notes_sent), "a refused one tells Josh the one tap"
+assert charon.josh_only("Top up DeepSeek: spend $20") and not charon.josh_only("Where is the key?")
+decided.clear(); charon.decide_asks()
+assert decided == [], "a refused ask is retried hourly, not every run"
 
 tmp.cleanup()
 print("charon_test: ok")

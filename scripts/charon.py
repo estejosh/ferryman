@@ -774,6 +774,74 @@ def stuck_routed():
     return [f"stuck: {len(out)} routed requests alarmed"]
 
 
+ASK_MIN = 10                                                  # an agent's ask waits this long for Josh, then the lead decides it
+# Words that keep an ask with Josh (tier 2 and 3, SYSTEMDIRECTIVES v26), on top of TIER_WORDS.
+JOSH_WORDS = TIER_WORDS + ("release", "public", "publish", "post to", "password", "account", "paid", "purchase",
+                           "pay ", "price", "client", "contract", "root", "ssh", "rules.md", "wipe", "erase")
+
+
+def josh_only(text):
+    """Whether an ask is tier 2 or 3 and stays on Josh's list. ponytail: keyword match, errs toward Josh."""
+    low = (text or "").lower()
+    return any(w in low for w in JOSH_WORDS)
+
+
+def decide_asks():
+    """Josh, 11 Dec: "I don't want to personally approve or deny every request. That makes fm a stupid
+    orchestrator, not an intelligent right hand man." An agent's `ask` to Josh that is routine (not tier
+    2 or 3) and has waited ASK_MIN minutes is decided by the lead in his name, taking the asker's
+    recommendation (approve), as his `improve` delegate; each decision goes into his daily digest.
+    Tier 2 and 3 stay on his list. Where Charon holds no delegation, Josh is told once a day what one
+    tap would let it decide."""
+    t, lines, decided, blocked = now(), [], [], {}
+    path = STATE / "asks.json"
+    try:
+        tried = json.loads(path.read_text())
+    except Exception:
+        tried = {}
+    for ch in sorted(os.listdir(COMMS)):
+        qd = COMMS / ch / "questions"
+        if not qd.is_dir():
+            continue
+        for name in os.listdir(qd):
+            if not name.endswith(".json") or name.endswith(".answer.json") or "sync-conflict" in name:
+                continue
+            if (qd / (name[:-5] + ".answer.json")).exists():
+                continue
+            try:
+                q = json.loads((qd / name).read_text(encoding="utf-8-sig"))
+                age = (t - dt.datetime.fromisoformat(q["asked_at"][:19] + "+00:00")).total_seconds() / 60
+            except Exception:
+                continue
+            opts = [o.lower() for o in q.get("options") or []]
+            if q.get("kind") != "ask" or "approve" not in opts or age < ASK_MIN or josh_only(q.get("text")):
+                continue
+            key = f"{ch}/{q['id']}"
+            last = tried.get(key)
+            if last and (t - dt.datetime.fromisoformat(last)).total_seconds() < 3600:
+                continue                                 # a refused try is retried hourly, not every 5 min
+            tried[key] = t.isoformat()
+            ok, out = ferry("channel", "head", "decide", "--id", q["id"], "--answer", "approve", "--agent", "charon", ch=ch)
+            proj = ch[:-9] if ch.endswith("-ferryman") else ch
+            title = " ".join((q.get("text") or q["id"]).splitlines()[0].split())[:100]
+            if ok:
+                tried.pop(key, None)
+                decided.append(f"{proj}: {title}")
+                lines.append(f"{q['id']}: decided for Josh (approve, routine)")
+            else:
+                blocked.setdefault(proj, []).append(title)
+    path.write_text(json.dumps(tried))
+    if decided:
+        notify("Ferryman decided for you (routine, standing approval): " + "; ".join(decided[:10])
+               + (f"; and {len(decided) - 10} more" if len(decided) > 10 else ""), level="info", subject="decided")
+    if blocked:
+        once(f"asks-blocked-{t:%Y-%m-%d}", level="act", state="waiting", subject="asks",
+             text=f"{sum(len(v) for v in blocked.values())} routine asks wait for you only because Charon may not answer "
+                  f"them in your name in: {', '.join(sorted(blocked))}. One tap per project (dashboard, Teammates: "
+                  "let charon answer questions, scope improve) and Ferryman decides these itself from then on.")
+    return lines
+
+
 def unanswered(minutes=DEADLINE_MIN * 3):
     """The watchdog's number: per project, requests open past `minutes` with no end, and routed
     orders nobody holds past ROUTED_MIN. Shown by `charon.py status` and the /status page."""
@@ -893,7 +961,7 @@ def deadlines():
     if (HOME / "stop").exists():
         return {"ran": False, "why": "stopped"}
     with exclusive():
-        lines = check_taps() + reraise() + stuck_routed()
+        lines = check_taps() + reraise() + stuck_routed() + decide_asks()
         steps_path = STATE / "deadlines.json"
         try:
             steps = json.loads(steps_path.read_text())
