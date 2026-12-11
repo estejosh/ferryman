@@ -38,7 +38,7 @@ def fake_ferry(*args, ch=None):
         (charon.COMMS / ch / "questions" / f"{qid}.answer.json").write_text("{}")
         decided.append((ch, qid))
     if args[:2] == ("channel", "submit"):
-        (TASKS / args[2] / "result.charon.001.json").write_text("{}")
+        (charon.COMMS / (ch or CH) / "tasks" / args[2] / "result.charon.001.json").write_text("{}")
     return True, "ok"
 
 
@@ -242,6 +242,41 @@ seen = []
 charon.subprocess.run = lambda cmd, **k: seen.append(cmd) or type("P", (), {"returncode": 0, "stdout": "", "stderr": ""})()
 real_ferry("channel", "head", "decide", "--id", "q1", "--answer", "approve", "--agent", "charon", ch="nope-ferryman")
 assert seen[-1][1:] == ["channel", "head", "--agent", "charon", "decide", "--id", "q1", "--answer", "approve"], seen[-1]
+
+# Shared access (Josh, 11 Dec): decided from the policy with no model, logged, granted by Ichabod.
+pol = {"never": ["*PASS", "*SIGNING*"], "shared": ["GEMINI_API_KEY"], "owned": {"hone": ["AGENTMAIL_HONEHELP"]},
+       "ferryvps": {"hone": "ferryvps-hone"}}
+dec = lambda k, w, p: charon.access_decide(k, w, p, pol)[0]
+assert dec("secret", "GEMINI_API_KEY", "quantly") == "grant"
+assert dec("secret", "AGENTMAIL_HONEHELP", "hone") == "grant"
+assert dec("secret", "AGENTMAIL_HONEHELP", "quantly") == "tap", "another project's key is one tap"
+assert dec("secret", "DEEPSEEK_API_KEY_PAID", "hone") == "tap", "unlisted (paid) is one tap"
+assert dec("secret", "HONE_KEYS_RAR_PASS", "hone") == "refuse", "passphrases never"
+assert dec("ferryvps", "hone", "hone") == "grant"
+assert dec("ferryvps", "root", "hone") == "refuse" and dec("ferryvps", "birderlands", "hone") == "refuse"
+assert dec("ferryvps", "quantly", "quantly") == "tap", "no deploy user yet: the steward makes one"
+CHH = "hone-ferryman"
+TH = charon.COMMS / CHH / "tasks"
+def areq(tid, text, by="hone-agent"):
+    (TH / tid).mkdir(parents=True, exist_ok=True)
+    (TH / tid / "order.json").write_text(json.dumps({"id": tid, "issued_by": by, "created_at": "2026-12-11T13:00:00Z",
+                                                      "payload": {"task": text}}))
+areq("x1", "access: secret AGENTMAIL_HONEHELP\nfor the help inbox")
+areq("x2", "access: secret DEEPSEEK_API_KEY_PAID")
+areq("x3", "access: ferryvps root")
+areq("x4", "access: secret GEMINI_API_KEY", by="evil; rm -rf /")
+assert not any(i[0] == "access" for i in charon.waiting()), "access requests never reach the model"
+calls.clear()
+out = charon.access_pass()
+assert any(l.startswith("x1: access grant") for l in out), out
+assert any(l.startswith("x2: access tap") for l in out) and any(l.startswith("x3: access refuse") for l in out), out
+assert any(l.startswith("x4: access refuse") for l in out), "an agent name that is not a name is refused"
+seal = next(c for c in calls if c[:2] == ("channel", "order") and c[c.index("--id") + 1] == "x1-r")
+assert "ichabod-beastly-swarm" in seal
+log = [json.loads(l) for l in charon.ACCESS_LOG.read_text().splitlines()]
+assert {r["order"]: r["verdict"] for r in log} == {"x1": "grant", "x2": "tap", "x3": "refuse", "x4": "refuse"}
+assert any("AGENTMAIL_HONEHELP" in r["request"] for r in log) and all("value" not in r for r in log)
+assert charon.access_pass() == [], "each request is decided once"
 
 tmp.cleanup()
 print("charon_test: ok")
