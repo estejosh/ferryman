@@ -64,9 +64,26 @@ pub fn projects() -> Vec<ProjectRoute> {
         .collect()
 }
 
+/// This machine's own tailnet name, e.g. `beastly.tailbdd0ba.ts.net`, from `tailscale
+/// status --json`. `tailscale serve` forwards the phone's requests to the loopback port
+/// with that `Host`, and the dashboard refuses any host it was not told about (10 Dec:
+/// the phone's "See how my projects are doing" showed only an error once the tray, not a
+/// hand-started `ferry dashboard --allow-host`, held the port). The machine's own name is
+/// not one an attacker can register, so it is safe to allow; no tailscale, nothing added.
+fn own_tailnet_name() -> Option<String> {
+    let out = ferryman_channel::proc::command("tailscale")
+        .args(["status", "--json"])
+        .output()
+        .ok()?;
+    let status: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
+    let name = status["Self"]["DNSName"].as_str()?.trim_end_matches('.');
+    (!name.is_empty()).then(|| name.to_string())
+}
+
 /// Serve the dashboard for as long as the tray runs, on a background thread.
 pub fn keep_alive() {
     std::thread::spawn(|| {
+        dashboard::allow_hosts(own_tailnet_name().into_iter().collect());
         let runtime = match tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()

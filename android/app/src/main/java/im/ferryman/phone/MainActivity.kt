@@ -173,6 +173,7 @@ private const val SUPPORT = "support@ferryman.im"
 private const val NO_INTERNET = "Your phone has no internet. Check Wi-Fi or mobile data, then try again."
 private const val AWAY = "Your home computer isn't reachable right now, so Ferry is using ferryvps. Answers apply when it's back."
 private const val OFFLINE = "Can't reach your computer. Check it is switched on, and that Tailscale is on in this phone."
+private const val REFUSED = "Your computer answered but couldn't show your projects. Try again in a few minutes; if it keeps happening, tell Ash."
 
 /**
  * Why the last connection failed, in plain words, plus the exact error under "Details"
@@ -1484,6 +1485,7 @@ class MainActivity : AppCompatActivity() {
         BackHandler { screen = Screen.Home }
         var loading by remember { mutableStateOf(true) }
         var failed by remember { mutableStateOf(false) }
+        var refused by remember { mutableStateOf(false) }
         var web by remember { mutableStateOf<WebView?>(null) }
         Column(Modifier.fillMaxSize().safeDrawingPadding()) {
             Row(Modifier.fillMaxWidth().padding(4.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -1491,7 +1493,9 @@ class MainActivity : AppCompatActivity() {
             }
             if (loading && !failed) LinearProgressIndicator(Modifier.fillMaxWidth())
             if (failed) Box(Modifier.padding(16.dp)) {
-                ErrorBox(if (noInternet()) NO_INTERNET else OFFLINE) { failed = false; loading = true; web?.reload() }
+                ErrorBox(if (refused) REFUSED else if (noInternet()) NO_INTERNET else OFFLINE) {
+                    failed = false; refused = false; loading = true; web?.reload()
+                }
             }
             val t = token
             AndroidView(
@@ -1506,6 +1510,14 @@ class MainActivity : AppCompatActivity() {
                                 if (req.isForMainFrame) {
                                     Why.detail = "WebView ${err.errorCode}: ${err.description}"
                                     failed = true; loading = false
+                                }
+                            }
+
+                            // 10 Dec: a refusal from the computer showed Chrome's raw error page.
+                            override fun onReceivedHttpError(view: WebView, req: android.webkit.WebResourceRequest, res: android.webkit.WebResourceResponse) {
+                                if (req.isForMainFrame && res.statusCode >= 400) {
+                                    Why.detail = "Dashboard answered ${res.statusCode}: ${res.reasonPhrase}"
+                                    refused = true; failed = true; loading = false
                                 }
                             }
 
