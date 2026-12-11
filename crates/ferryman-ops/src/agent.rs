@@ -3372,11 +3372,11 @@ pub async fn work_once(
     let mut held_ahead = waiting
         .iter()
         .filter(|task| {
+            // A sent-back order is not held ahead: counting it let send-backs fill the
+            // width, and then no new order was ever claimed (11 Dec).
             matches!(
                 task.state(),
-                TaskState::Claimed { .. }
-                    | TaskState::ChangesRequested { .. }
-                    | TaskState::Stale { .. }
+                TaskState::Claimed { .. } | TaskState::Stale { .. }
             )
         })
         .count();
