@@ -1,10 +1,10 @@
 //! Wishes: "this should be built into <project>", saved where the head can see it.
 //!
-//! Every inbound path the comms layer carries (`ferry channel send`, MCP `ferry_talk` and
-//! answers to `ferry_ask_human`, the Telegram bridge, the mail lane, dashboard chat,
-//! `ferry wish`) hands what a person said to [`capture`]. That is the one place that
-//! decides whether it was a request to build something, so no agent has to remember to
-//! file an order. See `docs/WISHES.md`.
+//! Only two callers reach [`capture`]: `ferry wish` (an operator's explicit command) and
+//! Charon's wish route, which runs `ferry wish --via charon` on a request that says
+//! "build this into <project>". No inbound path captures on its own: Charon intake already
+//! answers every request, so a second capture step would handle each one twice. See
+//! `docs/WISHES.md`.
 //!
 //! A match becomes a signed draft order tagged [`TAG`]. It is held back from workers by a
 //! dependency that never completes ([`HOLD`]); the head resolves it with [`resolve`], either
