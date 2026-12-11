@@ -1492,9 +1492,26 @@ class MainActivity : AppCompatActivity() {
                 TextButton(onClick = { screen = Screen.Home }) { Text("< Back to questions", fontSize = 16.sp) }
             }
             if (loading && !failed) LinearProgressIndicator(Modifier.fillMaxWidth())
-            if (failed) Box(Modifier.padding(16.dp)) {
+            if (failed) Column(Modifier.padding(16.dp).verticalScroll(rememberScrollState())) {
                 ErrorBox(if (refused) REFUSED else if (noInternet()) NO_INTERNET else OFFLINE) {
                     failed = false; refused = false; loading = true; web?.reload()
+                }
+                // 11 Dec: when beastly is down, show what the dashboard said the last time it answered.
+                // ponytail: the phone's own snapshot of the page text; serve it from the relay if
+                // a phone that never saw the dashboard needs it.
+                val prefs = getSharedPreferences("ferry", MODE_PRIVATE)
+                val at = prefs.getLong("dash_at", 0L)
+                Text(
+                    "Your approvals still work through the relay.",
+                    Modifier.padding(top = 12.dp), color = Color.White, fontSize = 15.sp,
+                )
+                if (at > 0) {
+                    val whenSeen = java.text.SimpleDateFormat("EEE HH:mm", java.util.Locale.getDefault()).format(java.util.Date(at))
+                    Text(
+                        "How your projects looked when your computer last answered ($whenSeen):",
+                        Modifier.padding(top = 12.dp, bottom = 4.dp), color = Color.White, fontSize = 15.sp,
+                    )
+                    Text(prefs.getString("dash_text", "") ?: "", color = Body, fontSize = 13.sp, lineHeight = 18.sp)
                 }
             }
             val t = token
@@ -1529,6 +1546,13 @@ class MainActivity : AppCompatActivity() {
 
                             override fun onPageFinished(view: WebView, url: String) {
                                 if (injected) loading = false
+                                if (injected && !failed) view.postDelayed({
+                                    if (!failed) view.evaluateJavascript("document.body ? document.body.innerText.slice(0, 4000) : ''") { js ->
+                                        val text = runCatching { JSONArray("[$js]").getString(0) }.getOrDefault("").trim()
+                                        if (text.isNotEmpty()) getSharedPreferences("ferry", MODE_PRIVATE).edit()
+                                            .putString("dash_text", text).putLong("dash_at", System.currentTimeMillis()).apply()
+                                    }
+                                }, 3000)
                                 if (!injected && t != null) {
                                     injected = true
                                     view.evaluateJavascript(
