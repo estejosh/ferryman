@@ -2277,10 +2277,15 @@ pub fn work_among(route: &ProjectRoute, agent: &str, tasks: Vec<Task>) -> Result
     }
     // Highest priority first, then the oldest: what this worker would take next, in order.
     // Work it already holds comes before anything it has yet to claim, so a new high
-    // priority order never displaces work in hand.
+    // priority order never displaces work in hand. A sent-back order is not in hand: it
+    // waits its turn by priority with new work. Counted as held, a pile of send-backs
+    // kept every new request, Josh's own included, out of line (11 Dec: 200 reworks ahead).
     let people = people(route);
     out.sort_by_cached_key(|task| {
-        let unclaimed = matches!(task.state(), TaskState::Open | TaskState::Offered { .. });
+        let unclaimed = matches!(
+            task.state(),
+            TaskState::Open | TaskState::Offered { .. } | TaskState::ChangesRequested { .. }
+        );
         (
             unclaimed,
             std::cmp::Reverse(task.order.effective_priority(&people)),
