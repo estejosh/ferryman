@@ -601,6 +601,9 @@ def scratch(name, text):
     return f
 
 
+PERSON_CHATS = ("claude-ai-josh", "hone-chat")   # chat seats that speak for Josh
+
+
 def route(ch, tid, to, task, note):
     """Accepted and queued: re-issue the request as an order to an agent with a queue, then close
     the request with the new order's id and its place in that agent's line."""
@@ -612,8 +615,12 @@ def route(ch, tid, to, task, note):
     f = scratch(f"{new}.md", f"{task.strip()}\n\nFrom Ferryman: {note}\nRequest: {tid} in {ch}.\n"
                              f"If this is outside your charter, refuse it with the reason; it comes back to Charon.\n")
     try:
+        # A request from Josh's own chats (claude.ai threads) is a person's request: it goes ahead of
+        # the swarm's own background orders, never behind them (Josh, 11 Dec: SAM sat #156 in line).
+        who = order_json(ch, tid).get("issued_by") or ""
+        prio = ["--priority", "high"] if who in PERSON_CHATS else []
         ok, out = ferry("channel", "order", "--id", new, "--to", ident, "--task-file", str(f),
-                        "--requires-review", "--agent", "charon", ch=ch)
+                        "--requires-review", "--agent", "charon", *prio, ch=ch)
     finally:
         f.unlink(missing_ok=True)
     if not ok and "exists" not in out:
