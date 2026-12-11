@@ -39,6 +39,8 @@ ANSWERS = {}
 charon.ferry = fake_ferry
 notes_sent = []
 charon.notify = lambda text, *a, **k: notes_sent.append(text)
+CAP = {}
+charon.capacity = lambda: CAP                     # no ferry binary: engine capacity is stubbed
 
 
 def request(tid, text, created="2026-12-04T13:00:00Z", files=()):
@@ -161,12 +163,40 @@ o = json.loads((TASKS / "w1" / "order.json").read_text()); o["issued_by"] = "ich
 ids = [i[2] for i in charon.waiting()]
 assert "p1" in ids and "w1" not in ids, ids
 
-# A routed order not done after STUCK_H hours alarms Josh once a day, saying it was dropped.
+# A routed order not done after ROUTED_MIN alarms Josh once a day, saying it was dropped.
 request("s1-r", "routed work", created="2026-12-01T00:00:00Z", files=["release.ichabod-beastly-swarm.json"])
 notes_sent.clear()
 assert charon.stuck_routed() and any("s1-r" in n and "dropped" in n for n in notes_sent), notes_sent
 notes_sent.clear()
 assert not charon.stuck_routed() and not notes_sent, "only once a day"
+
+# 10 Dec (Snifrig): a hand-in sent back and handed in again is waiting for review, not hidden by
+# the old review; one reviewed with nothing new stays out.
+request("v2", "Leak monitor: pool tag to driver", files=["result.ichabod-beastly-swarm.001.json", "review.001.json",
+                                                         "result.ichabod-beastly-swarm.002.json"])
+request("v1", "Bench: two more loads", files=["result.ichabod-beastly-swarm.001.json", "review.001.json"])
+aged("v2"); aged("v1")
+ids = [(i[0], i[2]) for i in charon.waiting()]
+assert ("review", "v2") in ids and not any(t == "v1" for _, t in ids), ids
+assert charon.josh_mark(CH, "v2") == "josh:2"
+
+# A routed order nobody holds after ROUTED_MIN alarms Josh with the cause: no engine until when.
+CAP.clear(); CAP["ichabod-beastly-swarm"] = (False, "2026-12-14 00:00 UTC")
+request("q1-r", "routed work", created=(charon.now() - charon.dt.timedelta(minutes=40)).isoformat()[:19] + "Z")
+o = json.loads((TASKS / "q1-r" / "order.json").read_text()); o["assigned_to"] = "ichabod-beastly-swarm"
+(TASKS / "q1-r" / "order.json").write_text(json.dumps(o))
+request("q2-r", "young routed work", created=(charon.now() - charon.dt.timedelta(minutes=5)).isoformat()[:19] + "Z")
+request("q3-r", "held routed work", created="2026-12-01T00:00:00Z", files=["claim.ichabod-beastly-swarm.json"])
+notes_sent.clear()
+assert charon.stuck_routed() and len(notes_sent) == 1, notes_sent
+assert "q1-r" in notes_sent[0] and "until 2026-12-14" in notes_sent[0], notes_sent
+assert "q2-r" not in notes_sent[0] and "q3-r" not in notes_sent[0], notes_sent
+# The answer a requester reads says when the line cannot move.
+assert "No engine of ichabod-beastly-swarm" in charon.line_note("ichabod-beastly-swarm", CAP)
+assert charon.line_note("ichabod-grouchly-swarm", {"ichabod-grouchly-swarm": (True, None)}) == ""
+# The watchdog number per project.
+u = charon.unanswered()
+assert u["ferryman"]["routed"] >= 1, u
 
 tmp.cleanup()
 print("charon_test: ok")
