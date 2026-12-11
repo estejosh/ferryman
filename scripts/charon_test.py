@@ -45,6 +45,7 @@ def fake_ferry(*args, ch=None):
 ANSWERS = {}
 REFUSE = set()
 decided = []
+real_ferry = charon.ferry
 charon.ferry = fake_ferry
 notes_sent = []
 charon.notify = lambda text, *a, **k: notes_sent.append(text)
@@ -235,6 +236,12 @@ assert ("channel", "head", "answers", "charon", "--agent", "charon") in calls, "
 assert charon.josh_only("Top up DeepSeek: spend $20") and not charon.josh_only("Where is the key?")
 decided.clear(); charon.decide_asks()
 assert decided == [], "a refused ask is retried hourly, not every run"
+
+# The real ferry() puts --agent before head's subcommand, where the CLI takes it.
+seen = []
+charon.subprocess.run = lambda cmd, **k: seen.append(cmd) or type("P", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+real_ferry("channel", "head", "decide", "--id", "q1", "--answer", "approve", "--agent", "charon", ch="nope-ferryman")
+assert seen[-1][1:] == ["channel", "head", "--agent", "charon", "decide", "--id", "q1", "--answer", "approve"], seen[-1]
 
 tmp.cleanup()
 print("charon_test: ok")
