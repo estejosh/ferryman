@@ -21,6 +21,8 @@ exactly one state, and the requester reads it as the order's result:
 - rejected, with the reason and what would fix it,
 - or, only for tier 2 and 3 (SYSTEMDIRECTIVES v26), put to Josh as one tap on the dashboard's Needs
   your approval; his tap routes or rejects it with no one typing anything.
+`access:` orders (secrets, ferryvps) are decided without a model from access-policy.toml beside this
+file and logged to fleet/access.grouchly.jsonl (Josh, 11 Dec: shared access goes through Ferryman).
 Nothing is "left". A request still open after DEADLINE_MIN minutes escalates (`charon.py deadlines`,
 run by n8n every 5 minutes, independent of this service): to the lead (a forced pass now), then
 to the general (a stronger model that may not leave it), then a model-free end: it is routed to
@@ -32,6 +34,7 @@ the copy at ~/.local/share/charon/charon.py; put this file there and restart the
 import contextlib
 import datetime as dt
 import fcntl
+import fnmatch
 import json
 import math
 import os
@@ -325,7 +328,7 @@ def josh_mark(ch, tid):
     return f"josh:{result_rev(ch, tid)}"
 
 
-def waiting():
+def waiting(access=False):
     items = []
     t = now()
     for ch in sorted(os.listdir(COMMS)):
@@ -359,6 +362,9 @@ def waiting():
             if handed_in:
                 if t.timestamp() - last > 1800:
                     items.append(("review", ch, tid, title, last))
+            elif low.startswith("access:"):
+                if access:
+                    items.append(("access", ch, tid, title, last))
             elif low.startswith(("ask:", "vps:", "refused:")) or "for charon" in low:
                 items.append(("ask" if low.startswith(("ask:", "vps:")) else "route", ch, tid, title, last))
             elif (not is_worker(o.get("issued_by")) and not low.startswith("join request")
@@ -959,6 +965,88 @@ def ended(ch, tid):
             or held(names) or f"tap-{tid}"[:120] in taps())
 
 
+# ---------------------------------------------------------------- shared access (Josh, 11 Dec)
+#
+# Ferryman is the gatekeeper for shared infrastructure: the fleet's secrets and the ferryvps server.
+# A project asks with an `access:` order; Charon decides it from access-policy.toml with no model,
+# logs the decision, and the grant is done by Ichabod on beastly, which holds the keys. The requester
+# never receives a key file or a root login: it gets a secret sealed to its own agent in its own vault,
+# or work done for it as its own deploy user. Tier 2 is one tap for Josh; tier 3 is refused.
+
+ACCESS_POLICY = Path(__file__).with_name("access-policy.toml")
+ACCESS_LOG = ROOT / "fleet" / "access.grouchly.jsonl"
+ACCESS_RE = re.compile(r"^access:\s*(secret|ferryvps)\b[\s:]*([\w.-]+)", re.I)
+ENV_FILE = r"X:\ferry\secrets\.env"
+
+
+def access_decide(kind, what, project, pol):
+    """(verdict, reason): grant (tier 1, Ferryman alone), tap (tier 2, one tap from Josh) or refuse."""
+    if kind == "secret":
+        if any(fnmatch.fnmatchcase(what.upper(), pat.upper()) for pat in pol["never"]):
+            return "refuse", f"{what} is a passphrase or signing secret: Josh only (tier 3), never given to an agent"
+        if what in pol["shared"]:
+            return "grant", f"{what} is on the shared list every project may use"
+        if what in pol["owned"].get(project, []):
+            return "grant", f"{what} is {project}'s own key"
+        owner = next((p for p, keys in pol["owned"].items() if what in keys), None)
+        return "tap", (f"{what} belongs to {owner}, not {project}" if owner
+                       else f"{what} is not on the routine list (paid, write or fleet-wide)")
+    if what.lower() in ("root", "ops", "steward"):
+        return "refuse", ("nobody gets root on ferryvps; file a `vps:` order saying what to change and "
+                          "Ferryman files it with the steward")
+    if what != project:
+        return "refuse", f"{project} asked for {what}'s space on ferryvps; each project gets only its own"
+    if project in pol["ferryvps"]:
+        return "grant", f"{project} deploys as its own user ({pol['ferryvps'][project]})"
+    return "tap", f"{project} has no deploy user on ferryvps yet; making one is root work through the steward"
+
+
+def access_task(kind, what, project, agent, pol, request):
+    if kind == "secret":
+        return (f"Seal the secret {what} into this project's vault for {agent} (access granted by Ferryman).\n"
+                f"Run here: ferry channel secret set {what} --from-env --env-file {ENV_FILE} --to {agent}\n"
+                "Never print, copy or message the value. Report done, or the error.")
+    alias = pol["ferryvps"].get(project, f"ferryvps-{project}")
+    return (f"Do this for {project} on ferryvps as its own deploy user, over `ssh {alias}` from beastly. "
+            "The key stays on beastly; nothing as root (root work is a `vps:` order).\n\n"
+            f"The request:\n{request}")
+
+
+def access_pass():
+    """Decide every open `access:` request. Model-free, so it runs on every watchdog tick."""
+    lines = []
+    try:
+        pol = tomllib.loads(ACCESS_POLICY.read_text(encoding="utf-8"))
+    except Exception as e:
+        return [f"access: policy unreadable ({e}); requests wait"]
+    for kind, ch, tid, title, _ in waiting(access=True):
+        if kind != "access" or ended(ch, tid):
+            continue
+        project = ch[:-9] if ch.endswith("-ferryman") else ch
+        agent = (order_json(ch, tid) or {}).get("issued_by") or "?"
+        m = ACCESS_RE.match(title)
+        if not m or not re.fullmatch(r"[\w.@-]+", agent):
+            verdict, why = "refuse", "could not read it"
+            line = close(ch, tid, "Refused by Ferryman: could not read the request. To fix: title it "
+                         "`access: secret NAME` or `access: ferryvps <your project>`, with why in the body.", "refused")
+        else:
+            kind, what = m.group(1).lower(), m.group(2)
+            verdict, why = access_decide(kind, what, project, pol)
+            task = access_task(kind, what, project, agent, pol, order_text(ch, tid) or title)
+            if verdict == "grant":
+                line = route(ch, tid, "Ichabod", task, f"Access granted (tier 1): {why}.")
+            elif verdict == "tap":
+                line = tap(ch, tid, "Ichabod", task, f"tier 2 access: {why}", "approve if the reason in the request holds")
+            else:
+                line = close(ch, tid, f"Refused by Ferryman: {why}.", "refused")
+        ACCESS_LOG.parent.mkdir(parents=True, exist_ok=True)
+        with ACCESS_LOG.open("a", encoding="utf-8") as f:
+            f.write(json.dumps({"at": now().isoformat(), "project": project, "agent": agent, "order": tid,
+                                "request": title[:160], "verdict": verdict, "why": why}) + "\n")
+        lines.append(f"{tid}: access {verdict} ({why})")
+    return lines
+
+
 def deadlines():
     """The watchdog (n8n, every 5 minutes; does not need the service up). A request open
     DEADLINE_MIN minutes goes to the lead (a forced pass now), twice that to the general (a stronger
@@ -966,7 +1054,7 @@ def deadlines():
     if (HOME / "stop").exists():
         return {"ran": False, "why": "stopped"}
     with exclusive():
-        lines = check_taps() + reraise() + stuck_routed() + decide_asks()
+        lines = access_pass() + check_taps() + reraise() + stuck_routed() + decide_asks()
         steps_path = STATE / "deadlines.json"
         try:
             steps = json.loads(steps_path.read_text())
