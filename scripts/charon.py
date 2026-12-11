@@ -835,10 +835,12 @@ def decide_asks():
         notify("Ferryman decided for you (routine, standing approval): " + "; ".join(decided[:10])
                + (f"; and {len(decided) - 10} more" if len(decided) > 10 else ""), level="info", subject="decided")
     if blocked:
+        ferry("channel", "head", "answers", "charon", "--agent", "charon", ch="ferryman-ferryman")  # files the card once
         once(f"asks-blocked-{t:%Y-%m-%d}", level="act", state="waiting", subject="asks",
              text=f"{sum(len(v) for v in blocked.values())} routine asks wait for you only because Charon may not answer "
-                  f"them in your name in: {', '.join(sorted(blocked))}. One tap per project (dashboard, Teammates: "
-                  "let charon answer questions, scope improve) and Ferryman decides these itself from then on.")
+                  f"them in your name yet ({', '.join(sorted(blocked))}). One Approve on the card \"Let charon answer "
+                  "routine asks for you, in every project\" (Needs your approval, or the phone) and Ferryman decides "
+                  "these itself in every project from then on.")
     return lines
 
 

@@ -2833,6 +2833,13 @@ enum HeadAction {
         #[arg(long)]
         answer: String,
     },
+    /// Ask the master, once for the whole fleet, to let an agent answer routine asks in their
+    /// name in every project, now and future (question 301). Run in the fleet home channel
+    /// (`ferryman`); one Approve on "Needs your approval" or the phone is the whole grant.
+    Answers {
+        /// The agent to propose. Defaults to this machine's agent.
+        candidate: Option<String>,
+    },
     /// Ask the master to make an agent head of this project. It shows on the dashboard's
     /// home page under "Needs your approval", with Approve and Decline.
     Ask {
@@ -14129,6 +14136,37 @@ fn channel(command: Channel) -> Result<()> {
                         }
                     }
                 },
+                Some(HeadAction::Answers { candidate }) => {
+                    if route.project_id != "ferryman" {
+                        anyhow::bail!(
+                            "the answers card is filed once, in the fleet home channel (ferryman), not in {}",
+                            route.project_id
+                        );
+                    }
+                    let agent = ferryman_ops::identity::resolve(agent, &route.attachment)?;
+                    let identity = signing_identity(&route, &agent)?;
+                    let candidate = ferryman_channel::canonical_agent_name(
+                        &candidate.unwrap_or_else(|| agent.clone()),
+                    );
+                    let id = format!("answers-{candidate}");
+                    let asked = ferryman_channel::questions::ask(
+                        &route,
+                        &identity,
+                        &id,
+                        ferryman_channel::questions::DELEGATE_ANSWERS,
+                        &ferryman_channel::delegation::answers_text(&candidate),
+                        &["Approve".to_string(), "Decline".to_string()],
+                        None,
+                    )?;
+                    println!(
+                        "{}",
+                        if asked {
+                            format!("asked: {id}")
+                        } else {
+                            format!("already asked: {id}")
+                        }
+                    );
+                }
                 Some(HeadAction::Decide { id, answer }) => {
                     let agent = ferryman_ops::identity::resolve(agent, &route.attachment)?;
                     let identity = signing_identity(&route, &agent)?;
@@ -14137,7 +14175,7 @@ fn channel(command: Channel) -> Result<()> {
                     };
                     // ponytail: only plain asks; engine-policy, seat, head, contract and release
                     // questions keep their own flows and stay with the master.
-                    if question.kind != "ask" {
+                    if question.kind != ferryman_channel::questions::ASK {
                         anyhow::bail!(
                             "{id} is a {} question; only `ask` questions are decided by the lead",
                             question.kind

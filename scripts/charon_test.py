@@ -230,7 +230,8 @@ out = charon.decide_asks()
 assert decided == [("shelf-stable-ferryman", "a1")], decided
 assert out == ["a1: decided for Josh (approve, routine)"], out
 assert any("decided for you" in n and "MEGA S4" in n for n in notes_sent), notes_sent
-assert any("shelf-stable" in n and "Teammates" in n for n in notes_sent), "a refused one tells Josh the one tap"
+assert any("shelf-stable" in n and "every project" in n for n in notes_sent), "a refused one tells Josh the one tap"
+assert ("channel", "head", "answers", "charon", "--agent", "charon") in calls, "and files the card"
 assert charon.josh_only("Top up DeepSeek: spend $20") and not charon.josh_only("Where is the key?")
 decided.clear(); charon.decide_asks()
 assert decided == [], "a refused ask is retried hourly, not every run"

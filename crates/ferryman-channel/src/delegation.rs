@@ -54,6 +54,10 @@ pub const IMPROVE: &str = "improve";
 /// dependency versions (see [`crate::gate::minor_approval`]). Anything else still needs the
 /// master.
 pub const IMPROVE_MINOR: &str = "improve:minor";
+/// Answer the fleet's routine `ask` questions in the master's name, in every project (Josh,
+/// 11 Dec 2026, question 301). Given only on a card in the fleet home channel, never as a file:
+/// see [`answers_by_card`].
+pub const ANSWERS: &str = "answers";
 /// Approve a release of one exact commit (ADR 0018), for the master. Granted only to a
 /// phone-held P-256 key (ADR 0039, Josh's question 257): [`grant`] refuses it to any other.
 pub const RELEASE: &str = "release";
@@ -447,6 +451,47 @@ pub fn review_text(agent: &str, project: &str) -> String {
     )
 }
 
+/// The words of the one card that lets `agent` answer routine asks for the master in every
+/// project, now and future. The card is filed in the fleet home channel (`ferryman`).
+#[must_use]
+pub fn answers_text(agent: &str) -> String {
+    format!(
+        "Let {} answer routine asks for you, in every project, now and future. It takes the asking agent's recommendation unless the ask is about spending, money, signing, a release, a public post, legal or client work, hardware, root, SSH, firewall, DNS or Tailscale, deleting, or RULES.md: those stay with you. Each decision goes into your daily digest.",
+        crate::canonical_agent_name(agent)
+    )
+}
+
+/// The fleet home channel beside `communications`: `<comms>/ferryman-ferryman`.
+fn fleet_home(communications: &Path) -> Option<std::path::PathBuf> {
+    let home = communications.parent()?.join("ferryman-ferryman");
+    home.is_dir().then_some(home)
+}
+
+/// An `answers` delegation, from the master's Approve on the `answers-<signer>` card in the
+/// fleet home channel (one tap for every project, question 301). It holds in a project only when
+/// that project's master is the same person, and stands until the master revokes the agent in
+/// the fleet home or in the project.
+fn answers_by_card(communications: &Path, actor: &str, signer: &str) -> Option<Authority> {
+    let home = fleet_home(communications)?;
+    let roster = crate::read_agent_roster(&home).ok()?;
+    let route = crate::questions::route_at(&home, "ferryman", roster.clone());
+    let agent = crate::canonical_agent_name(signer);
+    let answer = crate::questions::approved(
+        &route,
+        &format!("answers-{agent}"),
+        &answers_text(&agent),
+        "Approve",
+    )?;
+    let here = crate::read_agent_roster(communications).ok()?;
+    (answer.by.eq_ignore_ascii_case(actor)
+        && !crate::master::is_revoked_in(&home, &roster, &agent)
+        && !crate::master::is_revoked_in(communications, &here, &agent))
+    .then(|| Authority::Delegated {
+        principal: answer.by.clone(),
+        delegate: agent,
+    })
+}
+
 /// A `review` delegation the master gave on a card rather than as a file: their Approve to
 /// `review-<signer>`, from the dashboard or the phone (ADR 0039, 9 Dec 2026). It stands
 /// until the master revokes the agent, or signs a delegation file for it after the answer
@@ -494,6 +539,11 @@ pub fn authority(
     if scope == REVIEW
         && !by_file.allowed()
         && let Some(card) = review_by_card(communications, project_id, actor, signer)
+    {
+        return card;
+    }
+    if scope == ANSWERS
+        && let Some(card) = answers_by_card(communications, actor, signer)
     {
         return card;
     }

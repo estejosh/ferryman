@@ -59,6 +59,13 @@ pub const SEAT: &str = "seat";
 /// `review` delegation to that agent in this project only; it still never accepts its own
 /// work. See [`crate::delegation::authority`].
 pub const DELEGATE_REVIEW: &str = "delegate-review";
+/// The master lets an agent answer routine `ask` questions in every project: Approve or
+/// Decline, one card in the fleet home channel. The id is `answers-<agent>` and its words are
+/// [`crate::delegation::answers_text`]. Its Approve is the authority by itself (see
+/// [`crate::delegation::ANSWERS`]); only the master's own key or phone carries it.
+pub const DELEGATE_ANSWERS: &str = "delegate-answers";
+/// The kind an agent's plain question to the master has (`ferry_ask_human`, `head tap`).
+pub const ASK: &str = "ask";
 /// One exact change to the engine policy, proposed for the master: Approve or Decline. The
 /// change is written beside it ([`crate::policy::ask_change`]) and its words say exactly
 /// what it does; an Approve applies exactly that, and never the adversary's terms.
@@ -299,7 +306,7 @@ fn answer_holds(route: &ProjectRoute, question: &Question, answer: &Answer) -> b
             .shown
             .as_ref()
             .is_none_or(|shown| *shown == shown_hash(question))
-        && delegation::authority(
+        && (delegation::authority(
             &route.communications,
             &route.project_id,
             &answer.by,
@@ -308,12 +315,27 @@ fn answer_holds(route: &ProjectRoute, question: &Question, answer: &Answer) -> b
             Utc::now(),
         )
         .allowed()
+            || may_answer_ask(route, question, &answer.by, &answer.signed_by))
         && check_signature(
             Some(&answer.signed_by),
             Some(&answer.signature),
             &answer_payload(answer),
             &route.agents,
         ) == SignatureCheck::Valid
+}
+
+/// Whether `signer` may answer this plain `ask` for `by` under the fleet-wide `answers` card.
+fn may_answer_ask(route: &ProjectRoute, question: &Question, by: &str, signer: &str) -> bool {
+    question.kind == ASK
+        && delegation::authority(
+            &route.communications,
+            &route.project_id,
+            by,
+            signer,
+            delegation::ANSWERS,
+            Utc::now(),
+        )
+        .allowed()
 }
 
 /// A route for a channel read by path alone (an access level, a head, a delegation, a
@@ -494,7 +516,8 @@ pub fn answer(
         signer.name(),
         delegation::IMPROVE,
         Utc::now(),
-    ) {
+    ) && !may_answer_ask(route, &question, by, signer.name())
+    {
         bail!("{} cannot answer for {by}: {why}", signer.name());
     }
     if text.trim().is_empty() {
@@ -610,11 +633,15 @@ mod tests {
     }
 
     fn route(dir: &Path, members: &[&AgentIdentity]) -> ProjectRoute {
-        let communications = dir.join("demo-ferryman");
+        route_for(dir, "demo", members)
+    }
+
+    fn route_for(dir: &Path, project: &str, members: &[&AgentIdentity]) -> ProjectRoute {
+        let communications = dir.join(format!("{project}-ferryman"));
         fs::create_dir_all(&communications).unwrap();
         let mut route = ProjectRoute {
-            project_id: "demo".into(),
-            workspace: dir.join("demo"),
+            project_id: project.into(),
+            workspace: dir.join(project),
             attachment: dir.join("attachment"),
             communications,
             shared_remote: String::new(),
@@ -635,6 +662,66 @@ mod tests {
         }
         crate::master::initialize_master(&route, members[0], members[0].name()).unwrap();
         route
+    }
+
+    #[test]
+    fn one_answers_card_in_the_fleet_home_lets_the_lead_answer_asks_in_every_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let josh = person("josh", 1);
+        let charon = person("charon", 2);
+        let demo = route(dir.path(), &[&josh, &charon]);
+        let home = route_for(dir.path(), "ferryman", &[&josh, &charon]);
+        let yes_no = vec!["approve".to_string(), "decline".to_string()];
+        ask(
+            &demo,
+            &charon,
+            "ask-1",
+            ASK,
+            "Use the S4 key?",
+            &yes_no,
+            None,
+        )
+        .unwrap();
+        ask(
+            &demo,
+            &charon,
+            "clarify-1",
+            CLARIFY,
+            "Drop Win7?",
+            &yes_no,
+            None,
+        )
+        .unwrap();
+        assert!(answer(&demo, "ask-1", "approve", "josh", &charon).is_err());
+
+        let card = ["Approve".to_string(), "Decline".to_string()];
+        ask(
+            &home,
+            &charon,
+            "answers-charon",
+            DELEGATE_ANSWERS,
+            &delegation::answers_text("charon"),
+            &card,
+            None,
+        )
+        .unwrap();
+        answer(&home, "answers-charon", "Decline", "josh", &josh).unwrap();
+        assert!(
+            answer(&demo, "ask-1", "approve", "josh", &charon).is_err(),
+            "Decline grants nothing"
+        );
+        fs::remove_file(answer_path(&home, "answers-charon")).unwrap();
+        answer(&home, "answers-charon", "Approve", "josh", &josh).unwrap();
+
+        answer(&demo, "ask-1", "approve", "josh", &charon).unwrap();
+        assert!(
+            answer_to(&demo, &read(&demo, "ask-1").unwrap()).is_some(),
+            "the answer verifies"
+        );
+        assert!(
+            answer(&demo, "clarify-1", "approve", "josh", &charon).is_err(),
+            "asks only"
+        );
     }
 
     #[test]

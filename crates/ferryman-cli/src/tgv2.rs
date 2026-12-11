@@ -294,7 +294,10 @@ pub struct Bridge {
 /// (dashboard) or their phone can give: an answer from the bridge would be recorded and then
 /// do nothing, and neither would offer it again.
 fn master_key_only(kind: &str) -> bool {
-    kind == questions::SEAT || kind == questions::DELEGATE_REVIEW || kind == questions::HEAD
+    kind == questions::SEAT
+        || kind == questions::DELEGATE_REVIEW
+        || kind == questions::DELEGATE_ANSWERS
+        || kind == questions::HEAD
 }
 
 /// ": <url>" when `FERRYMAN_DASHBOARD_URL` says where the master's dashboard is.
