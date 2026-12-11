@@ -2754,7 +2754,10 @@ fn resolved_text(
             delegation::label(&a.by, &a.signed_by),
             excerpt(&what, 300)
         ),
-        None => format!("Withdrawn - {project}: no longer waiting.\n{}", excerpt(&what, 300)),
+        None => format!(
+            "Withdrawn - {project}: no longer waiting.\n{}",
+            excerpt(&what, 300)
+        ),
     }
 }
 
@@ -3873,7 +3876,10 @@ FO1 sent back."]
         let mut next_id = 100;
         let posted = bridge.tick(Utc::now());
         deliver(&mut bridge, &posted, &mut next_id);
-        assert!(bridge.tick(Utc::now()).is_empty(), "still waiting: nothing changes");
+        assert!(
+            bridge.tick(Utc::now()).is_empty(),
+            "still waiting: nothing changes"
+        );
         questions::answer(&ferryman, "clarify-elsewhere-1", "Yes", "josh", &josh()).unwrap();
         let settled = bridge.tick(Utc::now());
         let edit = settled
@@ -3889,7 +3895,11 @@ FO1 sent back."]
             })
             .expect("the message is edited");
         assert_eq!(edit.0, 101);
-        assert!(edit.1.starts_with("Resolved - ferryman: \"Yes\" by josh"), "{}", edit.1);
+        assert!(
+            edit.1.starts_with("Resolved - ferryman: \"Yes\" by josh"),
+            "{}",
+            edit.1
+        );
         assert!(edit.2, "no buttons left on a resolved question");
         assert!(bridge.tick(Utc::now()).is_empty(), "resolved once");
     }
