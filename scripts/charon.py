@@ -33,6 +33,7 @@ import contextlib
 import datetime as dt
 import fcntl
 import json
+import math
 import os
 import re
 import subprocess
@@ -51,6 +52,7 @@ STATE = Path.home() / ".local" / "state" / "charon"
 LEDGER = STATE / "ledger.jsonl"
 NOTES = STATE / "notes.json"                   # which one-time notices went out
 PORT = int(os.environ.get("CHARON_PORT", "9471"))
+SPEND_LOG = STATE / "spent-at.json"             # when each wake's spend was recorded: the retry limit
 BIN = Path.home() / ".local" / "bin"
 # ponytail: a private ferry beside this file bridges the gap until the auto-deploy installs a ferry
 # with `channel head tap`; bridge() removes it once the installed one has it.
@@ -65,6 +67,7 @@ RUNNING = threading.Event()
 ROUTABLE = {"Crane": "ichabod-grouchly-swarm", "Ichabod": "ichabod-beastly-swarm"}
 DEADLINE_MIN = 15
 GROUCHLY_WORDS = ("grouchly", "n8n", "heltec", "flash", "usb", "sensecap")                              # each escalation step, in minutes
+RETRY_MIN = 5                                   # shortest gap between paid calls: failed or not
 REQUESTS = ("ask", "route")
 RERAISE_MIN = 30                                                                                       # a left item is put to Josh again after this
 ROUTINE_WORDS = ("merge", "deploy", "restart", "seat")                                                 # standing approval, SYSTEMDIRECTIVES v26
@@ -100,7 +103,7 @@ def log(msg):
 def limits():
     lim = dict(CHARTER)
     try:
-        names = tomllib.load(open(ROOT / "fleet" / "names.toml", "rb"))
+        names = tomllib.load(open(ROOT / "fleet" / "names.toml", "rb"))  # noqa: SIM115 - read once, process lifetime
         lim.update(next(a for a in names["agent"] if a["alias"] == "Charon")["limits"])
     except Exception as e:
         log(f"names.toml unreadable, using the charter limits: {e}")
@@ -120,17 +123,79 @@ def ledger():
 
 
 def spent(rows):
-    t = now()
-    day = sum(r["cost_usd"] for r in rows if r["ts"][:10] == t.strftime("%Y-%m-%d"))
-    month = sum(r["cost_usd"] for r in rows if r["ts"][:7] == t.strftime("%Y-%m"))
-    return day, month
+    """Today's and this month's spend. A wake's spend counts as its newest row states it: the
+    reserve written before the paid call, or the call's real cost when that was lower. An earlier
+    statement of the same wake is superseded, so a failed wake still charges the caps for what its
+    call was allowed to cost. Rows are rounded to the cent, like the ledger, so a refusal at exactly
+    a cent of budget left is not decided by float noise.
 
+    A row with no `wake` is a summary written by the older version, which wrote one per wake beside
+    its reserve: two lines for one spend, so pairing each summary with its reserve and keeping one of
+    the two neither double-charges the day the fix lands nor forgets what was already spent."""
+    t = now()
+    latest, unpaired, open_key = {}, [], None
+    for r in rows:
+        if "wake" in r:
+            if r.get("pending"):
+                open_key = r["wake"]                 # the reserve whose summary follows it
+            latest[r["wake"]] = r                    # a later line for a wake supersedes it
+        elif open_key is not None:
+            latest[open_key] = r                     # the old summary stands for that wake
+            open_key = None
+        else:
+            unpaired.append(r)                       # no reserve to pair with: count it as is
+    counted = list(latest.values()) + unpaired
+    day = sum(r["cost_usd"] for r in counted if r["ts"][:10] == t.strftime("%Y-%m-%d"))
+    month = sum(r["cost_usd"] for r in counted if r["ts"][:7] == t.strftime("%Y-%m"))
+    return round(day, 4), round(month, 4)
+
+
+def bump(row):
+    """Record or restate one wake's spend, durably: appended and fsynced, so the cap holds when the
+    process dies between this line and anything after it."""
+    with open(LEDGER, "a") as f:
+        f.write(json.dumps(row) + "\n")
+        f.flush()
+        os.fsync(f.fileno())
 
 def notes():
     try:
         return json.loads(NOTES.read_text())
     except Exception:
         return {}
+
+
+def spent_at():
+    """When each wake's spend was recorded, as {wake: time}. Read from the ledger and the spend
+    record together: a ledger row that states the spend is itself the record, and a row restated to
+    $0 later does not erase it. A record that is missing has no events; one that is unreadable
+    raises, and then no wake runs (see `wake`)."""
+    at = {}
+    for r in ledger():
+        if "wake" in r and r.get("cost_usd"):
+            at.setdefault(r["wake"], dt.datetime.fromisoformat(r["ts"]))
+    try:
+        recorded = json.loads(SPEND_LOG.read_text() or "{}")
+    except FileNotFoundError:
+        recorded = {}
+    for key in recorded:
+        recorded[key] = dt.datetime.fromisoformat(recorded[key])
+    for key, when in recorded.items():
+        at[key] = max(at[key], when) if key in at else when
+    return at
+
+
+def mark_spent(wake, when):
+    """Durably note that wake `wake` has been charged at `when`, and prune what is past a day (a
+    day cap never needs an older one, so the file stays small). The cut is taken from the clock,
+    never from a row's own timestamp: a backfilled row would otherwise drop newer events."""
+    try:
+        at = json.loads(SPEND_LOG.read_text() or "{}")
+    except Exception:
+        at = {}
+    at[str(wake)] = when.isoformat()
+    cut = (now() - dt.timedelta(days=2)).isoformat()
+    SPEND_LOG.write_text(json.dumps({k: v for k, v in at.items() if v >= cut}))
 
 
 def once(key, **kw):
@@ -234,6 +299,32 @@ def held(names):
     return bool(claims - released)
 
 
+def _rev(name):
+    m = re.search(r"\.(\d+)\.json$", name)
+    return int(m.group(1)) if m else 0
+
+
+def resubmitted(names):
+    """A result newer than the last review: work sent back and handed in again. Every review file
+    used to hide its task for good, so a fixed hand-in waited for a reviewer who never looked
+    (10 Dec: four Snifrig hand-ins at revision 2 behind a revision-1 send-back)."""
+    results = [_rev(n) for n in names if n.startswith("result")]
+    reviews = [_rev(n) for n in names if n.startswith("review")]
+    return bool(results) and max(results) > max(reviews, default=0)
+
+
+def result_rev(ch, tid):
+    try:
+        return max((_rev(n) for n in os.listdir(COMMS / ch / "tasks" / tid) if n.startswith("result")), default=0)
+    except OSError:
+        return 0
+
+
+def josh_mark(ch, tid):
+    """A hand-in put to Josh is skipped until a newer revision of it is handed in, not for good."""
+    return f"josh:{result_rev(ch, tid)}"
+
+
 def waiting():
     items = []
     t = now()
@@ -246,8 +337,10 @@ def waiting():
             if not tp.is_dir():
                 continue
             names = os.listdir(tp)
-            if any(n.startswith(("review", "kill", "cancel", "retire", "superseded")) for n in names):
+            if any(n.startswith(("kill", "cancel", "retire", "superseded")) for n in names):
                 continue
+            if any(n.startswith("review") for n in names) and not resubmitted(names):
+                continue                        # reviewed, and nothing handed in since
             handed_in = any(n.startswith("result") for n in names)
             if not handed_in and held(names):
                 continue                        # a worker has it
@@ -312,11 +405,18 @@ def dossier(kind, ch, tid):
         d["changed_commits"] = ev.get("head_before") != ev.get("head_after") if ev.get("git") else None
         d["output"] = str(r.get("output") or "")[-900:]
     proj = ch[:-9] if ch.endswith("-ferryman") else ch
-    files = []
+    files, patches = [], 0
     for hj in (WORK / proj).glob(f"*{tid}*/handin.patch"):
+        patches += 1
         files += re.findall(r"^diff --git a/(\S+)", _read(hj, 2_000_000), re.M)
     d["files"] = sorted(set(files))[:40]
-    d["code"] = bool(files) and not all(LIGHT.search(f) for f in files)
+    # Missing evidence is never evidence of no code. A review with no hand-in patch at all, or a
+    # patch that names no changed file, is treated as code (stricter): it goes to Josh, unmerged and
+    # unaccepted, rather than being accepted on an assumption. A result whose own git evidence says no
+    # commit was made (a refusal, a read-only run) is not code: it is judged, never parked on Josh.
+    # ponytail: trusts the worker-recorded head_before/head_after; a patch that does exist still counts. A patch that exists and is docs,
+    # tests or dependencies only is the one thing left to the model.
+    d["code"] = kind == "review" and d.get("changed_commits") is not False and not (patches and files) or (bool(files) and not all(LIGHT.search(f) for f in files))
     return d
 
 
@@ -517,6 +617,7 @@ def route(ch, tid, to, task, note):
             + (f"{alias} is paused now and starts it when the pause lifts. " if r["paused"] else "")
             + (f"{alias} has not reported for {quiet:.0f} minutes; its worker's stuck-order check names the cause if it does not start. "
                if quiet and quiet > 30 else "")
+            + line_note(ident)
             + f"Why {alias}: {note}")
     return close(ch, tid, text, f"routed to {alias} ({new}, #{place})")
 
@@ -575,12 +676,46 @@ def open_item(ch, tid):
 
 
 WORKER_PREFIXES = ("charon", "ichabod-", "beastly", "grouchly", "crane", "codex", "argus", "e2e")
-STUCK_H = 12                                                 # a routed request not done in this long alarms Josh
+STUCK_H = 12                                                 # kept for the stuck.json format; see ROUTED_MIN
+ROUTED_MIN = 30                                              # a routed order nobody holds after this alarms Josh
 
 
 def is_worker(agent):
     """An agent of the fleet's own (its orders are work, not a project's request)."""
     return (agent or "").lower().startswith(WORKER_PREFIXES)
+
+
+def capacity():
+    """Each queue agent's engines that can do real work now, and when the first comes back if none can:
+    {identity: (True, None) | (False, "Mon 00:00 UTC") | (None, None) when unknown}. Read from
+    `ferry engines --json`. 10 Dec: every request was "accepted, #139 in Ichabod's line" while no
+    engine of Ichabod's could build until Monday, so the answer read as done and nothing moved."""
+    try:
+        p = subprocess.run(["ferry", "engines", "--json"], cwd=REPO, env=ENV, capture_output=True,
+                           text=True, timeout=120)
+        machines = json.loads(p.stdout)
+    except Exception:
+        return {}
+    out = {}
+    for m in machines:
+        # ponytail: "can work" = a non-local medium/large engine that is up; ignores the project's
+        # engine policy (which may still block it), so it can only over-report capacity, never hide a dead line.
+        real = [e for e in m.get("engines", []) if e.get("class") in ("medium", "large") and e.get("paid") != "local"]
+        if any(e.get("state") == "up" for e in real):
+            out[m.get("agent")] = (True, None)
+        else:
+            back = sorted(e["until"] for e in real if e.get("until"))
+            out[m.get("agent")] = (False, back[0][:16].replace("T", " ") + " UTC" if back else "unknown")
+    return out
+
+
+def line_note(ident, cap=None):
+    """One sentence for a routed request's answer when its agent's line cannot move now."""
+    ok, back = (cap if cap is not None else capacity()).get(ident, (None, None))
+    if ok is False:
+        return (f"No engine of {ident} can do this work now (the first is back {back}), so it waits; "
+                "Josh is told once with what would unblock it. ")
+    return ""
 
 
 def stuck_routed():
@@ -616,18 +751,54 @@ def stuck_routed():
             except Exception:
                 continue
             key = f"{ch}/{tid}"
-            if age < STUCK_H or told.get(key) == today:
-                continue
+            if age * 60 < ROUTED_MIN or held(names) or told.get(key) == today:
+                continue                         # young, or an agent has it in hand
             told[key] = today
             drops = sum(1 for n in names if n.startswith("release"))
-            out.append(f"{tid} ({ch[:-9] if ch.endswith('-ferryman') else ch}, {o.get('assigned_to') or 'anyone'}, "
-                       f"{age:.0f} h{', dropped' if drops else ''})")
+            out.append((o.get("assigned_to") or "anyone",
+                        f"{tid} ({ch[:-9] if ch.endswith('-ferryman') else ch}, {age:.0f} h{', dropped' if drops else ''})"))
     path.write_text(json.dumps(told))
-    if out:
-        notify(f"{len(out)} routed requests not done after {STUCK_H} h: " + "; ".join(out[:15])
-               + (f"; and {len(out) - 15} more" if len(out) > 15 else ""),
-               level="act", state="waiting", subject="stuck")
-    return [f"stuck: {len(out)} routed requests alarmed"] if out else []
+    if not out:
+        return []
+    cap, why = capacity(), []
+    for ident in sorted({a for a, _ in out}):
+        n = sum(1 for a, _ in out if a == ident)
+        ok, back = cap.get(ident, (None, None))
+        cause = (f"no engine of its can work until {back}" if ok is False else
+                 "it has engines up but is not taking its line: check its worker" if ok else "its engines are unknown")
+        why.append(f"{ident}: {n} waiting, {cause}")
+    notify(f"{len(out)} routed requests are not being worked after {ROUTED_MIN} min. " + "; ".join(why)
+           + ". Unblock: give a working engine to that agent (engine policy), or tell Ash to route them elsewhere. "
+           + "Oldest: " + "; ".join(t for _, t in out[:10]) + (f"; and {len(out) - 10} more" if len(out) > 10 else ""),
+           level="act", state="waiting", subject="stuck")
+    return [f"stuck: {len(out)} routed requests alarmed"]
+
+
+def unanswered(minutes=DEADLINE_MIN * 3):
+    """The watchdog's number: per project, requests open past `minutes` with no end, and routed
+    orders nobody holds past ROUTED_MIN. Shown by `charon.py status` and the /status page."""
+    t, out = now(), {}
+    for kind, ch, tid, title, last in waiting():
+        if kind in REQUESTS and not ended(ch, tid) and (t - order_created(ch, tid)).total_seconds() > minutes * 60:
+            proj = ch[:-9] if ch.endswith("-ferryman") else ch
+            out.setdefault(proj, {"requests": 0, "routed": 0})["requests"] += 1
+    for ch in sorted(os.listdir(COMMS)):
+        td = COMMS / ch / "tasks"
+        if not td.is_dir():
+            continue
+        for tid in os.listdir(td):
+            if not tid.endswith("-r"):
+                continue
+            try:
+                names = os.listdir(td / tid)
+            except OSError:
+                continue
+            if held(names) or any(n.startswith(("result", "review", "kill", "cancel", "retire", "superseded")) for n in names):
+                continue
+            if (t - order_created(ch, tid)).total_seconds() > ROUTED_MIN * 60:
+                proj = ch[:-9] if ch.endswith("-ferryman") else ch
+                out.setdefault(proj, {"requests": 0, "routed": 0})["routed"] += 1
+    return out
 
 
 def reraise():
@@ -718,7 +889,7 @@ def ended(ch, tid):
 def deadlines():
     """The watchdog (n8n, every 5 minutes; does not need the service up). A request open
     DEADLINE_MIN minutes goes to the lead (a forced pass now), twice that to the general (a stronger
-    model that may not leave it), three times that to a model-free end: routed to Crane (grouchly work) or Ichabod."""
+    model that may not leave it), three times that to a model-free end: routed to Crane."""
     if (HOME / "stop").exists():
         return {"ran": False, "why": "stopped"}
     with exclusive():
@@ -777,6 +948,7 @@ def wake(reason="n8n"):
     try:
         rows = ledger()
         lim = limits()
+        at = spent_at()                         # raises too: a forgetful retry limit must not run
     except Exception as e:
         once(f"meter-{now():%Y-%m-%d}", text=f"Charon can't read its meter, so it is not running: {e}",
              level="urgent", state="failed", subject="meter")
@@ -787,10 +959,13 @@ def wake(reason="n8n"):
     # (and the dashboard) within 30 minutes while it was running perfectly.
     bridge()
     heartbeat()
-    if rows:
-        last = dt.datetime.fromisoformat(rows[-1]["ts"])
-        if (now() - last).total_seconds() < lim["min_wake_interval_min"] * 60:
-            return {"ran": False, "why": "too soon", "heartbeat": True}
+    # The retry limit is the last moment a paid call was charged, never more than the throttle
+    # window. It is read from the spend record, not the newest ledger row: that row may be a
+    # later $0 tick that restated the same wake, and the paid call must still be refused then.
+    gap = min(lim["min_wake_interval_min"], RETRY_MIN) * 60
+    last = max(at.values(), default=None)
+    if last and (now() - last).total_seconds() < gap:
+        return {"ran": False, "why": "too soon", "heartbeat": True}
     day, month = spent(rows)
     seen = {}                                            # items already judged and left: skip a day
     try:
@@ -798,7 +973,7 @@ def wake(reason="n8n"):
     except Exception:
         pass
     today = f"{now():%Y-%m-%d}"
-    items = [i for i in waiting() if seen.get(f"{i[1]}/{i[2]}") not in (today, "josh")
+    items = [i for i in waiting() if seen.get(f"{i[1]}/{i[2]}") not in (today, josh_mark(i[1], i[2]), "josh" if result_rev(i[1], i[2]) <= 1 else None)
              and not (i[0] in REQUESTS and ended(i[1], i[2]))]
     if not items:
         return {"ran": False, "why": "nothing waiting", "day": day, "month": month, "heartbeat": True}
@@ -829,11 +1004,30 @@ def judge(items, budget, lim, day, month, reason="manual", model="sonnet", gener
     by_id = {(d["project"], d["id"]): d for d in dossiers}
     started = now()
     lines, josh = [], []
+    paid = [d for d in dossiers if not d["code"]]
+    # The spend is recorded *before* anything that can raise, and never taken back: a call that
+    # fails or times out has still been paid for, so it counts against the wake and the day and
+    # month caps and the retry is not free. Until the call reports its real cost, the estimate is
+    # the whole authorized budget, which is the most the call was allowed to cost. One row per
+    # wake is what the ledger and `status()` report as `last`, so the reserve is restated, never
+    # followed by a second row for the same wake.
+    no = len(ledger()) + 1
+    cost = round(budget if paid else 0.0, 4)
+    reserve = {"ts": started.isoformat(), "wake": no, "cost_usd": cost, "budget_usd": budget,
+               "items": [i[2] for i in items], "reason": reason, "pending": True}
+    if cost:
+        mark_spent(no, started)                # before the row, so a crash between them still counts
+    bump(reserve)
+    verdicts, err = [], ""
     try:
-        cost, verdicts, err = decide([d for d in dossiers if not d["code"]], budget, model, general) \
-            if any(not d["code"] for d in dossiers) else (0.0, [], "")
+        if paid:
+            cost, verdicts, err = decide(paid, budget, model, general)
     except Exception as e:
-        cost, verdicts, err = 0.0, [], str(e)[:200]
+        verdicts, err = [], str(e)[:200]
+    finally:
+        cost = round(cost if math.isfinite(cost) and 0 <= cost <= budget else budget, 4)
+        if cost != reserve["cost_usd"]:          # a real cost below the estimate restates the row
+            bump({**reserve, "cost_usd": cost, "pending": False})
     for d in dossiers:                                   # code hand-ins go to Josh without a model call
         if d["code"]:
             verdicts.append({"id": d["id"], "project": d["project"], "verdict": "josh",
@@ -846,16 +1040,19 @@ def judge(items, budget, lim, day, month, reason="manual", model="sonnet", gener
     today = f"{now():%Y-%m-%d}"
     for v in verdicts:
         lines.append(act(v, by_id.get((v.get("project"), v.get("id"))), josh))
-        seen[f"{v.get('project')}/{v.get('id')}"] = "josh" if v.get("verdict") == "josh" else today
+        seen[f"{v.get('project')}/{v.get('id')}"] = (josh_mark(v.get("project"), v.get("id"))
+                                                     if v.get("verdict") == "josh" else today)
     (STATE / "seen.json").write_text(json.dumps(seen))
     if josh:
         notify("Code changes waiting for you: " + "; ".join(josh), level="act", state="waiting",
                subject="code-reviews")
-    row ={"ts": started.isoformat(), "secs": int((now() - started).total_seconds()), "cost_usd": round(cost, 4),
-           "budget_usd": budget, "items": [i[2] for i in items], "reason": reason,
+    row = {"ts": started.isoformat(), "wake": no, "secs": int((now() - started).total_seconds()),
+           "cost_usd": cost, "budget_usd": budget, "items": [i[2] for i in items], "reason": reason,
            "done": lines, "error": err}
     with open(LEDGER, "a") as f:
         f.write(json.dumps(row) + "\n")
+        f.flush()
+        os.fsync(f.fileno())
     day, month = day + cost, month + cost
     notify(f"Charon: {len(lines)} items ({'; '.join(lines)[:250]}) ${cost:.2f}; today ${day:.2f} of ${lim['per_day_usd']:.2f}",
            level="act" if err else "info", state="failed" if err else "done")
@@ -888,7 +1085,7 @@ def status():
     return {"stopped": (HOME / "stop").exists(), "running": RUNNING.is_set(), "today_usd": round(day, 2),
             "month_usd": round(month, 2), "limits": lim,
             "wakes_today": sum(1 for r in rows if r["ts"][:10] == f"{now():%Y-%m-%d}"),
-            "heartbeat_at": beat, "leads": LEADS, "last": last}
+            "heartbeat_at": beat, "leads": LEADS, "last": last, "unanswered": unanswered()}
 
 
 # ---------------------------------------------------------------- local HTTP (127.0.0.1 only)
@@ -955,12 +1152,17 @@ def system_prompt():
 
 def judge_command(items, budget=None, reason="manual"):
     """`charon.py judge [--budget USD] [id ...]`: one wake's decisions, now. Mostly for a head
-    that works by hand: same dossiers, same guide, same limits checked against the same meter."""
+    that works by hand: same dossiers, same guide, same limits checked against the same meter.
+    The manual budget is a ceiling *request*, never a raise: it is cut to the per-wake limit and to
+    what is left of today and this month, exactly as `wake()` computes it."""
     rows = ledger()
     lim = limits()
     day, month = spent(rows)
-    if budget is None:
-        budget = round(min(lim["per_wake_usd"], lim["per_day_usd"] - day, lim["per_month_usd"] - month), 2)
+    ceiling = round(min(lim["per_wake_usd"], lim["per_day_usd"] - day, lim["per_month_usd"] - month), 2)
+    if budget is not None and not (isinstance(budget, (int, float)) and math.isfinite(budget) and budget > 0):
+        print("invalid budget")
+        return 1
+    budget = ceiling if budget is None else min(budget, ceiling)
     if (HOME / "stop").exists():                       # stopped: never look, never wake the model
         print("stopped: fleet/charon/stop exists, so nothing is judged. Start Charon to judge again")
         return 1
@@ -998,7 +1200,12 @@ if __name__ == "__main__":
         budget, ids, rest = None, [], args[1:]
         while rest:
             if rest[0] == "--budget" and len(rest) > 1:
-                budget, rest = float(rest[1]), rest[2:]
+                try:
+                    budget = float(rest[1])
+                except ValueError:
+                    print(f"invalid budget: {rest[1]}")
+                    sys.exit(1)
+                rest = rest[2:]
             else:
                 ids.append(rest[0])
                 rest = rest[1:]

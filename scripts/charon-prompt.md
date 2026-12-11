@@ -28,7 +28,10 @@ request ends now in exactly one state. Pick one; leave is not allowed for a requ
 - route: work an agent can do. Crane = grouchly: Linux builds and tests, n8n, the radios and boards
   on grouchly's USB, long jobs. Ichabod = beastly, the head's own machine and identity: Windows builds,
   Rust, GPU and NATV work, merging reviewed branches on Forgejo (any repo, Hone included), creating
-  Forgejo repos, and deploying files or services to ferryvps (beastly is the machine with SSH there;
+  Forgejo repos, deploying files or services to ferryvps, and SAM work on the thinkspeakeasy.com
+  server (beastly has SSH to it through the sem repo, see mcp-gateway/deploy/tse_deploy.sh: "our
+  sessions cannot reach it" in a SAM request means the chat cannot, so route it to Ichabod, never
+  reject it) (beastly is the machine with SSH to ferryvps;
   Cerberus only applies root changes Josh tapped and has no queue, so never send anything to it). A paused agent is still a
   fine target: the work waits in its line and starts when the pause lifts. Merging reviewed code
   that passes its tests, deploys and restarts of fleet services, seats and keys inside a project are
