@@ -21,6 +21,7 @@ description = "Ferryman in the system tray: what it is doing, and a switch to st
 
 [dependencies]
 anyhow = "1.0"
+serde_json = "1.0"
 ferryman-channel = { path = "../ferryman-channel" }
 ferryman-ops = { path = "../ferryman-ops" }
 ferryman-server = { path = "../ferryman-server" }

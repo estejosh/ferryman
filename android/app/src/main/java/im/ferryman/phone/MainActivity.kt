@@ -173,6 +173,7 @@ private const val SUPPORT = "support@ferryman.im"
 private const val NO_INTERNET = "Your phone has no internet. Check Wi-Fi or mobile data, then try again."
 private const val AWAY = "Your home computer isn't reachable right now, so Ferry is using ferryvps. Answers apply when it's back."
 private const val OFFLINE = "Can't reach your computer. Check it is switched on, and that Tailscale is on in this phone."
+private const val REFUSED = "Your computer answered but couldn't show your projects. Try again in a few minutes; if it keeps happening, tell Ash."
 
 /**
  * Why the last connection failed, in plain words, plus the exact error under "Details"
@@ -1484,14 +1485,34 @@ class MainActivity : AppCompatActivity() {
         BackHandler { screen = Screen.Home }
         var loading by remember { mutableStateOf(true) }
         var failed by remember { mutableStateOf(false) }
+        var refused by remember { mutableStateOf(false) }
         var web by remember { mutableStateOf<WebView?>(null) }
         Column(Modifier.fillMaxSize().safeDrawingPadding()) {
             Row(Modifier.fillMaxWidth().padding(4.dp), verticalAlignment = Alignment.CenterVertically) {
                 TextButton(onClick = { screen = Screen.Home }) { Text("< Back to questions", fontSize = 16.sp) }
             }
             if (loading && !failed) LinearProgressIndicator(Modifier.fillMaxWidth())
-            if (failed) Box(Modifier.padding(16.dp)) {
-                ErrorBox(if (noInternet()) NO_INTERNET else OFFLINE) { failed = false; loading = true; web?.reload() }
+            if (failed) Column(Modifier.padding(16.dp).verticalScroll(rememberScrollState())) {
+                ErrorBox(if (refused) REFUSED else if (noInternet()) NO_INTERNET else OFFLINE) {
+                    failed = false; refused = false; loading = true; web?.reload()
+                }
+                // 11 Dec: when beastly is down, show what the dashboard said the last time it answered.
+                // ponytail: the phone's own snapshot of the page text; serve it from the relay if
+                // a phone that never saw the dashboard needs it.
+                val prefs = getSharedPreferences("ferry", MODE_PRIVATE)
+                val at = prefs.getLong("dash_at", 0L)
+                Text(
+                    "Your approvals still work through the relay.",
+                    Modifier.padding(top = 12.dp), color = Color.White, fontSize = 15.sp,
+                )
+                if (at > 0) {
+                    val whenSeen = java.text.SimpleDateFormat("EEE HH:mm", java.util.Locale.getDefault()).format(java.util.Date(at))
+                    Text(
+                        "How your projects looked when your computer last answered ($whenSeen):",
+                        Modifier.padding(top = 12.dp, bottom = 4.dp), color = Color.White, fontSize = 15.sp,
+                    )
+                    Text(prefs.getString("dash_text", "") ?: "", color = Body, fontSize = 13.sp, lineHeight = 18.sp)
+                }
             }
             val t = token
             AndroidView(
@@ -1509,6 +1530,14 @@ class MainActivity : AppCompatActivity() {
                                 }
                             }
 
+                            // 10 Dec: a refusal from the computer showed Chrome's raw error page.
+                            override fun onReceivedHttpError(view: WebView, req: android.webkit.WebResourceRequest, res: android.webkit.WebResourceResponse) {
+                                if (req.isForMainFrame && res.statusCode >= 400) {
+                                    Why.detail = "Dashboard answered ${res.statusCode}: ${res.reasonPhrase}"
+                                    refused = true; failed = true; loading = false
+                                }
+                            }
+
                             override fun onReceivedSslError(view: WebView, handler: android.webkit.SslErrorHandler, err: android.net.http.SslError) {
                                 Why.detail = "WebView certificate: ${err}"
                                 handler.cancel()
@@ -1517,6 +1546,13 @@ class MainActivity : AppCompatActivity() {
 
                             override fun onPageFinished(view: WebView, url: String) {
                                 if (injected) loading = false
+                                if (injected && !failed) view.postDelayed({
+                                    if (!failed) view.evaluateJavascript("document.body ? document.body.innerText.slice(0, 4000) : ''") { js ->
+                                        val text = runCatching { JSONArray("[$js]").getString(0) }.getOrDefault("").trim()
+                                        if (text.isNotEmpty()) getSharedPreferences("ferry", MODE_PRIVATE).edit()
+                                            .putString("dash_text", text).putLong("dash_at", System.currentTimeMillis()).apply()
+                                    }
+                                }, 3000)
                                 if (!injected && t != null) {
                                     injected = true
                                     view.evaluateJavascript(
