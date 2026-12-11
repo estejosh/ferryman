@@ -72,6 +72,8 @@ class SafetyTests(unittest.TestCase):
             calls.append([i[2] for i in items])
             return {"ran": True, "cost_usd": 0.0}
         self.enterContext(patch.object(charon, "judge", side_effect=judge))
+        self.enterContext(patch.object(charon, "route", return_value="routed"))   # past the cap (305)
+        self.enterContext(patch.object(charon, "tap", return_value="tapped"))
         return calls
 
     def judge_offline(self):
@@ -188,6 +190,13 @@ class SafetyTests(unittest.TestCase):
             done = charon.queue_requests_free(items, {}, "2026-12-11")
         self.assertEqual(done, ["routed", "tapped"])
         route.assert_called_once(); tap.assert_called_once(); decide.assert_not_called()
+
+    def test_an_order_addressed_to_charon_is_a_request(self):
+        for tid, to in (("c", "charon"), ("w", "ichabod-beastly-swarm")):
+            task = charon.COMMS / "x-ferryman" / "tasks" / tid
+            task.mkdir(parents=True)
+            (task / "order.json").write_text(json.dumps({"assigned_to": to, "payload": {"task": "ask: [sam] x"}}))
+        self.assertEqual([i[2] for i in charon.waiting()], ["c"])
 
     def test_review_of_docs_only_is_not_code(self):
         task = charon.COMMS / "proj-ferryman" / "tasks" / "r"
