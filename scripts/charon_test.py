@@ -278,5 +278,46 @@ assert {r["order"]: r["verdict"] for r in log} == {"x1": "grant", "x2": "tap", "
 assert any("AGENTMAIL_HONEHELP" in r["request"] for r in log) and all("value" not in r for r in log)
 assert charon.access_pass() == [], "each request is decided once"
 
+# Josh, 11 Dec: cards in plain words; a repeat request is answered from the first, never queued twice.
+assert charon.plain("ask: [sam] run add_pb_ids.py on beastly (o-claude-ai-josh-1797020022925)") == "Run add_pb_ids.py on beastly"
+assert "refused-vps" not in charon.scrub("Charon could not decide refused-vps-hone-heard-readonly-1125 now")
+def creq(tid, text, created, by="claude-ai-josh"):
+    (TASKS / tid).mkdir(parents=True, exist_ok=True)
+    (TASKS / tid / "order.json").write_text(json.dumps({"id": tid, "issued_by": by, "created_at": created,
+                                                         "payload": {"task": text}}))
+creq("d1", "ask: [sam] deploy the dashboard assistant upgrade to the server", "2026-12-11T10:00:00Z")
+creq("d1-r", "deploy", "2026-12-11T10:01:00Z", by="charon")
+(TASKS / "d1-r" / "result.ichabod-beastly-swarm.001.json").write_text(json.dumps({"payload": {"text": "Deployed, smoke test passed."}}))
+(TASKS / "d1-r" / "review.001.json").write_text(json.dumps({"accepted": True}))
+creq("d2", "ask: [sam] deploy the dashboard assistant upgrade to the server", "2026-12-11T12:00:00Z")
+calls.clear()
+out = charon.route(CH, "d2", "Ichabod", "deploy", "note")
+assert out.endswith("answered from d1"), out
+said = next(c for c in calls if c[:2] == ("channel", "submit"))
+assert "Deployed, smoke test passed." in said[said.index("--result") + 1]
+assert not any(c[:2] == ("channel", "order") for c in calls), "a done repeat is never queued again"
+(TASKS / "d1-r" / "review.001.json").unlink()
+creq("d3", "ask: [sam] deploy the dashboard assistant upgrade to the server", "2026-12-11T13:00:00Z")
+assert charon.route(CH, "d3", "Ichabod", "deploy", "note").endswith("same as d1")
+creq("d4", "ask: [sam] something else entirely different here", "2026-12-11T14:00:00Z")
+assert "routed to Ichabod" in charon.route(CH, "d4", "Ichabod", "x", "note")
+# A routed order accepted: the chat that asked is told, in the channel.
+calls.clear()
+(TASKS / "d1-r" / "review.001.json").write_text(json.dumps({"accepted": True}))
+charon.tell_requester(CH, "d1-r")
+msg = next(c for c in calls if c[:2] == ("channel", "send"))
+assert "claude-ai-josh" in msg and "smoke test passed" in msg[msg.index("--body") + 1]
+# Charon calling something routine routes it; Josh is not asked.
+creq("jr1", "read the hone logs on ferryvps", "2026-12-11T15:00:00Z", by="hone-agent")
+notes_sent.clear()
+assert "routed to" in charon.ask_josh(CH, "jr1", "it IS routine for Ichabod, read-only")
+assert not notes_sent
+# Josh's answer on a could-not-decide card is carried out, not re-raised forever.
+creq("jr2", "check the backups on ferryvps", "2026-12-11T15:00:00Z", by="hone-agent")
+charon.ask_josh(CH, "jr2", "unsure who should")
+ANSWERS["left-jr2"] = "approve"
+assert any("jr2" in l and "routed" in l for l in charon.reraise())
+assert "ferryman-ferryman/jr2" not in charon.left_items()
+
 tmp.cleanup()
 print("charon_test: ok")
