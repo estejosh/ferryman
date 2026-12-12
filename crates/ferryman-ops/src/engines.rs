@@ -1109,12 +1109,36 @@ pub fn update(agent: &str, change: impl FnOnce(&mut Ledger)) {
 }
 
 /// Mark an engine out of credit until `until`.
+///
+/// Each one is also appended to `engines/exhausted.jsonl` beside the ledger, which keeps
+/// only the latest: so how often and when engines run out is measured, not remembered.
 pub fn mark_exhausted(agent: &str, engine: &str, until: DateTime<Utc>, reason: &str) {
     update(agent, |ledger| {
         let state = ledger.entry(engine);
         state.exhausted_until = Some(until);
         state.exhausted_reason = Some(clip(reason));
     });
+    if let Some(dir) = ledger_path(agent).as_deref().and_then(Path::parent) {
+        let line = serde_json::json!({
+            "event": "engine-exhausted",
+            "at": Utc::now(),
+            "agent": agent,
+            "engine": engine,
+            "until": until,
+            "reason": clip(reason),
+        });
+        let appended = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join("exhausted.jsonl"))
+            .and_then(|mut file| {
+                use std::io::Write;
+                writeln!(file, "{line}")
+            });
+        if let Err(error) = appended {
+            tracing::warn!("could not record that {engine} ran out: {error}");
+        }
+    }
 }
 
 /// Count one request, and what it cost, against the engine's week.
@@ -3320,6 +3344,17 @@ engine.local.tier = "chore"
         assert!(
             format!("{error}").contains("secret:NAME or env:NAME"),
             "{error}"
+        );
+    }
+
+    #[test]
+    fn a_daily_budget_refusal_parks_the_engine_until_midnight() {
+        // What SAM's wrapper prints when its $5 a day is spent (run-claude-sam.ps1).
+        let now: DateTime<Utc> = "2026-12-12T15:00:00Z".parse().unwrap();
+        let said = "SAM daily budget: usage limit reached|1797120000 (spent $5.01 of $5.00 today)";
+        assert_eq!(
+            quota_reset(said, now),
+            Some("2026-12-13T00:00:00Z".parse().unwrap())
         );
     }
 

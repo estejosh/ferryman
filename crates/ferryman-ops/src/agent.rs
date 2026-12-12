@@ -273,6 +273,8 @@ pub struct AgentConfig {
     /// an `engines` list it is the one engine `command` names, so an old config works
     /// exactly as it did. See [`crate::engines`].
     pub engines: Vec<crate::engines::EngineSpec>,
+    /// Reserve for urgent work and pacing across each budget window: [`crate::limits`].
+    pub limits: crate::limits::Limits,
     /// The engine this config is running right now, set by [`Self::with_engine`].
     /// `None` runs `command` as it always has.
     pub active: Option<crate::engines::EngineSpec>,
@@ -519,7 +521,9 @@ impl AgentConfig {
         };
         let model = fields.get("model").cloned().filter(|m| !m.is_empty());
         let engines = crate::engines::parse_engines(&fields, &command, &args, model.as_deref())?;
+        let limits = crate::limits::Limits::parse(&fields, &engines)?;
         Ok(Self {
+            limits,
             agent: take("agent")?,
             role: fields
                 .get("role")
@@ -5216,13 +5220,59 @@ fn next_engine(
     next_routed(route, config, task, tried).map(|(engine, _)| engine)
 }
 
+/// [`next_unheld`], under the shared limits ([`crate::limits`]): routine work never takes
+/// an engine whose budget is down to the share kept for urgent work, and uses an engine
+/// ahead of its pace line only when nothing else can run it. High-priority work (a
+/// person's chat requests) is never held.
+fn next_routed(
+    route: &ProjectRoute,
+    config: &AgentConfig,
+    task: &Task,
+    tried: &[String],
+) -> std::result::Result<
+    (
+        crate::engines::EngineSpec,
+        Option<ferryman_channel::router::Decision>,
+    ),
+    String,
+> {
+    let urgent = task.order.priority == Some(ferryman_channel::Priority::High);
+    let ledger = crate::engines::Ledger::load(&config.agent);
+    let (reserved, paced) = crate::limits::held(
+        &config.engines,
+        &config.limits,
+        &ledger,
+        chrono::Utc::now(),
+        urgent,
+    );
+    if reserved.is_empty() && paced.is_empty() {
+        return next_unheld(route, config, task, tried);
+    }
+    let mut skip = tried.to_vec();
+    skip.extend(reserved.iter().map(|(name, _)| name.clone()));
+    let mut first = skip.clone();
+    first.extend(paced.iter().map(|(name, _)| name.clone()));
+    next_unheld(route, config, task, &first)
+        .or_else(|_| next_unheld(route, config, task, &skip))
+        .map_err(|why| {
+            if reserved.is_empty() {
+                return why;
+            }
+            let kept: Vec<String> = reserved
+                .iter()
+                .map(|(name, held)| format!("{name} ({held})"))
+                .collect();
+            format!("{why}; kept for urgent work: {}", kept.join("; "))
+        })
+}
+
 /// [`next_engine`], and the smart router's decision when the engine was chosen by it: for
 /// an improvement order (background work), and for a person's order that needs a capability
 /// (vision, audio, image, video) which only the router knows engines have. A person's
 /// ordinary text or code order keeps the operator's own engine order, as it always has.
 /// With the policy's `routing = "ordered"` the engine is the one [`next_engine`] always
 /// chose, and the decision says so.
-fn next_routed(
+fn next_unheld(
     route: &ProjectRoute,
     config: &AgentConfig,
     task: &Task,

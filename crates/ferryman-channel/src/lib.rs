@@ -1608,6 +1608,13 @@ pub fn claim_order(route: &ProjectRoute, order_id: &str, agent: &str) -> Result<
     {
         bail!("{order_id} is {seat}'s order, a seat's; only that seat may claim it")
     }
+    // A channel that names the only agents allowed to work it (`ONLY_AGENTS`) is closed
+    // to everyone else, whatever the order says or the caller is.
+    if !may_work_in(route, agent) {
+        bail!(
+            "{order_id}: this channel's {ONLY_AGENTS} file does not list {agent}; it may not claim here"
+        )
+    }
     // An order addressed to someone else is not this agent's to claim, whatever its
     // own loop believes: a written claim would hold the order (see `Task::holder`) and the
     // addressee, a head on the same machine, would never see it.
@@ -2203,8 +2210,36 @@ pub fn work_for(route: &ProjectRoute, agent: &str) -> Result<Vec<Task>> {
 /// The worker reads the channel once per pass and uses it twice: for receipts, which
 /// it writes whether or not it may work, and for the work itself. Reading every task
 /// directory twice to answer both would double the cost of a pass for nothing.
+/// The file, inside a channel, that names the only agents that may claim its orders:
+/// one name per line, `#` starts a comment. Missing or empty: anyone the orders allow.
+///
+/// For a project that must run on its own AI only (Josh, 12 Dec: SAM's work never on his
+/// engines). Unsigned on purpose: it can only narrow who works a channel, and a peer that
+/// can write the channel could already stall it.
+pub const ONLY_AGENTS: &str = "ONLY_AGENTS";
+
+/// The agents [`ONLY_AGENTS`] allows, or `None` when the channel is open to all.
+#[must_use]
+pub fn only_agents(route: &ProjectRoute) -> Option<Vec<String>> {
+    let text = fs::read_to_string(route.communications.join(ONLY_AGENTS)).ok()?;
+    let names: Vec<String> = text
+        .lines()
+        .map(|line| line.split('#').next().unwrap_or("").trim())
+        .filter(|name| !name.is_empty())
+        .map(canonical_agent_name)
+        .collect();
+    (!names.is_empty()).then_some(names)
+}
+
+/// Whether `agent` may claim orders in this channel ([`ONLY_AGENTS`]).
+#[must_use]
+pub fn may_work_in(route: &ProjectRoute, agent: &str) -> bool {
+    only_agents(route).is_none_or(|names| names.contains(&canonical_agent_name(agent)))
+}
+
 pub fn work_among(route: &ProjectRoute, agent: &str, tasks: Vec<Task>) -> Result<Vec<Task>> {
     let roster = &route.agents;
+    let allowed_here = may_work_in(route, agent);
     let mut out = Vec::new();
     let seats = seat::names(route);
     let me = canonical_agent_name(agent);
@@ -2244,7 +2279,7 @@ pub fn work_among(route: &ProjectRoute, agent: &str, tasks: Vec<Task>) -> Result
                                 .is_none_or(|assignee| addressed_to_in(assignee, agent, roster))
                     }
                 };
-                if eligible {
+                if eligible && allowed_here {
                     out.push(task);
                 }
             }
@@ -10708,6 +10743,34 @@ mod work_over_files_tests {
             !offered.contains(&"t-unsigned".to_string()),
             "an order the loop refuses must not be offered as work: {offered:?}"
         );
+    }
+
+    #[test]
+    fn only_agents_closes_a_channel_to_everyone_else() {
+        // SAM's channel: Josh's workers claimed SAM's orders and spent his engines on them.
+        let (_t, route, ids) = signed_channel();
+        issue_order(&route, &signed(&ids, order("t-1", None, false))).unwrap();
+        assert!(
+            work_for(&route, "fang")
+                .unwrap()
+                .iter()
+                .any(|t| t.order.id == "t-1")
+        );
+        fs::write(route.communications.join(ONLY_AGENTS), "# SAM only\nwisp\n").unwrap();
+        assert!(
+            work_for(&route, "fang").unwrap().is_empty(),
+            "fang is not listed"
+        );
+        assert!(claim_order(&route, "t-1", "fang").is_err());
+        assert!(read_task(&route, "t-1").unwrap().holder().is_none());
+        assert!(
+            work_for(&route, "wisp")
+                .unwrap()
+                .iter()
+                .any(|t| t.order.id == "t-1")
+        );
+        claim_order(&route, "t-1", "wisp").unwrap();
+        assert_eq!(read_task(&route, "t-1").unwrap().holder(), Some("wisp"));
     }
 
     #[test]

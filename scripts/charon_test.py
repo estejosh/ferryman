@@ -288,6 +288,14 @@ assert order[order.index("--to") + 1] == "sam-own-ai"
 said = next(c for c in calls if c[:2] == ("channel", "submit"))
 assert "SAM's own AI account" in said[said.index("--result") + 1]
 
+# A channel's ONLY_AGENTS list wins over the route Charon was asked for (generic, not SAM-specific).
+(charon.COMMS / CH / "ONLY_AGENTS").write_text("# own AI only\nichabod-grouchly-swarm\n")
+request("o1", "ask: [hone] restart the indexer")
+calls.clear()
+out = charon.route(CH, "o1", "Ichabod", "ask: [hone] restart the indexer", "restart")
+assert "routed to Crane (o1-r" in out, out
+(charon.COMMS / CH / "ONLY_AGENTS").unlink()
+
 # Josh, 11 Dec: cards in plain words; a repeat request is answered from the first, never queued twice.
 assert charon.plain("ask: [sam] run add_pb_ids.py on beastly (o-claude-ai-josh-1797020022925)") == "Run add_pb_ids.py on beastly"
 assert "refused-vps" not in charon.scrub("Charon could not decide refused-vps-hone-heard-readonly-1125 now")

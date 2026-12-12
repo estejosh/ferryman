@@ -707,6 +707,15 @@ def tell_requester(ch, tid):
           f"Done: {plain(order_text(ch, orig))} (your request {orig}). {said[:900]}", ch=ch)
 
 
+def only_agents(ch):
+    """The channel's ONLY_AGENTS list (the only agents that may claim there), or an empty set."""
+    try:
+        text = (COMMS / ch / "ONLY_AGENTS").read_text(encoding="utf-8-sig")
+    except OSError:
+        return set()
+    return {ln.split("#")[0].strip().lower() for ln in text.splitlines() if ln.split("#")[0].strip()}
+
+
 def route(ch, tid, to, task, note):
     """Accepted and queued: re-issue the request as an order to an agent with a queue, then close
     the request with the new order's id and its place in that agent's line."""
@@ -719,6 +728,9 @@ def route(ch, tid, to, task, note):
         return dup
     if alias != "SAM" and (ch == "sem-ferryman" or SAM_RE.search(f"{task} {order_text(ch, tid)}")):
         alias = "SAM"
+    only = only_agents(ch)                            # a channel closed to all but its listed agents
+    if only and ROUTABLE[alias] not in only:
+        alias = next((a for a in ROUTABLE if ROUTABLE[a] in only), alias)
     ident, new = ROUTABLE[alias], f"{tid}-r"[:120]
     f = scratch(f"{new}.md", f"{task.strip()}\n\nFrom Ferryman: {note}\nRequest: {tid} in {ch}.\n"
                              f"If this is outside your charter, refuse it with the reason; it comes back to Charon.\n")

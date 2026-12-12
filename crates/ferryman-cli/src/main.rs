@@ -4222,8 +4222,37 @@ fn engines_command(at: &Targets, as_json: bool) -> Result<()> {
         }
     }
     print_checked_by_others(&checked);
+    print_limits(at);
     print_policies(at)?;
     Ok(())
+}
+
+/// Each budget of this machine's workers' engines: how much is used, the pace line routine
+/// work keeps to, and the share kept for urgent work (see `ferryman_ops::limits`).
+fn print_limits(at: &Targets) {
+    let now = chrono::Utc::now();
+    let mut seen = std::collections::BTreeSet::new();
+    let mut lines = Vec::new();
+    for route in engines_routes(at).unwrap_or_default() {
+        let Ok(config) = ferryman_ops::agent::AgentConfig::load(&route.attachment) else {
+            continue;
+        };
+        if !seen.insert(config.agent.clone()) {
+            continue;
+        }
+        let ledger = ferryman_ops::engines::Ledger::load(&config.agent);
+        for line in ferryman_ops::limits::describe(&config.engines, &config.limits, &ledger, now) {
+            lines.push(format!("  {} {line}", config.agent));
+        }
+    }
+    if !lines.is_empty() {
+        println!(
+            "\nlimits on this machine (routine work keeps under the pace line; urgent work may use everything):"
+        );
+        for line in lines {
+            println!("{line}");
+        }
+    }
 }
 
 /// An engine's best kinds of work with the share of its results that held up, e.g.
