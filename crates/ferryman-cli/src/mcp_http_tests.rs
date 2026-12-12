@@ -371,9 +371,12 @@ async fn start_as(agent: &str) -> Live {
     )
     .unwrap();
     tokio::spawn(serve_listener(listener, app));
+    // No idle pooling: a POST on a kept-alive connection the server has just closed fails
+    // with a broken pipe under a loaded test run (seen on Linux). A fresh connection per request.
     let http = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
+        .pool_max_idle_per_host(0)
         .build()
         .unwrap();
     Live {
