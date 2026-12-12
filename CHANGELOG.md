@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+Stuck-order notices are grouped by issuer each pass, with readable ages and no local repository or engine diagnosis for a queue served by a live worker elsewhere.
+
+CI updates the MCP response budget and vulnerable dependencies, scopes a test-vector allowlist, repairs installer smoke checks, and isolates Charon safety tests from the fleet.
+
 Engines are checked before they run dry. An engine with under 20 percent left of its daily or weekly budget, or a balance under 20 percent of what it held as the week began (top-ups count), moves behind every engine that is fine, so work goes to its fallback first; the operator gets one notice per engine (`engines::low_credit`).
 
 Disk guard: each order run gets its own scratch folder (TMPDIR, TMP and TEMP point there), deleted when the run ends. A disk holding the temp folder or the project at 85 percent sends the operator one notice; at 95 percent the worker starts nothing new and says why in its presence. Whole-disk use only: a per-user quota does not show.
