@@ -57,6 +57,13 @@ fn text(order: &Order) -> String {
 #[must_use]
 pub fn matched(order: &Order) -> Vec<&'static str> {
     let text = text(order);
+    // Josh, 12 Dec: "merge Forgejo PR 218" reached him as a hardware card because the PR's
+    // description quoted `sudo steward-ctl`. Merging or reviewing a pull request runs nothing
+    // on a machine; the hardware it describes gets its own order when it is done.
+    let first = text.lines().next().unwrap_or("");
+    if first.contains("merge") && (first.contains(" pr ") || first.contains("pull request")) {
+        return Vec::new();
+    }
     let tokens: std::collections::HashSet<&str> = text
         .split(|c: char| !c.is_ascii_alphanumeric())
         .filter(|t| !t.is_empty())
@@ -130,10 +137,11 @@ pub fn ask(route: &ProjectRoute, identity: &AgentIdentity, order: &Order) -> Res
         return Ok(false);
     }
     let title = crate::register::order_title(order);
+    // Rule 317: what happens, why it matters, what No does. No ids or jargon.
     let text = format!(
-        "Hardware: {title}\n{}\nRecommendation: approve only if this is still wanted; flashing and \
-         power changes can drop devices off the network.",
-        dry_run(order)
+        "A job wants to change a machine directly ({}): {title}. This can knock a device off \
+         the network, so it waits for you. Approve: it runs. Decline: it does not run.",
+        matched(order).join(", ")
     );
     questions::ask(
         route,
@@ -239,8 +247,14 @@ mod tests {
         assert!(
             question
                 .text
-                .contains("Dry run: order o-1 would run on thinkspeakeasy")
+                .contains("A job wants to change a machine directly")
+                && !question.text.contains("o-1")
         );
+        let merge = order(
+            "merge Forgejo PR 218\nIt explains how to file `sudo steward-ctl ask`",
+            &crane,
+        );
+        assert!(matched(&merge).is_empty(), "a merge runs no hardware");
         assert!(
             hold_reason(&route, &flash).is_some(),
             "still held before the answer"
