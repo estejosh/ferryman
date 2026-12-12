@@ -613,7 +613,7 @@ def other(alias):
     return next((a for a in ROUTABLE if a != alias), alias)
 
 
-def route(ch, tid, to, task, note):
+def route(ch, tid, to, task, note, approved=False):
     """Accepted and queued: re-issue the request as an order to an agent with a queue, then close
     the request with the new order's id and its place in that agent's line.
 
@@ -621,8 +621,10 @@ def route(ch, tid, to, task, note):
     diligently, not just passing the buck". A request is routed at most twice: once, and once more
     to the other agent if the first sent it back. A third route never happens (natv-orch-1204 was
     routed five times between agents that each refused it); it becomes one question for Josh with
-    both refusals as context. Tier 2 or 3 work is never routed to an agent before Josh approves it."""
-    if any(w in (task or "").lower() for w in TIER_WORDS) and "Josh approved" not in note:
+    both refusals as context. Tier 2 or 3 work is never routed to an agent before Josh approves it:
+    `approved` is set only by check_taps, from his press of approve on that request's tap. Words in a
+    note never count, since a model writes most notes and could write "Josh approved"."""
+    if any(w in (task or "").lower() for w in TIER_WORDS) and not approved:
         return tap(ch, tid, home(task), task, f"only you can decide this. {note}", "")
     if hops(tid) >= 2:
         return tap(ch, tid, home(task), task, f"Crane and Ichabod both sent it back. {note}", "")
@@ -1046,7 +1048,7 @@ def check_taps():
         else:
             record_decision(r, answer, why=answer if typed else "")
         if answer == "approve":
-            lines.append(route(r["ch"], r["tid"], r["to"], r["task"], f"Josh approved. {r['note']}"))
+            lines.append(route(r["ch"], r["tid"], r["to"], r["task"], f"Josh approved. {r['note']}", approved=True))
         elif answer == "send back":
             lines.append(close(r["ch"], r["tid"], "Josh sent this back: it is not ready for him yet. Do the work it "
                                                   f"still needs, then file it again with a line starting 'What changed:'. "
@@ -1087,7 +1089,19 @@ def ended(ch, tid):
 # ---------------------------------------------------------------- the daily health line
 
 HEALTH_HOUR_UTC = 14            # 8 in the morning in El Salvador
-REVIEW_CAP = 5                  # Josh's limit on hand-ins waiting for review in one project
+REVIEW_CAP = 5                  # policy::DEFAULT_MAX_WAITING: a project's limit when its policy sets none
+LEAD_QUIET_MIN = 30             # marvin::HOLDING_GOES_QUIET_AFTER_MINUTES: when a successor takes the lead
+
+
+def review_cap(ch):
+    """The project's own limit on hand-ins waiting for review (`improve.max_waiting` in its engine
+    policy), the one its workers hold new work at; the default when it sets none. Read for the
+    health line only, so the policy's signature is not checked here."""
+    try:
+        cap = json.loads((COMMS / ch / "ENGINE_POLICY").read_text())["policy"]["max_waiting"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return REVIEW_CAP
+    return cap if isinstance(cap, int) and cap > 0 else REVIEW_CAP
 GONE = ("kill", "cancel", "retire", "superseded")
 
 
@@ -1184,10 +1198,10 @@ def health(t=None):
                 open_work.add(ch)
             if any(n.startswith("result") for n in names) and not reviewed:
                 waiting_review += 1
-        if waiting_review > REVIEW_CAP:
-            over[short_ch(ch)] = waiting_review
+        if waiting_review >= review_cap(ch):         # the worker holds new work at the limit itself
+            over[short_ch(ch)] = (waiting_review, review_cap(ch))
     leaderless = sorted(short_ch(ch) for ch in open_work
-                        if (q := lead_quiet_min(ch, t)) is None or q > 30)
+                        if (q := lead_quiet_min(ch, t)) is None or int(q) >= LEAD_QUIET_MIN)
     old = [f"{short_ch(ch)}/{tid}" for kind, ch, tid, _, _ in waiting()
            if kind in REQUESTS and not ended(ch, tid)
            and (t - order_created(ch, tid)).total_seconds() > 86400]
@@ -1197,7 +1211,8 @@ def health(t=None):
              "requests_over_a_day": old, "failed_wakes_24h": failed, "taps_waiting": len(pending)}
     parts = []
     if over:
-        parts.append("over the review limit of 5: " + ", ".join(f"{p} ({n})" for p, n in over.items()))
+        parts.append("at their review limit, so starting no new work: "
+                     + ", ".join(f"{p} ({n} waiting, limit {cap})" for p, (n, cap) in over.items()))
     if leaderless:
         parts.append("work with no live lead: " + ", ".join(leaderless[:6]))
     if old:
