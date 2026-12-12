@@ -22,6 +22,9 @@ const OLD_PRIMARY: &str = "josh";
 fn world() -> World {
     let dir = tempfile::tempdir().unwrap();
     ferryman_channel::licensing::use_machine_state_dir_per_thread(dir.path().join("state"));
+    // Without this, the catch-up reads the real machine's ferry root: review results waiting
+    // on the host change the token budget (Windows had 215, CI has none).
+    ferryman_channel::ferry::isolate_root_search_for_this_thread();
     let workspace = dir.path().join("workspace");
     let attachment = workspace.join(".ferryman");
     let communications = attachment.join("ferryman");
