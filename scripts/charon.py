@@ -1065,6 +1065,92 @@ def ended(ch, tid):
             or held(names) or f"tap-{tid}"[:120] in taps())
 
 
+# ---------------------------------------------------------------- the daily health line
+
+HEALTH_HOUR_UTC = 14            # 8 in the morning in El Salvador
+REVIEW_CAP = 5                  # Josh's limit on hand-ins waiting for review in one project
+GONE = ("kill", "cancel", "retire", "superseded")
+
+
+def lead_quiet_min(ch, t):
+    """Minutes since anyone touched the project's lead, or None when nobody ever held it."""
+    best = None
+    folder = COMMS / ch / "marvin"
+    for f in folder.glob("holding.*.json") if folder.is_dir() else []:
+        try:
+            touched = dt.datetime.fromisoformat(json.loads(f.read_text())["touched_at"])
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+        best = touched if best is None or touched > best else best
+    return None if best is None else (t - best).total_seconds() / 60
+
+
+def health(t=None):
+    """What Ferryman would want fixed before Josh notices, read from disk with no model: projects
+    over the review limit, projects with work and no live lead, requests open over a day, Charon's
+    own failed wakes, and the taps waiting on him. Returns the facts and one line for him."""
+    t = t or now()
+    over, open_work = {}, set()
+    for ch in sorted(os.listdir(COMMS)) if COMMS.is_dir() else []:
+        td = COMMS / ch / "tasks"
+        if not td.is_dir():
+            continue
+        waiting_review = 0
+        for tid in os.listdir(td):
+            try:
+                names = os.listdir(td / tid)
+            except OSError:
+                continue
+            if any(n.startswith(GONE) for n in names):
+                continue
+            reviewed = any(n.startswith("review") for n in names) and not resubmitted(names)
+            if not reviewed:
+                open_work.add(ch)
+            if any(n.startswith("result") for n in names) and not reviewed:
+                waiting_review += 1
+        if waiting_review > REVIEW_CAP:
+            over[short_ch(ch)] = waiting_review
+    leaderless = sorted(short_ch(ch) for ch in open_work
+                        if (q := lead_quiet_min(ch, t)) is None or q > 30)
+    old = [f"{short_ch(ch)}/{tid}" for kind, ch, tid, _, _ in waiting()
+           if kind in REQUESTS and not ended(ch, tid)
+           and (t - order_created(ch, tid)).total_seconds() > 86400]
+    failed = sum(1 for r in ledger() if r.get("error") and r.get("ts", "") >= (t - dt.timedelta(days=1)).isoformat())
+    pending = taps()
+    facts = {"at": t.isoformat(), "over_review_limit": over, "no_live_lead": leaderless,
+             "requests_over_a_day": old, "failed_wakes_24h": failed, "taps_waiting": len(pending)}
+    parts = []
+    if over:
+        parts.append("over the review limit of 5: " + ", ".join(f"{p} ({n})" for p, n in over.items()))
+    if leaderless:
+        parts.append("work with no live lead: " + ", ".join(leaderless[:6]))
+    if old:
+        parts.append(f"{len(old)} requests open over a day")
+    if failed:
+        parts.append(f"Charon failed {failed} wakes in the last day")
+    asks = f" {len(pending)} questions wait on you." if pending else ""
+    facts["line"] = ("Ferryman health: " + "; ".join(parts) + "." + asks) if parts \
+        else "Ferryman health: all clear." + asks
+    return facts
+
+
+def daily_health():
+    """Send the health line once a day, from the 5-minute watchdog, after 8 in the morning."""
+    t = now()
+    if t.hour < HEALTH_HOUR_UTC:
+        return []
+    key = f"health-{t:%Y-%m-%d}"
+    n = notes()
+    if n.get(key):
+        return []
+    facts = health(t)
+    (STATE / "health.json").write_text(json.dumps(facts))
+    trouble = not facts["line"].startswith("Ferryman health: all clear.")
+    once(key, text=facts["line"], level="act" if trouble else "info",
+         state="waiting" if trouble else "done", subject="health")
+    return [facts["line"]]
+
+
 def deadlines():
     """The watchdog (n8n, every 5 minutes; does not need the service up). A request open
     DEADLINE_MIN minutes goes to the lead (a forced pass now), twice that to the general (a stronger
@@ -1072,7 +1158,7 @@ def deadlines():
     if (HOME / "stop").exists():
         return {"ran": False, "why": "stopped"}
     with exclusive():
-        lines = check_taps() + reraise() + stuck_routed() + decide_asks()
+        lines = check_taps() + reraise() + stuck_routed() + decide_asks() + daily_health()
         steps_path = STATE / "deadlines.json"
         try:
             steps = json.loads(steps_path.read_text())
@@ -1435,6 +1521,8 @@ if __name__ == "__main__":
         ok = note_why(args[1], Path(args[3]).read_text(encoding="utf-8"))
         print("noted" if ok else f"no decision on record for {args[1]}")
         sys.exit(0 if ok else 1)
+    elif args[:1] == ["health"]:
+        print(json.dumps(health(), indent=1))
     elif args[:1] == ["decisions"]:
         print(json.dumps(decisions(), indent=1))
     elif args[:1] == ["deadlines"]:

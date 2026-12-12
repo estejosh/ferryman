@@ -321,4 +321,23 @@ charon.chains(apply=True)
 assert charon.ended(CH, "c1-r") and charon.ended(CH, "c1-r-r") and "tap-c1-r-r-r" in charon.taps()
 assert not any(p_["request"] == "c1" and p_["close"] for p_ in charon.chains()), "a second run has nothing to do"
 
+# The daily health line: read from disk with no model, sent once a day after 8 in the morning.
+HC = "quiet-ferryman"
+for n_ in range(7):
+    (charon.COMMS / HC / "tasks" / f"q{n_}").mkdir(parents=True, exist_ok=True)
+    (charon.COMMS / HC / "tasks" / f"q{n_}" / "result.w.001.json").write_text("{}")
+(charon.COMMS / HC / "tasks" / "q0" / "review.josh.001.json").write_text("{}")
+facts = charon.health()
+assert facts["over_review_limit"].get("quiet") == 6 and "quiet" in facts["no_live_lead"], facts
+assert "over the review limit of 5: " in facts["line"] and "quiet (6)" in facts["line"], facts["line"]
+real_now = charon.now
+tomorrow = real_now() + charon.dt.timedelta(days=1)       # the watchdog above already sent today's
+charon.now = lambda: tomorrow.replace(hour=9)
+assert charon.daily_health() == [], "not before 8 in the morning"
+charon.now = lambda: tomorrow.replace(hour=15)
+sent = len(notes_sent)
+assert charon.daily_health()[0].startswith("Ferryman health:")
+assert charon.daily_health() == [] and len(notes_sent) == sent + 1, "once a day"
+charon.now = real_now
+
 print("charon_test: ok")

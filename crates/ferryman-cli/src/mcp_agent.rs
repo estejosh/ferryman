@@ -1206,6 +1206,10 @@ impl Agent {
         {
             return;
         }
+        // A live Orchestrator takes a silent lead over on its own pass: nothing to ask.
+        if ferryman_channel::lead::successor(route, Some(name), chrono::Utc::now()).is_some() {
+            return;
+        }
         let Ok(identity) = self.identity() else {
             return;
         };

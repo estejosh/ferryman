@@ -11,6 +11,11 @@
 //! The answer is checked like every answer ([`questions::answer_to`]): the master's own
 //! signature or their delegate's. Nothing is taken by force: if somebody else took over
 //! in the meantime, the old answer no longer applies.
+//!
+//! The master is asked only when nobody may lead without them. A project with no lead, or
+//! a silent one, is taken over by its successor ([`successor`]): the named head when it is
+//! alive, else the first live Orchestrator by name. The rules already let an Orchestrator
+//! take over a silent primary; asking Josh to press a button for it was work handed back.
 
 use anyhow::Result;
 use chrono::{DateTime, Duration, Utc};
@@ -61,6 +66,42 @@ pub fn silent_holder(route: &ProjectRoute, now: DateTime<Utc>) -> Option<marvin:
     (holder.has_gone_quiet(now) && !live(route, &holder.agent, now)).then_some(holder)
 }
 
+/// Who takes over a project with no lead, or with `silent` as its silent lead: the named
+/// head when it is alive, else the first live, unpaused Orchestrator here by name. Never
+/// the master, a person, and never the silent agent. One answer for every machine that
+/// asks, so two agents never both take it. `None` when nobody may lead without the master.
+#[must_use]
+pub fn successor(route: &ProjectRoute, silent: Option<&str>, now: DateTime<Utc>) -> Option<String> {
+    let silent = silent.map(canonical_agent_name);
+    let master = crate::ferry::master_of(&route.communications)
+        .ok()
+        .flatten()
+        .map(|master| canonical_agent_name(&master));
+    let eligible = |name: &String| Some(name) != silent.as_ref() && Some(name) != master.as_ref();
+    if let Some(head) = crate::head::current(&route.communications, &route.project_id)
+        .ok()
+        .flatten()
+        .map(|head| canonical_agent_name(&head.agent))
+        .filter(|head| eligible(head) && live(route, head, now))
+    {
+        return Some(head);
+    }
+    let levels = crate::access::levels(&route.communications, &route.project_id);
+    let mut live_orchestrators: Vec<String> = receipts::list_presence(route)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(presence, _)| canonical_agent_name(&presence.agent))
+        .filter(|name| {
+            eligible(name)
+                && levels.get(name) == Some(&crate::access::Level::Orchestrator)
+                && live(route, name, now)
+        })
+        .collect();
+    live_orchestrators.sort();
+    live_orchestrators.dedup();
+    live_orchestrators.into_iter().next()
+}
+
 /// Refresh our own holding when it is due, and nothing else: no question, no takeover.
 /// Safe to call from a timer while the pass is busy running orders, which is when a lead
 /// used to go silent (a pass that runs three orders for an hour never reached `tend`).
@@ -91,6 +132,12 @@ pub fn tend(
 ) -> Result<Option<String>> {
     let me = canonical_agent_name(identity.name());
     let Some(holder) = marvin::current_holder(route)? else {
+        // Nobody has ever led here: the successor takes it, and nobody is asked.
+        if successor(route, None, now).as_deref() == Some(me.as_str()) {
+            let note = format!("{} had no lead, so {me} took it", route.project_id);
+            marvin::take(route, identity, &note, false)?;
+            return Ok(Some(note));
+        }
         return Ok(None);
     };
     if canonical_agent_name(&holder.agent) == me {
@@ -114,7 +161,22 @@ pub fn tend(
         marvin::take(route, identity, &note, false)?;
         return Ok(Some(note));
     }
-    // Recommend the named head when it is alive; otherwise the agent that noticed.
+    // An Orchestrator is alive to take over: it does, on its own pass, and nobody is asked.
+    match successor(route, Some(&silent.agent), now) {
+        Some(next) if next == me => {
+            let note = format!(
+                "{me} took the lead after {} went silent for {} minutes",
+                silent.agent,
+                silent.quiet_minutes(now)
+            );
+            marvin::take(route, identity, &note, false)?;
+            return Ok(Some(note));
+        }
+        Some(_) => return Ok(None),
+        None => {}
+    }
+    // Nobody may lead without the master: recommend the named head when it is alive,
+    // otherwise the agent that noticed.
     let pick = crate::head::current(&route.communications, &route.project_id)
         .ok()
         .flatten()
@@ -225,6 +287,60 @@ mod tests {
         assert_eq!(
             marvin::current_holder(&route).unwrap().unwrap().agent,
             "crane"
+        );
+    }
+
+    #[test]
+    fn a_live_orchestrator_takes_a_silent_or_missing_lead_without_asking() {
+        let dir = tempfile::tempdir().unwrap();
+        let josh = person("josh", 1);
+        let old = person("old-swarm", 2);
+        let crane = person("crane", 3);
+        let ichabod = person("ichabod", 4);
+        let route = route(dir.path(), &[&josh, &old, &crane, &ichabod]);
+        for agent in ["crane", "ichabod"] {
+            crate::access::set_level(&route, &josh, agent, crate::access::Level::Orchestrator)
+                .unwrap();
+        }
+        let now = Utc::now();
+        for agent in [&crane, &ichabod] {
+            receipts::refresh_presence(&route, agent, "m", "0", None, false, now).unwrap();
+        }
+        // No lead at all: one successor, the same for every machine that asks.
+        assert_eq!(successor(&route, None, now).as_deref(), Some("crane"));
+        assert_eq!(
+            tend(&route, &ichabod, now).unwrap(),
+            None,
+            "not ichabod's to take"
+        );
+        let did = tend(&route, &crane, now).unwrap().unwrap();
+        assert!(did.contains("had no lead"), "{did}");
+        assert_eq!(
+            marvin::current_holder(&route).unwrap().unwrap().agent,
+            "crane"
+        );
+
+        // The lead goes silent: the next Orchestrator takes over, and nobody is asked.
+        let dir = tempfile::tempdir().unwrap();
+        let route = self::route(dir.path(), &[&josh, &old, &crane, &ichabod]);
+        for agent in ["crane", "ichabod"] {
+            crate::access::set_level(&route, &josh, agent, crate::access::Level::Orchestrator)
+                .unwrap();
+        }
+        gone_quiet(&route, &crane);
+        receipts::refresh_presence(&route, &ichabod, "m", "0", None, false, now).unwrap();
+        let did = tend(&route, &ichabod, now).unwrap().unwrap();
+        assert!(
+            did.contains("ichabod took the lead after crane went silent"),
+            "{did}"
+        );
+        assert!(
+            questions::read(&route, "ask-new-lead-crane").is_none(),
+            "Josh was not asked"
+        );
+        assert_eq!(
+            marvin::current_holder(&route).unwrap().unwrap().agent,
+            "ichabod"
         );
     }
 
