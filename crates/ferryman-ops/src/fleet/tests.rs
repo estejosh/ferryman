@@ -791,6 +791,42 @@ fn the_fleet_visits_a_focus_project_before_a_normal_one() {
     in_focus_order(&mut fleet.served, &focus, now);
     assert_eq!(visited(&fleet), ["mike", "delta", "alpha", "zeta"]);
 
+    // A high-priority order nobody has taken puts its project first, whatever its tier
+    // (12 Dec: Otica, paused, waited hours behind the focused projects' backlog).
+    let zeta = fleet
+        .served
+        .iter()
+        .find(|(r, _)| r.project_id == "zeta")
+        .unwrap()
+        .0
+        .clone();
+    let mut urgent = ferryman_channel::Order {
+        id: "josh-asks".into(),
+        project_id: "zeta".into(),
+        issued_by: "josh".into(),
+        assigned_to: None,
+        created_at: now,
+        payload: serde_json::json!({ "task": "josh asks" }),
+        requires_review: false,
+        requires_approval: false,
+        depends_on: Vec::new(),
+        signed_by: None,
+        signature: None,
+        result_contract: None,
+        interface: None,
+        touches: Vec::new(),
+        needs: None,
+        allow_overlap: false,
+        priority: Some(ferryman_channel::Priority::High),
+    };
+    josh().sign_order(&mut urgent);
+    ferryman_channel::issue_order(&zeta, &urgent).unwrap();
+    in_focus_order(&mut fleet.served, &focus, now);
+    assert_eq!(visited(&fleet), ["zeta", "mike", "delta", "alpha"]);
+    fs::remove_dir_all(zeta.communications.join("tasks").join("josh-asks")).unwrap();
+    in_focus_order(&mut fleet.served, &focus, now);
+    assert_eq!(visited(&fleet), ["mike", "delta", "alpha", "zeta"]);
+
     // An archived project is behind every other, whatever its tier.
     root.archive("mike", true, &josh()).unwrap();
     in_focus_order(&mut fleet.served, &focus, now);

@@ -39,7 +39,7 @@ def fake_ferry(*args, ch=None):
         (charon.COMMS / ch / "questions" / f"{qid}.answer.json").write_text("{}")
         decided.append((ch, qid))
     if args[:2] == ("channel", "submit"):
-        (TASKS / args[2] / "result.charon.001.json").write_text("{}")
+        (charon.COMMS / (ch or CH) / "tasks" / args[2] / "result.charon.001.json").write_text("{}")
     return True, "ok"
 
 
@@ -243,6 +243,113 @@ seen = []
 charon.subprocess.run = lambda cmd, **k: seen.append(cmd) or type("P", (), {"returncode": 0, "stdout": "", "stderr": ""})()
 real_ferry("channel", "head", "decide", "--id", "q1", "--answer", "approve", "--agent", "charon", ch="nope-ferryman")
 assert seen[-1][1:] == ["channel", "head", "--agent", "charon", "decide", "--id", "q1", "--answer", "approve"], seen[-1]
+
+# Shared access (Josh, 11 Dec): decided from the policy with no model, logged, granted by Ichabod.
+pol = {"never": ["*PASS", "*SIGNING*"], "shared": ["GEMINI_API_KEY"], "owned": {"hone": ["AGENTMAIL_HONEHELP"]},
+       "ferryvps": {"hone": "ferryvps-hone"}}
+dec = lambda k, w, p: charon.access_decide(k, w, p, pol)[0]
+assert dec("secret", "GEMINI_API_KEY", "quantly") == "grant"
+assert dec("secret", "AGENTMAIL_HONEHELP", "hone") == "grant"
+assert dec("secret", "AGENTMAIL_HONEHELP", "quantly") == "tap", "another project's key is one tap"
+assert dec("secret", "DEEPSEEK_API_KEY_PAID", "hone") == "tap", "unlisted (paid) is one tap"
+assert dec("secret", "HONE_KEYS_RAR_PASS", "hone") == "refuse", "passphrases never"
+assert dec("ferryvps", "hone", "hone") == "grant"
+assert dec("ferryvps", "root", "hone") == "refuse" and dec("ferryvps", "birderlands", "hone") == "refuse"
+assert dec("ferryvps", "quantly", "quantly") == "tap", "no deploy user yet: the steward makes one"
+CHH = "hone-ferryman"
+TH = charon.COMMS / CHH / "tasks"
+def areq(tid, text, by="hone-agent"):
+    (TH / tid).mkdir(parents=True, exist_ok=True)
+    (TH / tid / "order.json").write_text(json.dumps({"id": tid, "issued_by": by, "created_at": "2026-12-11T13:00:00Z",
+                                                      "payload": {"task": text}}))
+areq("x1", "access: secret AGENTMAIL_HONEHELP\nfor the help inbox")
+areq("x2", "access: secret DEEPSEEK_API_KEY_PAID")
+areq("x3", "access: ferryvps root")
+areq("x4", "access: secret GEMINI_API_KEY", by="evil; rm -rf /")
+assert not any(i[0] == "access" for i in charon.waiting()), "access requests never reach the model"
+calls.clear()
+out = charon.access_pass()
+assert any(l.startswith("x1: access grant") for l in out), out
+assert any(l.startswith("x2: access tap") for l in out) and any(l.startswith("x3: access refuse") for l in out), out
+assert any(l.startswith("x4: access refuse") for l in out), "an agent name that is not a name is refused"
+seal = next(c for c in calls if c[:2] == ("channel", "order") and c[c.index("--id") + 1] == "x1-r")
+assert "ichabod-beastly-swarm" in seal
+log = [json.loads(l) for l in charon.ACCESS_LOG.read_text().splitlines()]
+assert {r["order"]: r["verdict"] for r in log} == {"x1": "grant", "x2": "tap", "x3": "refuse", "x4": "refuse"}
+assert any("AGENTMAIL_HONEHELP" in r["request"] for r in log) and all("value" not in r for r in log)
+assert charon.access_pass() == [], "each request is decided once"
+
+# Josh, 11 Dec: SAM's work runs on SAM's own AI, never on Josh's engines.
+request("s1", "ask: [sam] redeploy the dashboard assistant")
+calls.clear()
+out = charon.route(CH, "s1", "Ichabod", "ask: [sam] redeploy the dashboard assistant", "deploy")
+assert "routed to SAM (s1-r" in out, out
+order = next(c for c in calls if c[:2] == ("channel", "order"))
+assert order[order.index("--to") + 1] == "sam-own-ai"
+said = next(c for c in calls if c[:2] == ("channel", "submit"))
+assert "SAM's own AI account" in said[said.index("--result") + 1]
+
+# Josh, 11 Dec: cards in plain words; a repeat request is answered from the first, never queued twice.
+assert charon.plain("ask: [sam] run add_pb_ids.py on beastly (o-claude-ai-josh-1797020022925)") == "Run add_pb_ids.py on beastly"
+assert "refused-vps" not in charon.scrub("Charon could not decide refused-vps-hone-heard-readonly-1125 now")
+def creq(tid, text, created, by="claude-ai-josh"):
+    (TASKS / tid).mkdir(parents=True, exist_ok=True)
+    (TASKS / tid / "order.json").write_text(json.dumps({"id": tid, "issued_by": by, "created_at": created,
+                                                         "payload": {"task": text}}))
+creq("d1", "ask: [sam] deploy the dashboard assistant upgrade to the server", "2026-12-11T10:00:00Z")
+creq("d1-r", "deploy", "2026-12-11T10:01:00Z", by="charon")
+(TASKS / "d1-r" / "result.ichabod-beastly-swarm.001.json").write_text(json.dumps({"payload": {"text": "Deployed, smoke test passed."}}))
+(TASKS / "d1-r" / "review.001.json").write_text(json.dumps({"accepted": True}))
+creq("d2", "ask: [sam] deploy the dashboard assistant upgrade to the server", "2026-12-11T12:00:00Z")
+calls.clear()
+out = charon.route(CH, "d2", "Ichabod", "deploy", "note")
+assert out.endswith("answered from d1"), out
+said = next(c for c in calls if c[:2] == ("channel", "submit"))
+assert "Deployed, smoke test passed." in said[said.index("--result") + 1]
+assert not any(c[:2] == ("channel", "order") for c in calls), "a done repeat is never queued again"
+(TASKS / "d1-r" / "review.001.json").unlink()
+creq("d3", "ask: [sam] deploy the dashboard assistant upgrade to the server", "2026-12-11T13:00:00Z")
+assert charon.route(CH, "d3", "Ichabod", "deploy", "note").endswith("same as d1")
+creq("d4", "ask: [hone] something else entirely different here", "2026-12-11T14:00:00Z")
+assert "routed to Ichabod" in charon.route(CH, "d4", "Ichabod", "x", "note")
+# A routed order accepted: the chat that asked is told, in the channel.
+calls.clear()
+(TASKS / "d1-r" / "review.001.json").write_text(json.dumps({"accepted": True}))
+charon.tell_requester(CH, "d1-r")
+msg = next(c for c in calls if c[:2] == ("channel", "send"))
+assert "claude-ai-josh" in msg and "smoke test passed" in msg[msg.index("--body") + 1]
+# Charon calling something routine routes it; Josh is not asked.
+creq("jr1", "read the hone logs on ferryvps", "2026-12-11T15:00:00Z", by="hone-agent")
+notes_sent.clear()
+assert "routed to" in charon.ask_josh(CH, "jr1", "it IS routine for Ichabod, read-only")
+assert not notes_sent
+# Josh's answer on a could-not-decide card is carried out, not re-raised forever.
+creq("jr2", "check the backups on ferryvps", "2026-12-11T15:00:00Z", by="hone-agent")
+charon.ask_josh(CH, "jr2", "unsure who should")
+ANSWERS["left-jr2"] = "approve"
+assert any("jr2" in l and "routed" in l for l in charon.reraise())
+assert "ferryman-ferryman/jr2" not in charon.left_items()
+
+# 12 Dec: ferryvps work carries the way in, so "ssh ferryvps refused" is never read as the server being down.
+how = charon.vps_howto("hone-ferryman", "host the 4th voter node on ferryvps")
+assert "ssh ferryvps-hone" in how and "steward-ctl ask" in how and "never means the server is down" in how, how
+assert "ferryvps-ops" in charon.vps_howto("quantly-ferryman", "deploy on ferryvps"), "no deploy user: steward login"
+assert charon.vps_howto("hone-ferryman", "build the radio firmware") == ""
+tasks_seen = []
+def peek_ferry(*args, ch=None):
+    if args[:2] == ("channel", "order") and "--task-file" in args:
+        tasks_seen.append(Path(args[args.index("--task-file") + 1]).read_text())
+    return fake_ferry(*args, ch=ch)
+charon.ferry = peek_ferry
+areq("v1", "ask: [hone] host 4th Hone voter node on ferryvps", by="hone-chat")
+assert "routed to Ichabod" in charon.route(CHH, "v1", "Ichabod", "ask: [hone] host 4th Hone voter node on ferryvps", "vps work")
+assert "ssh ferryvps-hone" in tasks_seen[-1], tasks_seen[-1]
+calls.clear()
+dv = {"kind": "review", "order": "host the voter node on ferryvps", "code": False}
+charon.act({"id": "v1-r", "project": CHH, "verdict": "send_back", "note": "ferryvps refused ssh; nothing done"}, dv, [])
+rv = next(c for c in calls if c[:2] == ("channel", "review"))
+assert "ssh ferryvps-hone" in rv[rv.index("--notes") + 1], "a send-back on ferryvps carries the way in"
+charon.ferry = fake_ferry
 
 tmp.cleanup()
 # 12 Dec: a request is routed at most twice, the second time to the other agent; a third route is one

@@ -70,8 +70,8 @@ pub fn relay_home_id(machine: &str) -> String {
 #[must_use]
 pub fn relay_home_text(machine: &str, first_home: &str) -> String {
     format!(
-        "Let {machine} pass your phone's cards and answers through the relay, as {first_home} \
-         does."
+        "Let {machine} also carry your questions and answers to your phone. Yes: your cards keep \
+         working when {first_home} is off. No: they reach you only while {first_home} is on."
     )
 }
 
@@ -1065,7 +1065,8 @@ mod tests {
             questions::read(&fleethome::route(&f.root), &id)
                 .unwrap()
                 .text,
-            "Let grouchly pass your phone's cards and answers through the relay, as beastly does."
+            "Let grouchly also carry your questions and answers to your phone. Yes: your cards keep \
+             working when beastly is off. No: they reach you only while beastly is on."
         );
         plant(&f, &tap(&f, &f.phone, &id, "Approve"));
         let lines = run(&f.root, &f.josh).unwrap();

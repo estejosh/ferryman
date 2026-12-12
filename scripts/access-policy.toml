@@ -1,0 +1,28 @@
+# Who gets shared access without asking Josh. Charon reads this for every `access:` request
+# (scripts/charon.py, access_pass). Names only: no value ever appears here.
+# Anything not listed is tier 2: one tap from Josh on his phone. Edit this file, not the code.
+
+# Tier 3: never given to an agent, whoever asks. Josh only.
+never = ["*PASS", "*PASS_*", "*PASSWORD*", "*_PW", "*SIGNING*", "*BREAKGLASS*", "*KEYSTORE*", "*RESTIC*",
+         "TELEGRAM_APPROVER_ID"]
+
+# Tier 1 for any project: free-tier inference and search, read-only git.
+shared = ["OMNIROUTE_API_KEY", "OmnirouteAPI", "nvidiaapi", "MISTRAL_API_KEY", "ZAI_API_KEY",
+          "SILICONFLOW_API_KEY", "GEMINI_API_KEY", "TAVILY_API_KEY", "INFERENCE_NET_API_KEY",
+          "NSCALE_API_KEY", "OPENCODE_API_KEY", "AMD_TOKENLAB_API_KEY", "githubferrymanreadonly"]
+
+# Tier 1 for the named project only (a project's own keys). Another project asking is tier 2.
+[owned]
+ferryman = ["AGENTMAIL_FERRYMAN_API_KEY", "AGENTMAIL_FERRYMAN_MACHINE_KEY", "AGENTMAIL_FERRYMAN_MACHINE_KEY_ID",
+            "FORGEJO_S4_KEY", "FORGEJO_S4_SECRET"]
+hone = ["AGENTMAIL_HONEHELP"]
+convergent-cal = ["MEGAS4_CONVERGENT_NOTES_KEY", "MEGAS4_CONVERGENT_NOTES_SECRET", "ZOHO_SMTP_CONVERGENT_CAL",
+                  "SEAM_MEET_HOOK_TOKEN", "SEAM_MEET_HOOK_PATH"]
+
+# ferryvps: projects with their own deploy user, and the ssh alias beastly reaches it by.
+# Work in that space is tier 1 (Ichabod does it as that user). No entry: making one is a steward request.
+[ferryvps]
+birderlands = "ferryvps-birderlands"
+hone = "ferryvps-hone"
+idle-ish = "ferryvps-idleish"
+fructly = "ferryvps-fructly"

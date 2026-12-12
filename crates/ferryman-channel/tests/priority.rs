@@ -238,3 +238,35 @@ fn a_new_high_priority_order_never_displaces_work_already_held() {
     assert_eq!(queue(&rig, "wisp"), ["held-low", "urgent"]);
     let _ = Path::new("");
 }
+
+#[test]
+fn a_sent_back_order_waits_its_turn_behind_new_high_priority_work() {
+    let rig = rig();
+    issue(&rig, order("sent-back", "bot", 60, Some(Priority::Normal)));
+    claim_order(&rig.route, "sent-back", rig.wisp.name()).unwrap();
+    let mut result = ferryman_channel::TaskResult {
+        order_id: "sent-back".into(),
+        agent: rig.wisp.name().into(),
+        revision: 1,
+        submitted_at: Utc::now(),
+        payload: json!({"draft": 1}),
+        signed_by: None,
+        signature: None,
+    };
+    rig.wisp.sign_result(&mut result);
+    ferryman_channel::submit_result(&rig.route, &result).unwrap();
+    let mut review = ferryman_channel::Review {
+        order_id: "sent-back".into(),
+        revision: 1,
+        reviewer: rig.boss.name().into(),
+        reviewed_at: Utc::now(),
+        accepted: false,
+        notes: Some("not done".into()),
+        signed_by: None,
+        signature: None,
+    };
+    rig.boss.sign_review(&mut review);
+    ferryman_channel::submit_review(&rig.route, &review).unwrap();
+    issue(&rig, order("josh-asks", "boss", 1, Some(Priority::High)));
+    assert_eq!(queue(&rig, "wisp"), ["josh-asks", "sent-back"]);
+}

@@ -72,6 +72,8 @@ class SafetyTests(unittest.TestCase):
             calls.append([i[2] for i in items])
             return {"ran": True, "cost_usd": 0.0}
         self.enterContext(patch.object(charon, "judge", side_effect=judge))
+        self.enterContext(patch.object(charon, "route", return_value="routed"))   # past the cap (305)
+        self.enterContext(patch.object(charon, "tap", return_value="tapped"))
         return calls
 
     def judge_offline(self):
@@ -179,6 +181,22 @@ class SafetyTests(unittest.TestCase):
         ev["head_after"] = "def"            # a commit with no hand-in patch still goes to Josh
         (task / "result.w.001.json").write_text(json.dumps({"payload": {"output": "done", "evidence": ev}}))
         self.assertTrue(charon.dossier("review", "proj-ferryman", "r")["code"])
+
+    def test_past_the_cap_requests_are_queued_without_a_model(self):
+        items = [("ask", "proj-ferryman", "a", "", 0), ("review", "proj-ferryman", "r", "", 0),
+                 ("ask", "proj-ferryman", "t", "", 0)]
+        texts = {"a": "run a report", "t": "flash the board"}
+        with patch.object(charon, "order_text", side_effect=lambda ch, tid: texts[tid]),              patch.object(charon, "route", return_value="routed") as route,              patch.object(charon, "tap", return_value="tapped") as tap,              patch.object(charon, "decide") as decide:
+            done = charon.queue_requests_free(items, {}, "2026-12-11")
+        self.assertEqual(done, ["routed", "tapped"])
+        route.assert_called_once(); tap.assert_called_once(); decide.assert_not_called()
+
+    def test_an_order_addressed_to_charon_is_a_request(self):
+        for tid, to in (("c", "charon"), ("w", "ichabod-beastly-swarm")):
+            task = charon.COMMS / "x-ferryman" / "tasks" / tid
+            task.mkdir(parents=True)
+            (task / "order.json").write_text(json.dumps({"assigned_to": to, "payload": {"task": "ask: [sam] x"}}))
+        self.assertEqual([i[2] for i in charon.waiting()], ["c"])
 
     def test_review_of_docs_only_is_not_code(self):
         task = charon.COMMS / "proj-ferryman" / "tasks" / "r"

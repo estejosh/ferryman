@@ -97,6 +97,9 @@ pub enum Track {
     SendBack { project: String, order: String },
     /// Waiting for an answer in words.
     Answer { project: String, question: String },
+    /// A question put in front of the person: edited to "resolved" once it is answered
+    /// anywhere (the phone app, the dashboard, here), so no place shows it as still waiting.
+    Question { project: String, question: String },
     /// The notice that asks for a second key on an improvement: edited to its outcome once
     /// the gate has moved on, and cleared six hours after that.
     Notice {
@@ -1910,6 +1913,14 @@ impl Bridge {
                 id: question,
                 at: None,
             }),
+            Track::Question { project, question } => self.state.prompts.push(Prompt {
+                chat,
+                message_id,
+                kind: "question".to_string(),
+                project,
+                id: question,
+                at: Some(Utc::now()),
+            }),
             Track::Notice {
                 project,
                 order,
@@ -2074,6 +2085,27 @@ impl Bridge {
                         chat: prompt.chat,
                         message_id: prompt.message_id,
                         text: format!("{order} r{revision} in {}: {outcome}.", prompt.project),
+                        buttons: Vec::new(),
+                    });
+                    prompt.kind = "noticed".to_string();
+                    prompt.at = Some(now);
+                    kept.push(prompt);
+                }
+                "question" => {
+                    let Some(route) = self.route(&prompt.project).cloned() else {
+                        kept.push(prompt);
+                        continue;
+                    };
+                    let asked = questions::read(&route, &prompt.id);
+                    let answer = asked.as_ref().and_then(|q| questions::answer_to(&route, q));
+                    if asked.is_some() && answer.is_none() {
+                        kept.push(prompt);
+                        continue;
+                    }
+                    actions.push(Action::Edit {
+                        chat: prompt.chat,
+                        message_id: prompt.message_id,
+                        text: resolved_text(&prompt.project, asked.as_ref(), answer.as_ref()),
                         buttons: Vec::new(),
                     });
                     prompt.kind = "noticed".to_string();
@@ -2250,8 +2282,13 @@ impl Bridge {
                 self.state.posted.push(key);
                 // A seat or a reviewing head is granted with the master's own key, which the
                 // bridge never holds: it only points at the dashboard, where one tap signs it.
+                let track = Track::Question {
+                    project: project.clone(),
+                    question: question.id.clone(),
+                };
                 if master_key_only(&question.kind) {
-                    actions.push(send(
+                    actions.push(tracked(
+                        track,
                         home,
                         format!(
                             "{project} - waiting for your Approve in the phone app or on the dashboard{}
@@ -2304,7 +2341,8 @@ impl Bridge {
                     &question.id,
                 )
                 .unwrap_or_else(|| "number pending".to_owned());
-                actions.push(send(
+                actions.push(tracked(
+                    track,
                     home,
                     format!("{number} - {heading}\n\n{}", excerpt(&question.text, room)),
                     buttons,
@@ -2686,6 +2724,40 @@ fn send(chat: i64, text: String, buttons: Vec<Row>) -> Action {
         buttons,
         force_reply: false,
         track: None,
+    }
+}
+
+fn tracked(track: Track, chat: i64, text: String, buttons: Vec<Row>) -> Action {
+    Action::Send {
+        chat,
+        text,
+        buttons,
+        force_reply: false,
+        track: Some(track),
+    }
+}
+
+/// What a question's message becomes once it is no longer waiting: the answer, who gave
+/// it and where, or that it was withdrawn.
+fn resolved_text(
+    project: &str,
+    asked: Option<&questions::Question>,
+    answer: Option<&questions::Answer>,
+) -> String {
+    let what = asked
+        .map(|q| q.text.lines().next().unwrap_or_default().to_string())
+        .unwrap_or_default();
+    match answer {
+        Some(a) => format!(
+            "Resolved - {project}: \"{}\" by {}.\n{}",
+            excerpt(&a.answer, 200),
+            delegation::label(&a.by, &a.signed_by),
+            excerpt(&what, 300)
+        ),
+        None => format!(
+            "Withdrawn - {project}: no longer waiting.\n{}",
+            excerpt(&what, 300)
+        ),
     }
 }
 
@@ -3782,6 +3854,54 @@ FO1 sent back."]
         assert_eq!(question.id, "clarify-2026-w39-1");
         assert_eq!(answer.unwrap().answer, "No");
         assert!(bridge.tick(Utc::now()).is_empty());
+    }
+
+    /// Josh's one inbox (11 Dec): a question answered in the phone app or on the dashboard
+    /// does not stay "waiting" here; its message is edited to the answer and who gave it.
+    #[test]
+    fn a_question_answered_elsewhere_shows_resolved_here() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut bridge, ferryman, _) = bridge(dir.path());
+        delegate(&ferryman, &["improve"]);
+        questions::ask(
+            &ferryman,
+            &wisp(),
+            "clarify-elsewhere-1",
+            questions::CLARIFY,
+            "Ship the beta tonight?",
+            &["Yes".to_string(), "No".to_string()],
+            None,
+        )
+        .unwrap();
+        let mut next_id = 100;
+        let posted = bridge.tick(Utc::now());
+        deliver(&mut bridge, &posted, &mut next_id);
+        assert!(
+            bridge.tick(Utc::now()).is_empty(),
+            "still waiting: nothing changes"
+        );
+        questions::answer(&ferryman, "clarify-elsewhere-1", "Yes", "josh", &josh()).unwrap();
+        let settled = bridge.tick(Utc::now());
+        let edit = settled
+            .iter()
+            .find_map(|a| match a {
+                Action::Edit {
+                    message_id,
+                    text,
+                    buttons,
+                    ..
+                } => Some((*message_id, text.clone(), buttons.is_empty())),
+                _ => None,
+            })
+            .expect("the message is edited");
+        assert_eq!(edit.0, 101);
+        assert!(
+            edit.1.starts_with("Resolved - ferryman: \"Yes\" by josh"),
+            "{}",
+            edit.1
+        );
+        assert!(edit.2, "no buttons left on a resolved question");
+        assert!(bridge.tick(Utc::now()).is_empty(), "resolved once");
     }
 
     /// Access that is about to end arrives once, with Renew and Let it end, and the button is

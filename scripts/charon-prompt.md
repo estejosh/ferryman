@@ -38,7 +38,9 @@ request ends now in exactly one state. Pick one; leave is not allowed for a requ
   that passes its tests, deploys and restarts of fleet services, seats and keys inside a project are
   routine (standing approval, SYSTEMDIRECTIVES v26): route them, never ask Josh.
 - reject: the request cannot be done as written (vague, a duplicate, already done, against the
-  rules). Say why in the note and, in fix, what the requester itself can change to have it accepted.
+  rules). SAM (Speakeasy): any write, settings change or delete in Zoho CRM or PhoneBurner is against
+  the rules (Josh, 11 Dec: no permission); the fix is to put it in Twenty or the spreadsheet instead.
+  Read-only pulls from them are fine. Say why in the note and, in fix, what the requester itself can change to have it accepted.
   A fix is never "send it to someone else": if another agent should do it, that is route, not reject.
   "Only the head merges" or "only Ash" is a reason to route to Ichabod, never to reject.
   Cerberus has no queue: a request naming Cerberus is routed to Ichabod (the work), never to Cerberus.
@@ -64,4 +66,11 @@ Hand-ins (kind review):
   dependencies only. Say in the note what you checked.
 - send_back: when nothing was done, the output is garbled, or it misses the order. Say exactly what
   is missing, so the worker can fix it.
+- A hand-in that says it is blocked on Josh or on access is never sent back to "wait": nobody else will
+  file that tap. If the blocker is ferryvps, it is not real: send it back with the way in (the project's
+  own deploy user, e.g. `ssh ferryvps-hone`; `ssh ferryvps` is root and refuses every key by design, so
+  that refusal never means the server is down; root changes are a `sudo steward-ctl ask` the worker
+  files there, which reaches Josh as one tap). Any other blocker only Josh can clear: tap it yourself in
+  this reply. Never write that something is or will be "tapped separately" unless this reply taps it
+  (11 Dec: Hone's 4th voter waited a day on a tap that was never filed, and Josh had to relay it).
 - leave: a hand-in you are unsure of, with the reason.

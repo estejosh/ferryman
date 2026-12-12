@@ -21,6 +21,8 @@ exactly one state, and the requester reads it as the order's result:
 - rejected, with the reason and what would fix it,
 - or, only for tier 2 and 3 (SYSTEMDIRECTIVES v26), put to Josh as one tap on the dashboard's Needs
   your approval; his tap routes or rejects it with no one typing anything.
+`access:` orders (secrets, ferryvps) are decided without a model from access-policy.toml beside this
+file and logged to fleet/access.grouchly.jsonl (Josh, 11 Dec: shared access goes through Ferryman).
 Nothing is "left". A request still open after DEADLINE_MIN minutes escalates (`charon.py deadlines`,
 run by n8n every 5 minutes, independent of this service): to the lead (a forced pass now), then
 to the general (a stronger model that may not leave it), then a model-free end: it is routed to
@@ -31,7 +33,9 @@ the copy at ~/.local/share/charon/charon.py; put this file there and restart the
 """
 import contextlib
 import datetime as dt
+import difflib
 import fcntl
+import fnmatch
 import json
 import math
 import os
@@ -65,7 +69,11 @@ RUNNING = threading.Event()
 # Agents that take orders from a queue, so a request routed to them waits in a line that moves.
 # Cerberus (steward.ferryvps) has no queue: it acts on a steward request Josh taps, so it is never a
 # routing target; ferryvps file deploys go to Ichabod, because beastly is the machine with SSH there.
-ROUTABLE = {"Crane": "ichabod-grouchly-swarm", "Ichabod": "ichabod-beastly-swarm"}
+ROUTABLE = {"Crane": "ichabod-grouchly-swarm", "Ichabod": "ichabod-beastly-swarm", "SAM": "sam-own-ai"}
+# Josh, 11 Dec: "Sam has to work on their own ai, not mine". SAM's requests go to SAM's own agent, which
+# runs only on SAM's AI account; until it is connected, they wait in its line, never on Josh's engines.
+SAM_RE = re.compile(r"\[sam\]|thinkspeakeasy|speakeasy", re.I)
+OWN_AI = {"sam-own-ai"}                         # lines that wait for an account, not a stuck worker
 DEADLINE_MIN = 15
 GROUCHLY_WORDS = ("grouchly", "n8n", "heltec", "flash", "usb", "sensecap")                              # each escalation step, in minutes
 RETRY_MIN = 5                                   # shortest gap between paid calls: failed or not
@@ -206,6 +214,7 @@ def once(key, **kw):
         return
     notify(**kw)
     n[key] = now().isoformat()
+    NOTES.parent.mkdir(parents=True, exist_ok=True)
     NOTES.write_text(json.dumps(n))
 
 
@@ -326,7 +335,7 @@ def josh_mark(ch, tid):
     return f"josh:{result_rev(ch, tid)}"
 
 
-def waiting():
+def waiting(access=False):
     items = []
     t = now()
     for ch in sorted(os.listdir(COMMS)):
@@ -351,8 +360,9 @@ def waiting():
                 o = json.loads((tp / "order.json").read_text(encoding="utf-8-sig"))
             except Exception:
                 continue
-            if o.get("assigned_to") and not handed_in:
+            if o.get("assigned_to") not in (None, "", "charon") and not handed_in:
                 continue                        # a direct order sits in its agent's line; not a request
+            # an order addressed to Charon itself is a request: Charon has no line of its own (11 Dec, SAM)
             title = ((o.get("payload") or {}).get("task") or "").strip().splitlines()
             title = title[0].lstrip("# ").strip() if title else tid
             low = title.lower()
@@ -360,6 +370,9 @@ def waiting():
             if handed_in:
                 if t.timestamp() - last > 1800:
                     items.append(("review", ch, tid, title, last))
+            elif low.startswith("access:"):
+                if access:
+                    items.append(("access", ch, tid, title, last))
             elif low.startswith(("ask:", "vps:", "refused:")) or "for charon" in low:
                 items.append(("ask" if low.startswith(("ask:", "vps:")) else "route", ch, tid, title, last))
             elif (not is_worker(o.get("issued_by")) and not low.startswith("join request")
@@ -413,11 +426,9 @@ def dossier(kind, ch, tid):
     d["files"] = sorted(set(files))[:40]
     # Missing evidence is never evidence of no code. A review with no hand-in patch at all, or a
     # patch that names no changed file, is treated as code (stricter): it goes to Josh, unmerged and
-    # unaccepted, rather than being accepted on an assumption. A result whose own git evidence says no
-    # commit was made (a refusal, a read-only run) is not code: it is judged, never parked on Josh.
-    # ponytail: trusts the worker-recorded head_before/head_after; a patch that does exist still counts. A patch that exists and is docs,
+    # unaccepted, rather than being accepted on an assumption. A patch that exists and is docs,
     # tests or dependencies only is the one thing left to the model.
-    d["code"] = kind == "review" and d.get("changed_commits") is not False and not (patches and files) or (bool(files) and not all(LIGHT.search(f) for f in files))
+    d["code"] = (kind == "review" and d.get("changed_commits") is not False and not (patches and files)) or (bool(files) and not all(LIGHT.search(f) for f in files))
     return d
 
 
@@ -515,10 +526,12 @@ def act(v, d, josh):
     if verdict == "accept":
         ok, o = ferry("channel", "review", tid, "--accept", "--notes", f"Charon: {note}", ch=ch)
         if ok:
+            tell_requester(ch, tid)
             return f"{tid}: accepted ({note})"
         return ask_josh(ch, tid, f"accept not filed: {note}")
     if verdict == "send_back":
-        ok, o = ferry("channel", "review", tid, "--notes", f"Charon: {note}", ch=ch)
+        howto = vps_howto(ch, f"{note} {d.get('order') or ''}").strip()
+        ok, o = ferry("channel", "review", tid, "--notes", f"Charon: {note}" + (f"\n\n{howto}" if howto else ""), ch=ch)
         if ok:
             return f"{tid}: sent back ({note})"
         return ask_josh(ch, tid, f"send-back not filed: {note}")
@@ -601,6 +614,106 @@ def scratch(name, text):
     return f
 
 
+PERSON_CHATS = ("claude-ai-josh", "hone-chat")   # chat seats that speak for Josh
+DUP_DAYS, DUP_RATIO = 14, 0.9                    # how far back, and how alike, a repeat request is
+
+
+def plain(text):
+    """A request's first line in words Josh reads (rule 317): no ids, paths, or [project] tags."""
+    first = (text or "").strip().splitlines()[0] if (text or "").strip() else ""
+    first = re.sub(r"^\s*#*\s*(ask|route)\s*:\s*", "", first, flags=re.I)
+    first = re.sub(r"\[[\w -]+\]\s*", "", first)
+    first = scrub(first)
+    return (first[:1].upper() + first[1:])[:140] or "A request from the fleet"
+
+
+def scrub(text):
+    """Drop order ids, file paths and machine names' jargon from a sentence meant for Josh."""
+    text = re.sub(r"\(?\b(o|ask|tap|left|refused|ci)-[\w-]*\d{3,}[\w-]*\)?|\b[A-Za-z]:\\\S+|\S+/\S+\.\w+", "", text or "")
+    return " ".join(text.split()).strip(" .,:;-")
+
+
+def result_text(ch, tid):
+    """The newest result's words, for a requester to read."""
+    td = COMMS / ch / "tasks" / tid
+    try:
+        res = sorted(n for n in os.listdir(td) if n.startswith("result.") and "sync-conflict" not in n)
+        p = json.loads((td / res[-1]).read_text(encoding="utf-8-sig")).get("payload") or {}
+    except Exception:
+        return ""
+    return str(p.get("text") or p.get("summary") or p.get("result") or "").strip()
+
+
+def _key(text):
+    first = (text or "").strip().splitlines()[0].lower() if (text or "").strip() else ""
+    return re.sub(r"\d+", "#", re.sub(r"\W+", " ", first)).strip()
+
+
+def same_request(ch, tid):
+    """Josh, 11 Dec: SAM's chat asked for the same thing again and again. A request that repeats one
+    the same requester filed in the last DUP_DAYS days is never queued twice and never reaches Josh:
+    if the earlier one was done, this one gets that answer; if it is still queued, it points there."""
+    me = order_json(ch, tid)
+    who, key = me.get("issued_by") or "", _key(order_text(ch, tid))
+    if not who or len(key) < 12:
+        return None
+    td, cutoff = COMMS / ch / "tasks", now() - dt.timedelta(days=DUP_DAYS)
+    best = None
+    for other in os.listdir(td):
+        if other == tid or other.endswith("-r") or not (td / f"{other}-r").is_dir():
+            continue
+        try:
+            if dt.datetime.fromtimestamp((td / other).stat().st_mtime, dt.timezone.utc) < cutoff:
+                continue
+        except OSError:
+            continue
+        o = order_json(ch, other)
+        if o.get("issued_by") != who or order_created(ch, other) >= order_created(ch, tid):
+            continue
+        if difflib.SequenceMatcher(None, key, _key(order_text(ch, other))).ratio() >= DUP_RATIO:
+            if best is None or order_created(ch, other) > order_created(ch, best):
+                best = other
+    if not best:
+        return None
+    names = os.listdir(td / f"{best}-r")
+    killed = any(n.startswith("interrupt") and "kill" in (td / f"{best}-r" / n).read_text(errors="ignore")
+                 for n in names)
+    done = any(n.startswith("review") for n in names) and _accepted(ch, f"{best}-r")
+    if done:
+        said = result_text(ch, f"{best}-r")
+        return close(ch, tid, f"You asked this before and it is done. The answer then: {said[:900]}",
+                     f"answered from {best}")
+    if killed:
+        return None                                   # the earlier one was stopped: queue this one
+    return close(ch, tid, f"You asked this before and it is already in the queue ({best}-r). Nothing new "
+                          "was queued; the answer comes back to you when that one is done.", f"same as {best}")
+
+
+def _accepted(ch, tid):
+    td = COMMS / ch / "tasks" / tid
+    for n in sorted(os.listdir(td), reverse=True):
+        if n.startswith("review.") and "sync-conflict" not in n:
+            try:
+                return bool(json.loads((td / n).read_text(encoding="utf-8-sig")).get("accepted"))
+            except Exception:
+                return False
+    return False
+
+
+def tell_requester(ch, tid):
+    """A routed order is done: tell the chat that asked, so it sees the answer and stops re-asking.
+    The original request was closed when it was queued; without this the chat only ever read "queued"."""
+    if not tid.endswith("-r"):
+        return
+    orig = tid[:-2]
+    who = order_json(ch, orig).get("issued_by") or ""
+    if who not in PERSON_CHATS:
+        return
+    said = result_text(ch, tid)
+    ferry("channel", "send", "--from", "charon", "--to", who, "--body",
+          f"Done: {plain(order_text(ch, orig))} (your request {orig}). {said[:900]}", ch=ch)
+
+
 def hops(tid):
     """How many times a request was already routed: each route adds `-r` to the id."""
     n = 0
@@ -610,7 +723,8 @@ def hops(tid):
 
 
 def other(alias):
-    return next((a for a in ROUTABLE if a != alias), alias)
+    """The other of Josh's two agents. SAM's work never goes to them, so SAM has no other."""
+    return {"Crane": "Ichabod", "Ichabod": "Crane"}.get(alias, alias)
 
 
 def route(ch, tid, to, task, note, approved=False):
@@ -632,14 +746,25 @@ def route(ch, tid, to, task, note, approved=False):
                   or ROUTABLE[a] == to), None)
     if not alias:                                     # Cerberus and other no-queue names: never a dead end
         return leave_request(ch, tid, {"order": task}, f"no queue at '{to}'")
+    dup = same_request(ch, tid)
+    if dup:
+        return dup
     if hops(tid) == 1 and ROUTABLE[alias] == order_json(ch, tid).get("assigned_to"):
         alias = other(alias)                          # it came back from this agent: try the other once
+    if alias != "SAM" and (ch == "sem-ferryman" or SAM_RE.search(f"{task} {order_text(ch, tid)}")):
+        alias = "SAM"
     ident, new = ROUTABLE[alias], f"{tid}-r"[:120]
-    f = scratch(f"{new}.md", f"{task.strip()}\n\nFrom Ferryman: {note}\nRequest: {tid} in {ch}.\n"
+    howto = vps_howto(ch, f"{task} {order_text(ch, tid) or ''}")
+    f = scratch(f"{new}.md", f"{task.strip()}\n\n{howto}"
+                             f"From Ferryman: {note}\nRequest: {tid} in {ch}.\n"
                              f"If this is outside your charter, refuse it with the reason; it comes back to Charon.\n")
     try:
+        # A request from Josh's own chats (claude.ai threads) is a person's request: it goes ahead of
+        # the swarm's own background orders, never behind them (Josh, 11 Dec: SAM sat #156 in line).
+        who = order_json(ch, tid).get("issued_by") or ""
+        prio = ["--priority", "high"] if who in PERSON_CHATS else []
         ok, out = ferry("channel", "order", "--id", new, "--to", ident, "--task-file", str(f),
-                        "--requires-review", "--agent", "charon", ch=ch)
+                        "--requires-review", "--agent", "charon", *prio, ch=ch)
     finally:
         f.unlink(missing_ok=True)
     if not ok and "exists" not in out:
@@ -652,8 +777,10 @@ def route(ch, tid, to, task, note, approved=False):
         quiet = None
     text = (f"Accepted by Ferryman and queued for {alias} as order {new}, number {place} in its line. "
             + (f"{alias} is paused now and starts it when the pause lifts. " if r["paused"] else "")
+            + ("It runs only on SAM's own AI account (Josh's rule, 11 Dec) and starts once that is connected; "
+               "you do not need to ask again. " if ident in OWN_AI else "")
             + (f"{alias} has not reported for {quiet:.0f} minutes; its worker's stuck-order check names the cause if it does not start. "
-               if quiet and quiet > 30 else "")
+               if quiet and quiet > 30 and ident not in OWN_AI else "")
             + line_note(ident)
             + f"Why {alias}: {note}")
     return close(ch, tid, text, f"routed to {alias} ({new}, #{place})")
@@ -688,9 +815,16 @@ def left_items():
 def ask_josh(ch, tid, note):
     """A hand-in or review Charon cannot decide: one tap for Josh, and a notice so it is never only in
     a file. Re-raised every RERAISE_MIN minutes by deadlines() while it stays open."""
+    text = order_text(ch, tid)
+    # Josh, 11 Dec: a card read "Charon could not decide ...: it IS routine for Ichabod". If Charon
+    # itself calls it routine, it routes it; Josh never sees it.
+    if re.search(r"\broutine\b", note, re.I) and not any(w in f"{note} {text}".lower() for w in TIER_WORDS):
+        return route(ch, tid, home(f"{text} {note}"), text or note, f"Routine, so routed without asking Josh. {note}")
     qid = f"left-{tid}"[:120]
-    f = scratch(f"{qid}.md", f"Charon could not decide {tid} in {ch[:-9] if ch.endswith('-ferryman') else ch}: {note}\n"
-                             "Tell Charon what to do on the dashboard, or act on it yourself.")
+    who = home(f"{text} {note}")
+    # Rule 317: what happens, why it matters, what No does. No ids, paths or jargon.
+    f = scratch(f"{qid}.md", f"{plain(text or note)}. Ferryman could not settle this on its own: {scrub(note)[:300]}. "
+                             f"Approve: {who} carries it out. Decline: it stops here, not done.")
     try:
         ok, out = ferry("channel", "head", "tap", "--id", qid, "--text-file", str(f), "--order", tid,
                         "--agent", "charon", ch=ch)
@@ -699,7 +833,7 @@ def ask_josh(ch, tid, note):
     left = left_items()
     left[f"{ch}/{tid}"] = {"ch": ch, "tid": tid, "note": note, "at": now().isoformat()}
     (STATE / "left.json").write_text(json.dumps(left))
-    notify(f"Needs you: {tid} ({ch[:-9] if ch.endswith('-ferryman') else ch}). Charon could not decide it: {note[:160]}",
+    notify(f"Needs you: {plain(text or note)}. Approve and {who} does it; Decline stops it.",
            level="act", state="waiting", subject="ask")
     return f"{tid}: could not decide; put to Josh" + ("" if ok else f" (tap not filed: {out[-80:]})")
 
@@ -788,7 +922,7 @@ def stuck_routed():
             except Exception:
                 continue
             key = f"{ch}/{tid}"
-            if age * 60 < ROUTED_MIN or held(names) or told.get(key) == today:
+            if age * 60 < ROUTED_MIN or held(names) or told.get(key) == today or o.get("assigned_to") in OWN_AI:
                 continue                         # young, or an agent has it in hand
             told[key] = today
             drops = sum(1 for n in names if n.startswith("release"))
@@ -908,6 +1042,32 @@ def unanswered(minutes=DEADLINE_MIN * 3):
     return out
 
 
+def left_answer(ch, tid):
+    """Josh's answer to a could-not-decide card, or "" while he has not answered."""
+    ok, out = ferry("channel", "head", "tap", "--id", f"left-{tid}"[:120], ch=ch)
+    answer = out.strip().splitlines()[-1].strip().lower() if ok and out.strip() else ""
+    return "" if answer in ("", "pending", "unknown") else answer
+
+
+def left_carry(ch, tid, answer):
+    """Until 11 Dec nothing read these answers: Josh tapped Approve and the card came back every
+    RERAISE_MIN minutes. Approve: a hand-in is accepted, anything else goes to its agent. Otherwise:
+    a hand-in is sent back, anything else is closed undone."""
+    has_result = any(n.startswith("result.") for n in os.listdir(COMMS / ch / "tasks" / tid))
+    if answer == "approve":
+        if has_result:
+            ok, _ = ferry("channel", "review", tid, "--accept", "--notes", "Josh approved it", ch=ch)
+            if ok:
+                tell_requester(ch, tid)
+            return f"{tid}: Josh approved; accepted" if ok else f"{tid}: Josh approved; accept not filed"
+        text = order_text(ch, tid)
+        return route(ch, tid, home(text), text, "Josh approved.")
+    if has_result:
+        ferry("channel", "review", tid, "--notes", f"Josh answered '{answer}': redo it", ch=ch)
+        return f"{tid}: Josh said {answer}; sent back"
+    return close(ch, tid, f"Josh answered '{answer}': not done.", f"{answer} by Josh")
+
+
 def reraise():
     """Items put to Josh and still open after RERAISE_MIN minutes go to him again (run by deadlines)."""
     t, lines = now(), []
@@ -917,10 +1077,14 @@ def reraise():
 
     left = left_items()
     for key, r in list(left.items()):
-        if not open_item(r["ch"], r["tid"]):
+        answer = left_answer(r["ch"], r["tid"])
+        if answer:
+            lines.append(left_carry(r["ch"], r["tid"], answer))
+            del left[key]
+        elif not open_item(r["ch"], r["tid"]):
             del left[key]
         elif stale(r["at"]):
-            notify(f"Still waiting for you: {r['tid']}. Charon could not decide it: {r['note'][:160]}",
+            notify(f"Still waiting for you: {plain(order_text(r['ch'], r['tid']) or r['note'])}.",
                    level="act", state="waiting", subject="ask")
             r["at"] = t.isoformat()
             lines.append(f"{r['tid']}: re-raised to Josh")
@@ -1016,9 +1180,11 @@ def taps():
 def tap(ch, tid, to, task, note, recommendation):
     """Tier 2 or 3: one tap for Josh on Needs your approval. Approve routes it, reject closes it."""
     qid = f"tap-{tid}"[:120]
-    first = " ".join(task.strip().splitlines()[0].lstrip("# ").split())[:110] if task.strip() else tid
-    f = scratch(f"{qid}.md", f"{first}\nRecommendation: {recommendation or 'approve'} (then {to or 'Crane'} does it).\n"
-                             f"Why it needs you: {note}\nRequest {tid} in {ch[:-9] if ch.endswith('-ferryman') else ch}.")
+    first = plain(task) if task.strip() else "A request from the fleet"
+    # Rule 317: what happens, why it matters, what No does. No ids, paths or jargon.
+    f = scratch(f"{qid}.md", f"{first}. Approve: {to or 'Crane'} does it. Decline: it is not done. "
+                             f"Why you are asked: {scrub(note)[:240]}. "
+                             f"Ferryman suggests: {scrub(recommendation) or 'approve'}.")
     try:
         ok, out = ferry("channel", "head", "tap", "--id", qid, "--text-file", str(f), "--order", tid,
                         "--agent", "charon", ch=ch)
@@ -1244,6 +1410,110 @@ def daily_health():
     return [facts["line"]]
 
 
+# ---------------------------------------------------------------- shared access (Josh, 11 Dec)
+#
+# Ferryman is the gatekeeper for shared infrastructure: the fleet's secrets and the ferryvps server.
+# A project asks with an `access:` order; Charon decides it from access-policy.toml with no model,
+# logs the decision, and the grant is done by Ichabod on beastly, which holds the keys. The requester
+# never receives a key file or a root login: it gets a secret sealed to its own agent in its own vault,
+# or work done for it as its own deploy user. Tier 2 is one tap for Josh; tier 3 is refused.
+
+ACCESS_POLICY = Path(__file__).with_name("access-policy.toml")
+ACCESS_LOG = ROOT / "fleet" / "access.grouchly.jsonl"
+ACCESS_RE = re.compile(r"^access:\s*(secret|ferryvps)\b[\s:]*([\w.-]+)", re.I)
+ENV_FILE = r"X:\ferry\secrets\.env"
+
+
+def access_decide(kind, what, project, pol):
+    """(verdict, reason): grant (tier 1, Ferryman alone), tap (tier 2, one tap from Josh) or refuse."""
+    if kind == "secret":
+        if any(fnmatch.fnmatchcase(what.upper(), pat.upper()) for pat in pol["never"]):
+            return "refuse", f"{what} is a passphrase or signing secret: Josh only (tier 3), never given to an agent"
+        if what in pol["shared"]:
+            return "grant", f"{what} is on the shared list every project may use"
+        if what in pol["owned"].get(project, []):
+            return "grant", f"{what} is {project}'s own key"
+        owner = next((p for p, keys in pol["owned"].items() if what in keys), None)
+        return "tap", (f"{what} belongs to {owner}, not {project}" if owner
+                       else f"{what} is not on the routine list (paid, write or fleet-wide)")
+    if what.lower() in ("root", "ops", "steward"):
+        return "refuse", ("nobody gets root on ferryvps; file a `vps:` order saying what to change and "
+                          "Ferryman files it with the steward")
+    if what != project:
+        return "refuse", f"{project} asked for {what}'s space on ferryvps; each project gets only its own"
+    if project in pol["ferryvps"]:
+        return "grant", f"{project} deploys as its own user ({pol['ferryvps'][project]})"
+    return "tap", f"{project} has no deploy user on ferryvps yet; making one is root work through the steward"
+
+
+def access_task(kind, what, project, agent, pol, request):
+    if kind == "secret":
+        return (f"Seal the secret {what} into this project's vault for {agent} (access granted by Ferryman).\n"
+                f"Run here: ferry channel secret set {what} --from-env --env-file {ENV_FILE} --to {agent}\n"
+                "Never print, copy or message the value. Report done, or the error.")
+    alias = pol["ferryvps"].get(project, f"ferryvps-{project}")
+    return (f"Do this for {project} on ferryvps as its own deploy user, over `ssh {alias}` from beastly. "
+            "The key stays on beastly; nothing as root (root work is a `vps:` order).\n\n"
+            f"The request:\n{request}")
+
+
+def vps_howto(ch, text):
+    """How the worker reaches ferryvps, added to every routed order that mentions it. 11 Dec: Hone's
+    4th-voter order went to Ichabod, which tried `ssh ferryvps` (root, closed by design), read the refusal
+    as the server being down, and asked for a tap nobody filed; Hone waited a day and Josh had to relay."""
+    if "ferryvps" not in (text or "").lower():
+        return ""
+    project = ch[:-9] if ch.endswith("-ferryman") else ch
+    try:
+        alias = tomllib.loads(ACCESS_POLICY.read_text(encoding="utf-8"))["ferryvps"].get(project)
+    except Exception:
+        alias = None
+    login = (f"log in as {project}'s own deploy user with `ssh {alias}`" if alias else
+             f"{project} has no deploy user there yet: use Ferryman's steward login `ssh ferryvps-ops`")
+    return ("How to reach ferryvps (from beastly): " + login + ". `ssh ferryvps` is root and refuses every key "
+            "by design: that refusal never means the server is down (check with `ssh ferryvps-ops uptime`). "
+            "Root work (systemd units, protected services such as hone-node, /etc, /opt): write the script in "
+            "that login's home and run `sudo steward-ctl ask FILE 'what Yes does, why, and what No leaves'` "
+            "there; Josh's one tap runs it, and `sudo steward-ctl requests` shows the result. "
+            "`sudo steward-ctl status` and `sudo steward-ctl logs SERVICE` need no tap. "
+            "Hand in \"needs Josh\" only with the steward request id you filed.\n\n")
+
+
+def access_pass():
+    """Decide every open `access:` request. Model-free, so it runs on every watchdog tick."""
+    lines = []
+    try:
+        pol = tomllib.loads(ACCESS_POLICY.read_text(encoding="utf-8"))
+    except Exception as e:
+        return [f"access: policy unreadable ({e}); requests wait"]
+    for kind, ch, tid, title, _ in waiting(access=True):
+        if kind != "access" or ended(ch, tid):
+            continue
+        project = ch[:-9] if ch.endswith("-ferryman") else ch
+        agent = (order_json(ch, tid) or {}).get("issued_by") or "?"
+        m = ACCESS_RE.match(title)
+        if not m or not re.fullmatch(r"[\w.@-]+", agent):
+            verdict, why = "refuse", "could not read it"
+            line = close(ch, tid, "Refused by Ferryman: could not read the request. To fix: title it "
+                         "`access: secret NAME` or `access: ferryvps <your project>`, with why in the body.", "refused")
+        else:
+            kind, what = m.group(1).lower(), m.group(2)
+            verdict, why = access_decide(kind, what, project, pol)
+            task = access_task(kind, what, project, agent, pol, order_text(ch, tid) or title)
+            if verdict == "grant":
+                line = route(ch, tid, "Ichabod", task, f"Access granted (tier 1): {why}.")
+            elif verdict == "tap":
+                line = tap(ch, tid, "Ichabod", task, f"tier 2 access: {why}", "approve if the reason in the request holds")
+            else:
+                line = close(ch, tid, f"Refused by Ferryman: {why}.", "refused")
+        ACCESS_LOG.parent.mkdir(parents=True, exist_ok=True)
+        with ACCESS_LOG.open("a", encoding="utf-8") as f:
+            f.write(json.dumps({"at": now().isoformat(), "project": project, "agent": agent, "order": tid,
+                                "request": title[:160], "verdict": verdict, "why": why}) + "\n")
+        lines.append(f"{tid}: access {verdict} ({why})")
+    return lines
+
+
 def deadlines():
     """The watchdog (n8n, every 5 minutes; does not need the service up). A request open
     DEADLINE_MIN minutes goes to the lead (a forced pass now), twice that to the general (a stronger
@@ -1251,7 +1521,7 @@ def deadlines():
     if (HOME / "stop").exists():
         return {"ran": False, "why": "stopped"}
     with exclusive():
-        lines = check_taps() + reraise() + stuck_routed() + decide_asks() + daily_health()
+        lines = access_pass() + check_taps() + reraise() + stuck_routed() + decide_asks() + daily_health()
         steps_path = STATE / "deadlines.json"
         try:
             steps = json.loads(steps_path.read_text())
@@ -1421,7 +1691,11 @@ def wake(reason="n8n"):
     if day >= lim["per_day_usd"]:
         once(f"day-cap-{today}", level="act", state="waiting", subject="limit",
              text=f"Charon hit today's limit (${day:.2f} of ${lim['per_day_usd']:.2f}) and resumes tomorrow. {len(items)} items waiting.")
-        return {"ran": False, "why": "day limit", "day": day}
+        return {"ran": False, "why": "day limit", "day": day, "done": queue_requests_free(items, seen, today)}
+    if day >= RESERVE_FOR_REQUESTS * lim["per_day_usd"]:   # old reviews never starve new requests
+        items = [i for i in items if i[0] in REQUESTS]
+        if not items:
+            return {"ran": False, "why": "rest of today kept for requests", "day": day, "heartbeat": True}
     budget = round(min(lim["per_wake_usd"], lim["per_day_usd"] - day, lim["per_month_usd"] - month), 2)
     if budget < 0.05:
         return {"ran": False, "why": "budget too small", "budget": budget}
@@ -1431,6 +1705,32 @@ def wake(reason="n8n"):
     # asks first, then routing, then reviews; newest first within each (Josh: clear newest first)
     items.sort(key=lambda i: ({"ask": 0, "route": 1, "review": 2}[i[0]], -i[4]))
     return judge(items[:PER_WAKE_ITEMS], budget, lim, day, month, reason)
+
+
+RESERVE_FOR_REQUESTS = 0.75   # Josh 305: reviews stop at this share of the day cap; the rest is for requests
+
+
+def queue_requests_free(items, seen, today):
+    """Past the day cap a request still never waits for tomorrow: with no model call, it is queued
+    for the agent that does that kind of work, or put to Josh as one tap if it names tier 2 or 3.
+    The agent refuses what is not its; a refusal comes back to Charon when it has budget again."""
+    # ponytail: keyword routing only (home/TIER_WORDS); the model judges refusals once budget returns
+    done = []
+    for kind, ch, tid, *_ in items:
+        if kind not in REQUESTS or seen.get(f"{ch}/{tid}") == today:
+            continue
+        text = order_text(ch, tid)
+        note = "Queued by Ferryman without a review: today's judging budget is spent."
+        if any(w in text.lower() for w in TIER_WORDS):
+            done.append(tap(ch, tid, home(text), text, note, ""))
+        else:
+            done.append(route(ch, tid, home(text), text, note))
+        seen[f"{ch}/{tid}"] = today
+    if done:
+        (STATE / "seen.json").write_text(json.dumps(seen))
+        for line in done:
+            log(line)
+    return done
 
 
 def judge(items, budget, lim, day, month, reason="manual", model="sonnet", general=False):

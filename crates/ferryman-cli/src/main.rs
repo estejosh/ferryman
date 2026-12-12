@@ -111,7 +111,7 @@ enum CustodyCommand {
 enum CustodyAsk {
     /// "Set up <project> under you": master, the fleet's workers, the phone.
     Setup { project: String },
-    /// "Let <machine> pass your phone's cards and answers through the relay". Run it on
+    /// "Let <machine> also carry your questions and answers to your phone". Run it on
     /// that machine: it signs its own relay keys beside the card.
     RelayHome { machine: String },
 }
