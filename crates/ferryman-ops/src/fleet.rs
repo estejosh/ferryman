@@ -416,12 +416,30 @@ pub fn in_focus_order(
         .map(|(route, _)| route.project_id.clone())
         .collect();
     let order = focus.claim_order(&ids, now);
-    served.sort_by_key(|(route, _)| {
+    served.sort_by_cached_key(|(route, _)| {
         (
             ferryman_channel::ferry::is_archived(&route.communications, &route.project_id),
+            !has_urgent_work(route),
             order.iter().position(|id| *id == route.project_id),
         )
     });
+}
+
+/// Whether a project holds a high-priority order nobody has taken yet. A person's request
+/// outranks a project's focus tier: on 11 Dec Otica, paused in the focus, waited hours behind
+/// the focused projects' backlog with four high-priority requests from Josh's chat. Projects
+/// with one are looked at first, in focus order among themselves.
+// ponytail: reads every task of every served project once a pass; cache by channel mtime if
+// a pass gets slow.
+fn has_urgent_work(route: &ProjectRoute) -> bool {
+    ferryman_channel::list_tasks(route).is_ok_and(|tasks| {
+        tasks.iter().any(|task| {
+            matches!(
+                task.state(),
+                ferryman_channel::TaskState::Open | ferryman_channel::TaskState::Offered { .. }
+            ) && task.order.priority() == ferryman_channel::Priority::High
+        })
+    })
 }
 
 /// The projects to watch: each served project under the one `config`, and the rest named.
