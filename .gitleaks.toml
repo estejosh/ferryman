@@ -16,3 +16,8 @@ regexes = [
   # Fake key in the answer-scrubbing test (mcp_agent_tests.rs); not a credential.
   'sk-abcdefghijklmnopqrstuvwxyz0123456789',
 ]
+
+# Fixed all-7s test key and public seal vectors, scoped to this test only.
+paths = [
+  '^android/app/src/test/java/im/ferryman/phone/SealTest\.kt$',
+]
