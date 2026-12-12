@@ -13,7 +13,7 @@ class SealTest {
     private val phonePublic = "13be4feaeaf204c7fd3358fc9c00721881d174278128227ec674f37f7fe97b6d"
 
     // Sealed by Rust's `relay::seal(b"hello phone", [phonePublic])`.
-    private val fromRust = """{"format":"ferry-seal-v1","slots":[{"to":"13be4feaeaf204c7fd3358fc9c00721881d174278128227ec674f37f7fe97b6d","epk":"4a7014aadb9ff6d9f223944038b154e14b3daf3b4c99b1d4a04951a404cb1323","key":"86b6c20c88058469936fd9dc206e0baf67758bcfd7243e883538c27962cc0632fac1aceda8be39943d692d1a37023782"}],"nonce":"7e355161435e464ec5ad29b5","body":"83f3aa5100564555dbaa71ca93425754df56d883ffef84fbd0fc6a"}"""
+    private val fromRust = """{"format":"ferry-seal-v1","slots":[{"to":"13be4feaeaf204c7fd3358fc9c00721881d174278128227ec674f37f7fe97b6d","epk":"4a7014aadb9ff6d9f223944038b154e14b3daf3b4c99b1d4a04951a404cb1323","key":"86b6c20c88058469936fd9dc206e0baf67758bcfd7243e883538c27962cc0632fac1aceda8be39943d692d1a37023782"}],"nonce":"7e355161435e464ec5ad29b5","body":"83f3aa5100564555dbaa71ca93425754df56d883ffef84fbd0fc6a"}""" // gitleaks:allow — public test vector, not a credential
 
     @Test fun theSameKeyGivesTheSamePublicHalfAsRust() {
         assertEquals(phonePublic, Seal.hex(Seal.publicOf(phonePrivate)))
