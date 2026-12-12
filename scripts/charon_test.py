@@ -127,20 +127,20 @@ for tid, (text, note) in HONE.items():
                      {"kind": "ask", "order": text, "code": False}, [])
     assert "left" not in out and (routed(out) or "one tap" in out), out
 
-# A hand-in Charon cannot decide goes to Josh as one tap and a notice, is kept in left.json, is re-raised
+# A hand-in Charon cannot decide, already thought through once (-r), goes to Josh as one tap and a notice, is kept in left.json, is re-raised
 # once it is 30 minutes old, and leaves the list when the item is handed in or closed.
-request("rv1", "docs: fix a link")
-out =charon.act({"id": "rv1", "project": CH, "verdict": "leave", "note": "unsure"},
+request("rv1-r", "docs: fix a link")
+out =charon.act({"id": "rv1-r", "project": CH, "verdict": "leave", "note": "unsure"},
                  {"kind": "review", "order": "docs: fix a link", "code": False}, [])
-assert "put to Josh" in out and f"{CH}/rv1" in charon.left_items(), out
+assert "put to Josh" in out and f"{CH}/rv1-r" in charon.left_items(), out
 left = charon.left_items()
-left[f"{CH}/rv1"]["at"] = (charon.now() - charon.dt.timedelta(minutes=31)).isoformat()
+left[f"{CH}/rv1-r"]["at"] = (charon.now() - charon.dt.timedelta(minutes=31)).isoformat()
 (charon.STATE / "left.json").write_text(json.dumps(left))
 before = len(notes_sent)
-assert charon.reraise() == ["rv1: re-raised to Josh"] and len(notes_sent) == before + 1
-(TASKS / "rv1" / "review.001.json").write_text("{}")
+assert charon.reraise() == ["rv1-r: re-raised to Josh"] and len(notes_sent) == before + 1
+(TASKS / "rv1-r" / "review.001.json").write_text("{}")
 charon.reraise()
-assert f"{CH}/rv1" not in charon.left_items(), "a handed-in item leaves the list"
+assert f"{CH}/rv1-r" not in charon.left_items(), "a handed-in item leaves the list"
 
 # Deadlines: the clock starts at the watchdog's first run, then lead, general, and the model-free end.
 request("r2", "ask: [hone] write the board summary")
@@ -323,11 +323,21 @@ notes_sent.clear()
 assert "routed to" in charon.ask_josh(CH, "jr1", "it IS routine for Ichabod, read-only")
 assert not notes_sent
 # Josh's answer on a could-not-decide card is carried out, not re-raised forever.
-creq("jr2", "check the backups on ferryvps", "2026-12-11T15:00:00Z", by="hone-agent")
-charon.ask_josh(CH, "jr2", "unsure who should")
-ANSWERS["left-jr2"] = "approve"
-assert any("jr2" in l and "routed" in l for l in charon.reraise())
-assert "ferryman-ferryman/jr2" not in charon.left_items()
+# (A first-pass item is thought through by an agent, not carded: see jr3. jr2-r already was.)
+creq("jr2-r", "check the backups on ferryvps", "2026-12-11T15:00:00Z", by="hone-agent")
+charon.ask_josh(CH, "jr2-r", "unsure who should")
+ANSWERS["left-jr2-r"] = "approve"
+assert any("jr2-r" in l and "routed" in l for l in charon.reraise())
+assert "ferryman-ferryman/jr2-r" not in charon.left_items()
+# Josh, 12 Dec: think before asking. Not money/power/secrets/deletion: an agent thinks it
+# through, Josh gets nothing. A delete still reaches him.
+creq("jr3", "tidy the release notes", "2026-12-11T15:00:00Z", by="hone-agent")
+notes_sent.clear()
+assert "routed to" in charon.ask_josh(CH, "jr3", "unsure who should")
+assert not notes_sent and "ferryman-ferryman/jr3" not in charon.left_items()
+creq("jr4", "delete the old backups", "2026-12-11T15:00:00Z", by="hone-agent")
+charon.ask_josh(CH, "jr4", "unsure")
+assert "ferryman-ferryman/jr4" in charon.left_items()
 
 tmp.cleanup()
 print("charon_test: ok")

@@ -784,6 +784,15 @@ def ask_josh(ch, tid, note):
     # itself calls it routine, it routes it; Josh never sees it.
     if re.search(r"\broutine\b", note, re.I) and not any(w in f"{note} {text}".lower() for w in TIER_WORDS):
         return route(ch, tid, home(f"{text} {note}"), text or note, f"Routine, so routed without asking Josh. {note}")
+    # Josh, 12 Dec: "Saying yes is not real work. It has to think things through." Only what
+    # touches money, power, secrets, access or deletion reaches him. Anything else gets one
+    # think-it-through pass by an agent first; only if that pass fails too (its -r order comes
+    # back here) does it become a card, with what was tried in it.
+    if not tid.endswith("-r") and not any(w in f"{note} {text}".lower() for w in TIER_WORDS):
+        return route(ch, tid, home(f"{text} {note}"), text or note,
+                     "Think this through before anything reaches Josh: say what went wrong, try the "
+                     "obvious fix, weigh the options and decide. Only money, power, secrets, access or "
+                     f"deletion may be put to Josh, and then with a recommendation. Why it came back: {note}")
     qid = f"left-{tid}"[:120]
     who = home(f"{text} {note}")
     # Rule 317: what happens, why it matters, what No does. No ids, paths or jargon.
