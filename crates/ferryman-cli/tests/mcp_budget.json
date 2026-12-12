@@ -6,10 +6,10 @@
     "core_tools_list": 1800,
     "instructions": 650
   },
-  "catchup_busy": 817,
+  "catchup_busy": 784,
   "catchup_busy_untruncated": {
-    "fresh": 794,
-    "with_cursor": 877
+    "fresh": 760,
+    "with_cursor": 844
   },
   "core_tools_list": 1798,
   "instructions": 588,
@@ -27,12 +27,12 @@
   "typical_responses": {
     "ferry_ask_human raise": 49,
     "ferry_ask_human status": 48,
-    "ferry_catchup": 817,
+    "ferry_catchup": 784,
     "ferry_join": 812,
     "ferry_orders claim": 48,
     "ferry_orders list": 576,
-    "ferry_orders show": 140,
-    "ferry_primary status": 75,
+    "ferry_orders show": 158,
+    "ferry_primary status": 74,
     "ferry_talk post": 41,
     "ferry_talk read": 591,
     "ferry_talk read flood": 589
