@@ -52,7 +52,10 @@ try {
 
     # The published .sha256 is "<hash>  <filename>"; only the hash is needed.
     $want = ((Get-Content "$zip.sha256" -Raw) -split '\s+')[0].ToLower()
-    $got  = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+    $sha256 = [System.Security.Cryptography.SHA256]::Create()
+    $stream = [System.IO.File]::OpenRead($zip)
+    try { $got = ([BitConverter]::ToString($sha256.ComputeHash($stream))).Replace("-", "").ToLowerInvariant() }
+    finally { $stream.Dispose(); $sha256.Dispose() }
     if ($want -ne $got) {
         throw "ferryman: checksum mismatch for $asset`n  expected $want`n  got      $got`nNot installing."
     }

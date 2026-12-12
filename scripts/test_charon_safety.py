@@ -31,8 +31,14 @@ class SafetyTests(unittest.TestCase):
         self.root = Path(tmp.name)
         for name, path in {"STATE": self.root, "LEDGER": self.root / "ledger.jsonl", "HOME": self.root / "home",
                            "COMMS": self.root / "comms", "WORK": self.root / "work",
-                           "SPEND_LOG": self.root / "spent-at.json"}.items():
+                           "SPEND_LOG": self.root / "spent-at.json", "ROOT": self.root,
+                           "NOTES": self.root / "notes.json"}.items():
             self.enterContext(patch.object(charon, name, path))
+        self.notices = []
+        self.enterContext(patch.object(charon, "notify", side_effect=lambda text, **kw: self.notices.append(text)))
+        self.enterContext(patch.object(charon, "bridge", return_value=None))
+        self.enterContext(patch.object(charon, "heartbeat", return_value=None))
+        self.enterContext(patch.object(charon.subprocess, "run", side_effect=AssertionError("a test reached the real command line")))
         charon.HOME.mkdir()
         charon.COMMS.mkdir()
         charon.WORK.mkdir()
@@ -113,6 +119,7 @@ class SafetyTests(unittest.TestCase):
         calls = self.judged()
         self.assertEqual(charon.wake("test")["why"], "day limit")
         self.assertEqual(calls, [])                          # nothing went to the model
+        self.assertTrue(any("today's limit" in notice for notice in self.notices))
 
     def test_failed_paid_wakes_do_not_become_free_at_the_n8n_interval(self):
         """The next n8n look comes after the throttle window, so the failed paid call has to be

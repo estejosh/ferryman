@@ -22,7 +22,7 @@
 //! What cannot be seen from here is not counted as a failure. A repository and an engine are
 //! checked only on the machine doing the watching; for another machine they are unknown.
 
-use std::{fs, fs::OpenOptions, io::Write, path::PathBuf};
+use std::{collections::BTreeMap, fs, fs::OpenOptions, io::Write, path::PathBuf};
 
 use anyhow::Result;
 use chrono::{DateTime, Duration, Utc};
@@ -182,8 +182,12 @@ pub fn facts(
             serving_agent: workers.first().map(|p| p.agent.clone()),
             any_worker: workers.first().map(|p| p.agent.clone()),
             machine_seen: !workers.is_empty(),
-            repository: Some(here.repository),
-            engine_up: here.engine_up,
+            repository: workers.is_empty().then_some(here.repository),
+            engine_up: if workers.is_empty() {
+                here.engine_up
+            } else {
+                None
+            },
             ..Facts::default()
         });
     };
@@ -287,6 +291,7 @@ pub fn watch(
 ) -> Vec<Report> {
     let people = crate::people(route);
     let mut reports = Vec::new();
+    let mut messages: BTreeMap<String, Vec<(usize, String)>> = BTreeMap::new();
     for task in tasks {
         if !matches!(task.state(), TaskState::Open | TaskState::Offered { .. }) {
             continue;
@@ -363,20 +368,23 @@ pub fn watch(
             .map(|cause| format!("- {}. {}.", cause.reason(), capitalise(cause.fix())))
             .collect();
         let text = format!(
-            "Order {order_id} has not been claimed after {} minutes. Ferryman checked and found:\n{}\n{}",
-            age.num_minutes(),
+            "Order {order_id} has not been claimed after {}. Ferryman checked and found:\n{}\n{}",
+            waited(age),
             lines.join("\n"),
             reoffered_to.as_deref().map_or_else(
                 || "No one can do this now; it waits until the above is fixed.".to_string(),
                 |to| format!("Re-offered to {to}, which serves this project.")
             )
         );
-        let told_issuer = tell(route, identity, &task.order.issued_by, &text);
+        messages
+            .entry(task.order.issued_by.clone())
+            .or_default()
+            .push((reports.len(), text));
         reports.push(Report {
             order_id: order_id.clone(),
             causes: causes.clone(),
             reoffered_to,
-            told_issuer,
+            told_issuer: false,
             notice: notices::Notice {
                 source: "ferryman-watch".into(),
                 subject: format!("order {order_id}"),
@@ -387,8 +395,8 @@ pub fn watch(
                     notices::Level::Act
                 },
                 text: format!(
-                    "Order {order_id} unclaimed {}m: {}",
-                    age.num_minutes(),
+                    "Order {order_id} unclaimed {}: {}",
+                    waited(age),
                     causes
                         .iter()
                         .map(|c| c.reason())
@@ -399,7 +407,45 @@ pub fn watch(
             },
         });
     }
+    for (issuer, entries) in messages {
+        let text = if entries.len() == 1 {
+            entries[0].1.clone()
+        } else {
+            let mut text = format!(
+                "{} of your orders have not been claimed. Ferryman checked each:\n\n{}",
+                entries.len(),
+                entries
+                    .iter()
+                    .take(20)
+                    .map(|(_, text)| text.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n\n")
+            );
+            if entries.len() > 20 {
+                text.push_str(&format!(
+                    "\n\nAnd {} more; `ferry channel tasks` lists them.",
+                    entries.len() - 20
+                ));
+            }
+            text
+        };
+        let sent = tell(route, identity, &issuer, &text);
+        for (index, _) in entries {
+            reports[index].told_issuer = sent;
+        }
+    }
     reports
+}
+
+fn waited(age: Duration) -> String {
+    let (n, unit) = if age < Duration::hours(2) {
+        (age.num_minutes(), "minute")
+    } else if age < Duration::days(2) {
+        (age.num_hours(), "hour")
+    } else {
+        (age.num_days(), "day")
+    };
+    format!("{n} {unit}{}", if n == 1 { "" } else { "s" })
 }
 
 fn capitalise(text: &str) -> String {
@@ -624,6 +670,64 @@ mod tests {
         );
         assert_eq!(by_id("flash-1").reoffered_to, None, "hardware stays put");
         assert!(by_id("flash-1").causes.contains(&Check::NoServingAgent));
+    }
+
+    #[test]
+    fn batches_orders_per_issuer() {
+        let (_t, route, _fang, _nebra, operator) = channel();
+        for i in 0..5 {
+            issue_three_hours_ago(&route, &operator, &format!("batch-{i}"), "absent");
+        }
+        let here = Here {
+            machine: "here",
+            repository: false,
+            engine_up: None,
+        };
+        let reports = watch(
+            &route,
+            &operator,
+            &here,
+            900,
+            &list_tasks(&route).unwrap(),
+            Utc::now(),
+        );
+        assert_eq!(reports.len(), 5);
+        assert!(reports.iter().all(|r| r.told_issuer));
+        let messages = crate::list_messages(&route).unwrap();
+        assert_eq!(messages.len(), 1);
+        let text = messages[0].payload["text"].as_str().unwrap();
+        assert!(text.starts_with("5 of your orders have not been claimed"));
+        for i in 0..5 {
+            assert!(text.contains(&format!("batch-{i}")));
+        }
+    }
+
+    #[test]
+    fn queue_with_live_worker_does_not_blame_local_machine() {
+        let (_t, route, _fang, nebra, _operator) = channel();
+        let now = Utc::now();
+        receipts::refresh_presence(&route, &nebra, "elsewhere", "0.6.4", None, false, now).unwrap();
+        let here = Here {
+            machine: "here",
+            repository: false,
+            engine_up: Some(false),
+        };
+        let found = facts(&route, None, &here, now).unwrap();
+        assert_eq!(found.repository, None);
+        assert_eq!(found.engine_up, None);
+        assert!(diagnose(&found).is_empty());
+    }
+
+    #[test]
+    fn waited_uses_readable_units() {
+        for (age, expected) in [
+            (1, "1 minute"),
+            (45, "45 minutes"),
+            (300, "5 hours"),
+            (12917, "8 days"),
+        ] {
+            assert_eq!(waited(Duration::minutes(age)), expected);
+        }
     }
 
     #[test]
