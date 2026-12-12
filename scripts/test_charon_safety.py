@@ -38,7 +38,7 @@ class SafetyTests(unittest.TestCase):
         self.enterContext(patch.object(charon, "notify", side_effect=lambda text, **kw: self.notices.append(text)))
         self.enterContext(patch.object(charon, "bridge", return_value=None))
         self.enterContext(patch.object(charon, "heartbeat", return_value=None))
-        self.enterContext(patch.object(charon.subprocess, "run", side_effect=AssertionError("real subprocess forbidden")))
+        self.enterContext(patch.object(charon.subprocess, "run", side_effect=AssertionError("a test reached the real command line")))
         charon.HOME.mkdir()
         charon.COMMS.mkdir()
         charon.WORK.mkdir()
