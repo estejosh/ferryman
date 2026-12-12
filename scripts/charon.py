@@ -939,13 +939,19 @@ def short_ch(ch):
     return ch.removesuffix("-ferryman")
 
 
-def record_decision(r, answer):
+NOT_UNDERSTOOD = "don't understand"     # the tap's fourth button: decides nothing
+TAP_BUTTONS = ("approve", "reject", "send back", NOT_UNDERSTOOD)
+
+
+def record_decision(r, answer, why=""):
     """Keep Josh's answer to a tap, so the next ask like it is judged against it."""
     task = (r.get("task") or "").strip()
     title = " ".join(task.splitlines()[0].lstrip("# ").split())[:160] if task else r.get("tid", "")
     row = {"at": now().isoformat(), "project": short_ch(r.get("ch", "")), "id": r.get("tid", ""),
            "title": title, "asked_because": (r.get("note") or "")[:300], "to": r.get("to", ""),
            "answer": answer}
+    if why:
+        row["why"] = why[:300]
     STATE.mkdir(parents=True, exist_ok=True)
     with open(DECISIONS, "a") as f:
         f.write(json.dumps(row) + "\n")
@@ -983,7 +989,8 @@ def push_back(ch, tid, v, d):
     """Send a request back to its project without asking Josh, because what he decided before says
     he would refuse it. Only ever spares him a no: nothing is done on a predicted yes. Holds only
     when the decisions it names are on record and the request does not say what changed since."""
-    past = {r.get("id"): r for r in decisions(limit=10**6)}
+    # "don't understand" decided nothing, so it is never grounds for a no.
+    past = {r.get("id"): r for r in decisions(limit=10**6) if r.get("answer") != NOT_UNDERSTOOD}
     based = [past[i] for i in (v.get("based_on") or []) if i in past]
     note = (v.get("note") or "").strip()
     text = order_text(ch, tid)
@@ -1033,18 +1040,30 @@ def check_taps():
         answer = out.strip().splitlines()[-1].strip() if ok and out.strip() else ""
         if answer in ("", "pending"):
             continue
+        typed = answer not in TAP_BUTTONS and answer != "unknown"
         if answer == "unknown":
             lost.append(r)                 # the question went missing: ask it again, never drop it
         else:
-            record_decision(r, answer)
+            record_decision(r, answer, why=answer if typed else "")
         if answer == "approve":
             lines.append(route(r["ch"], r["tid"], r["to"], r["task"], f"Josh approved. {r['note']}"))
         elif answer == "send back":
             lines.append(close(r["ch"], r["tid"], "Josh sent this back: it is not ready for him yet. Do the work it "
                                                   f"still needs, then file it again with a line starting 'What changed:'. "
                                                   f"It needed him because: {r['note']}", "sent back by Josh"))
-        elif answer != "unknown":
-            lines.append(close(r["ch"], r["tid"], f"Josh said no ('{answer}'). Not done. Do not file it again unless "
+        elif answer == NOT_UNDERSTOOD:
+            lines.append(close(r["ch"], r["tid"], "Josh did not understand this request, so nothing was decided. "
+                                                  "File it again in plain words: one line on what you want from him, "
+                                                  "one on why only he can decide it, and what happens if he says yes "
+                                                  "and if he says no. Start it with 'What changed: explained in plain "
+                                                  "words.'", "not understood by Josh, asked to explain"))
+        elif typed:
+            # He wrote something rather than pressing a button: his words are the instruction.
+            lines.append(close(r["ch"], r["tid"], f"Josh answered in his own words: \"{answer[:400]}\". Nothing "
+                                                  "is approved. Do what he says, then file it again with a line "
+                                                  "starting 'What changed:'.", "sent back by Josh with a note"))
+        elif answer == "reject":
+            lines.append(close(r["ch"], r["tid"], "Josh said no. Not done. Do not file it again unless "
                                                   "something has changed, and then start it with 'What changed:'.",
                                "rejected by Josh"))
         del t[qid]

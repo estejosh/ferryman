@@ -2773,6 +2773,7 @@ impl Agent {
                     ASK_APPROVE.to_string(),
                     ASK_REJECT.to_string(),
                     "send back".to_string(),
+                    ferryman_channel::questions::NOT_UNDERSTOOD.to_string(),
                 ];
                 ferryman_channel::questions::ask(
                     &route, &identity, &id, ASK_KIND, &text, &options, None,
@@ -3165,6 +3166,17 @@ pub fn ask_state(answer: Option<&str>) -> (&'static str, Option<String>) {
                 ("approved", None)
             } else if text == ASK_REJECT {
                 ("rejected", None)
+            } else if text == ferryman_channel::questions::NOT_UNDERSTOOD {
+                // Nothing was decided: the asker owes a plainer question, not the human.
+                (
+                    "not_understood",
+                    Some(
+                        "The human did not understand this ask, so nothing is decided. Raise it \
+                         again in plain words: what you want from them, why only they can decide \
+                         it, and what happens if they approve and if they reject."
+                            .to_string(),
+                    ),
+                )
             } else {
                 ("sent_back", Some(text.to_string()))
             }

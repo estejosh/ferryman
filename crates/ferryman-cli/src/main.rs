@@ -14121,6 +14121,7 @@ fn channel(command: Channel) -> Result<()> {
                                 "approve".to_string(),
                                 "reject".to_string(),
                                 "send back".to_string(),
+                                ferryman_channel::questions::NOT_UNDERSTOOD.to_string(),
                             ],
                             order.as_deref(),
                         )?;

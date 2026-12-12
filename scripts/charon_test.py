@@ -286,6 +286,25 @@ assert charon.note_why("e1", "No public posts until the site is done.")
 assert not charon.note_why("nope", "x")
 assert next(r for r in charon.decisions() if r["id"] == "e1")["why"].startswith("No public posts")
 
+# 12 Dec (Josh: a third button, "don't understand request"): it decides nothing and asks for the
+# request in plain words; a typed answer is his instruction, not a no. Both are kept on record.
+for t_, ans in (("e4", "don't understand"), ("e5", "only after the site is live")):
+    request(t_, f"ask: [hone] post the launch thread publicly ({t_})")
+    charon.tap(CH, t_, "Crane", f"ask: [hone] post the launch thread publicly ({t_})", "public post", "")
+    ANSWERS[f"tap-{t_}"] = ans
+lines_ = charon.check_taps()
+assert "did not understand" in said("e4") and "plain words" in said("e4") and "said no" not in said("e4"), said("e4")
+assert "not understood by Josh" in " ".join(lines_), lines_
+assert "only after the site is live" in said("e5") and "Nothing is approved" in said("e5"), said("e5")
+assert "said no" not in said("e5") and "rejected" not in " ".join(lines_), lines_
+rows = {r["id"]: r for r in charon.decisions() if r["id"] in ("e4", "e5")}
+assert rows["e4"]["answer"] == "don't understand" and "why" not in rows["e4"], rows
+assert rows["e5"]["why"] == "only after the site is live", rows
+request("p0", "ask: [hone] post the launch thread publicly once more")
+out = charon.act({"id": "p0", "project": CH, "verdict": "push_back", "based_on": ["e4"], "note": "he was unsure"},
+                 {"kind": "ask", "order": "", "code": False}, [])
+assert "one tap" in out, "a 'don't understand' is never grounds for a push back: " + out
+
 # A push back spares Josh a no he already gave: only with his past answers on record, never when the
 # request says what changed, and never with nothing to go on.
 dp = {"kind": "ask", "order": "", "code": False}

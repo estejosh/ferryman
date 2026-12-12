@@ -53,7 +53,9 @@ request ends now in exactly one state. Pick one; leave is not allowed for a requ
   and it makes the same ask again less likely to get a yes, not more. Put the ids of the past
   answers you rely on in "based_on" (a list), and in the note say why he would refuse this one. Never
   push back on a request that says what changed since; never predict a yes (a yes is always his tap).
-  If you are not sure, tap.
+  If you are not sure, tap. A past answer of "don't understand" decided nothing: never base a
+  push_back on it. It means a tap like it was unclear, so write the next tap's note in plain words:
+  what Josh is asked to do, why only he can decide it, and what happens on yes and on no.
   A request whose id already ends in -r came back from the agent it was routed to: route it to the
   other agent once, never back to the same one. Charon asks Josh itself after a second send-back.
 

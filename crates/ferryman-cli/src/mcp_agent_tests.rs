@@ -2393,6 +2393,9 @@ fn only_the_exact_option_strings_approve_or_reject() {
     assert_eq!(ask_state(None).0, "pending");
     assert_eq!(ask_state(Some("approve")).0, "approved");
     assert_eq!(ask_state(Some(" reject ")).0, "rejected");
+    let (state, note) = ask_state(Some("don't understand"));
+    assert_eq!(state, "not_understood");
+    assert!(note.unwrap().contains("plain words"));
     for answer in [
         "approve only if X",
         "approved?",
