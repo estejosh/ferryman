@@ -1,0 +1,6 @@
+[advisories]
+# crypto-bigint 0.5.5 comes in through p256 0.13 (ferryman-channel signing). The patched
+# line (>=0.7.6) needs the unreleased RustCrypto 0.14 curves, so no fix exists yet.
+# Timing issue only; keys are signed locally, not exposed to a remote timing oracle.
+# Remove this when p256 0.14 is stable and ferryman-channel moves to it.
+ignore = ["RUSTSEC-2026-0387"]

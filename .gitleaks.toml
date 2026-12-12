@@ -16,3 +16,7 @@ regexes = [
   # Fake key in the answer-scrubbing test (mcp_agent_tests.rs); not a credential.
   'sk-abcdefghijklmnopqrstuvwxyz0123456789',
 ]
+
+# scripts/access-policy.toml lists secret NAMES (env var names such as
+# "NSCALE_API_KEY"), never values. The generic-api-key rule trips on those names.
+paths = ['''scripts/access-policy\.toml''']

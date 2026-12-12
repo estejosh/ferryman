@@ -1948,7 +1948,7 @@ fn mcp_budget() {
             };
             for (name, was, now) in pairs {
                 assert!(
-                    (was - now).abs() <= 24, // the machine label and ids differ by platform
+                    (was - now).abs() <= 40, // the machine label, ids and temp paths differ by platform (CI runs 33 under the Windows-made snapshot)
                     "{key}.{name} was {was}, is {now}: {hint}"
                 );
             }
