@@ -329,5 +329,26 @@ ANSWERS["left-jr2"] = "approve"
 assert any("jr2" in l and "routed" in l for l in charon.reraise())
 assert "ferryman-ferryman/jr2" not in charon.left_items()
 
+# 12 Dec: ferryvps work carries the way in, so "ssh ferryvps refused" is never read as the server being down.
+how = charon.vps_howto("hone-ferryman", "host the 4th voter node on ferryvps")
+assert "ssh ferryvps-hone" in how and "steward-ctl ask" in how and "never means the server is down" in how, how
+assert "ferryvps-ops" in charon.vps_howto("quantly-ferryman", "deploy on ferryvps"), "no deploy user: steward login"
+assert charon.vps_howto("hone-ferryman", "build the radio firmware") == ""
+tasks_seen = []
+def peek_ferry(*args, ch=None):
+    if args[:2] == ("channel", "order") and "--task-file" in args:
+        tasks_seen.append(Path(args[args.index("--task-file") + 1]).read_text())
+    return fake_ferry(*args, ch=ch)
+charon.ferry = peek_ferry
+areq("v1", "ask: [hone] host 4th Hone voter node on ferryvps", by="hone-chat")
+assert "routed to Ichabod" in charon.route(CHH, "v1", "Ichabod", "ask: [hone] host 4th Hone voter node on ferryvps", "vps work")
+assert "ssh ferryvps-hone" in tasks_seen[-1], tasks_seen[-1]
+calls.clear()
+dv = {"kind": "review", "order": "host the voter node on ferryvps", "code": False}
+charon.act({"id": "v1-r", "project": CHH, "verdict": "send_back", "note": "ferryvps refused ssh; nothing done"}, dv, [])
+rv = next(c for c in calls if c[:2] == ("channel", "review"))
+assert "ssh ferryvps-hone" in rv[rv.index("--notes") + 1], "a send-back on ferryvps carries the way in"
+charon.ferry = fake_ferry
+
 tmp.cleanup()
 print("charon_test: ok")

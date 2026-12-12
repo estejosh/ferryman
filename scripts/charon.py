@@ -524,7 +524,8 @@ def act(v, d, josh):
             return f"{tid}: accepted ({note})"
         return ask_josh(ch, tid, f"accept not filed: {note}")
     if verdict == "send_back":
-        ok, o = ferry("channel", "review", tid, "--notes", f"Charon: {note}", ch=ch)
+        howto = vps_howto(ch, f"{note} {d.get('order') or ''}").strip()
+        ok, o = ferry("channel", "review", tid, "--notes", f"Charon: {note}" + (f"\n\n{howto}" if howto else ""), ch=ch)
         if ok:
             return f"{tid}: sent back ({note})"
         return ask_josh(ch, tid, f"send-back not filed: {note}")
@@ -720,7 +721,9 @@ def route(ch, tid, to, task, note):
     if alias != "SAM" and (ch == "sem-ferryman" or SAM_RE.search(f"{task} {order_text(ch, tid)}")):
         alias = "SAM"
     ident, new = ROUTABLE[alias], f"{tid}-r"[:120]
-    f = scratch(f"{new}.md", f"{task.strip()}\n\nFrom Ferryman: {note}\nRequest: {tid} in {ch}.\n"
+    howto = vps_howto(ch, f"{task} {order_text(ch, tid) or ''}")
+    f = scratch(f"{new}.md", f"{task.strip()}\n\n{howto}"
+                             f"From Ferryman: {note}\nRequest: {tid} in {ch}.\n"
                              f"If this is outside your charter, refuse it with the reason; it comes back to Charon.\n")
     try:
         # A request from Josh's own chats (claude.ai threads) is a person's request: it goes ahead of
@@ -1168,6 +1171,28 @@ def access_task(kind, what, project, agent, pol, request):
     return (f"Do this for {project} on ferryvps as its own deploy user, over `ssh {alias}` from beastly. "
             "The key stays on beastly; nothing as root (root work is a `vps:` order).\n\n"
             f"The request:\n{request}")
+
+
+def vps_howto(ch, text):
+    """How the worker reaches ferryvps, added to every routed order that mentions it. 11 Dec: Hone's
+    4th-voter order went to Ichabod, which tried `ssh ferryvps` (root, closed by design), read the refusal
+    as the server being down, and asked for a tap nobody filed; Hone waited a day and Josh had to relay."""
+    if "ferryvps" not in (text or "").lower():
+        return ""
+    project = ch[:-9] if ch.endswith("-ferryman") else ch
+    try:
+        alias = tomllib.loads(ACCESS_POLICY.read_text(encoding="utf-8"))["ferryvps"].get(project)
+    except Exception:
+        alias = None
+    login = (f"log in as {project}'s own deploy user with `ssh {alias}`" if alias else
+             f"{project} has no deploy user there yet: use Ferryman's steward login `ssh ferryvps-ops`")
+    return ("How to reach ferryvps (from beastly): " + login + ". `ssh ferryvps` is root and refuses every key "
+            "by design: that refusal never means the server is down (check with `ssh ferryvps-ops uptime`). "
+            "Root work (systemd units, protected services such as hone-node, /etc, /opt): write the script in "
+            "that login's home and run `sudo steward-ctl ask FILE 'what Yes does, why, and what No leaves'` "
+            "there; Josh's one tap runs it, and `sudo steward-ctl requests` shows the result. "
+            "`sudo steward-ctl status` and `sudo steward-ctl logs SERVICE` need no tap. "
+            "Hand in \"needs Josh\" only with the steward request id you filed.\n\n")
 
 
 def access_pass():
