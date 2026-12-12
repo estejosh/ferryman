@@ -3205,6 +3205,9 @@ pub fn start_hold(
         // The fleet's width for the order's role, counted from the claims in the channel
         // now - which include any this worker took a moment ago in the same pass.
         .or_else(|| ferryman_channel::policy::width_hold_in(route, order))
+        // Too many hand-ins already wait for review: new work waits rather than adding to
+        // a queue nobody is getting through.
+        .or_else(|| ferryman_channel::policy::review_hold_in(route, order))
         // The project's tier in the fleet's focus: an improvement order in a background
         // project waits for the one running, and in a paused project does not start. A
         // person's own order is never held by it.
@@ -5885,8 +5888,76 @@ async fn collect_evidence(
                 });
         found.checks.push(check);
     }
+    run_gate(&mut found, workdir, id, report).await;
     evidence::judge(&mut found, &task.order.payload, answer);
     found
+}
+
+/// Run the project's gate on work that changed something, cheapest check first, and
+/// stop at the first that fails. The gate is read from the commit the work started
+/// from, so a change cannot loosen it. A failing gate check refutes the claim, so the
+/// work goes back to the project on what the checks printed, before any model reads it.
+async fn run_gate(
+    found: &mut ferryman_channel::evidence::Evidence,
+    workdir: &Path,
+    id: &str,
+    report: &dyn Progress,
+) {
+    use ferryman_channel::evidence;
+    if !found.changed() || found.checks.iter().any(|check| check.exit_code != Some(0)) {
+        return;
+    }
+    let Some(base) = found.head_before.clone() else {
+        return;
+    };
+    // A project's own gate file is the law; the default gate blames a change only for
+    // what it broke.
+    let strict = evidence::has_gate_file(workdir, &base);
+    let gate = match evidence::project_gate(workdir, &base) {
+        Ok(gate) => gate,
+        Err(error) => {
+            report.warn(&format!(
+                "  {id}: the project's gate did not run, its file is broken: {error}"
+            ));
+            return;
+        }
+    };
+    for argv in gate {
+        let command = argv.join(" ");
+        if found.checks.iter().any(|check| check.command == command) {
+            continue;
+        }
+        report.info(&format!("  {id}: gate: running `{command}`"));
+        let dir = workdir.to_path_buf();
+        let argv_copy = argv.clone();
+        let mut check =
+            tokio::task::spawn_blocking(move || evidence::run_check(&dir, &argv, CHECK_LIMIT))
+                .await
+                .unwrap_or_else(|error| evidence::CheckRun {
+                    command,
+                    error: Some(format!("{error}")),
+                    ..evidence::CheckRun::default()
+                });
+        check.gate = true;
+        let mut failed = check.exit_code != Some(0);
+        if failed && !strict {
+            report.info(&format!(
+                "  {id}: gate: `{}` failed; checking whether it failed before this change",
+                check.command
+            ));
+            let (dir, base, argv) = (workdir.to_path_buf(), base.clone(), argv_copy);
+            check.already_failing = tokio::task::spawn_blocking(move || {
+                evidence::fails_at(&dir, &base, &argv, CHECK_LIMIT)
+            })
+            .await
+            .unwrap_or(true);
+            failed = !check.already_failing;
+        }
+        found.checks.push(check);
+        if failed {
+            break;
+        }
+    }
 }
 
 /// Record in the result's evidence which files the branch actually changed, read from git

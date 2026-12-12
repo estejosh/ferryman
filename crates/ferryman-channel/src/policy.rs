@@ -482,7 +482,7 @@ pub struct Policy {
     #[serde(default, skip_serializing_if = "AdversaryMode::is_advisory")]
     pub adversary: AdversaryMode,
     /// `improve.max_waiting`: how many hand-ins may wait for review before self-improve
-    /// plans nothing new. Left out of the signed JSON when unset, so a policy signed before
+    /// plans nothing new and workers start no new order that is not the master's. Left out of the signed JSON when unset, so a policy signed before
     /// this existed still verifies; [`Policy::waiting_cap`] gives the default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_waiting: Option<usize>,
@@ -619,7 +619,8 @@ impl Default for Policy {
 pub const DEFAULT_MAX_WAITING: usize = 5;
 
 impl Policy {
-    /// The most hand-ins that may wait for review before self-improve plans nothing new.
+    /// The most hand-ins that may wait for review before self-improve plans nothing new
+    /// and workers start nothing new; see [`review_hold`].
     #[must_use]
     pub fn waiting_cap(&self) -> usize {
         self.max_waiting.unwrap_or(DEFAULT_MAX_WAITING)
@@ -2350,6 +2351,50 @@ pub fn width_hold_in(route: &ProjectRoute, order: &crate::Order) -> Option<Strin
     policy.width_for(order_role(order))?;
     let tasks = crate::list_tasks(route).ok()?;
     width_hold(route, &policy, &tasks, order)
+}
+
+/// Why a new order may not start: the project already has `cap` hand-ins or more
+/// waiting for review, and starting one more only makes the queue longer. `None` under
+/// the limit.
+#[must_use]
+pub fn review_hold(waiting: usize, cap: usize) -> Option<String> {
+    // A limit of 0 would stop every project for good; it means "hold at the first".
+    (waiting >= cap.max(1)).then(|| {
+        format!(
+            "{waiting} hand-ins already wait for review and the limit is {cap}, so new work \
+             waits until some are reviewed"
+        )
+    })
+}
+
+/// [`review_hold`] for one order in this project, counted from the channel now. The
+/// master's own orders are never held by it, and neither is a verification, which
+/// changes nothing and helps empty the queue. Rework sent back is not a new start, so it
+/// is never asked.
+#[must_use]
+pub fn review_hold_in(route: &ProjectRoute, order: &crate::Order) -> Option<String> {
+    if crate::evidence::is_verification(&order.payload) {
+        return None;
+    }
+    let master = crate::ferry::master_of(&route.communications)
+        .ok()
+        .flatten();
+    if master.as_deref() == Some(order.issued_by.as_str()) {
+        return None;
+    }
+    let (policy, _) = effective(&route.communications, &route.project_id);
+    let tasks = crate::list_tasks(route).ok()?;
+    review_hold_among(&tasks, policy.waiting_cap())
+}
+
+/// [`review_hold`] counted from `tasks`.
+#[must_use]
+pub fn review_hold_among(tasks: &[crate::Task], cap: usize) -> Option<String> {
+    let waiting = tasks
+        .iter()
+        .filter(|task| matches!(task.state(), crate::TaskState::AwaitingReview { .. }))
+        .count();
+    review_hold(waiting, cap)
 }
 
 /// One line per role as a person reads it: how hard it thinks, how many at once, and
@@ -5454,6 +5499,48 @@ mod tests {
             kills: Vec::new(),
             offers: Vec::new(),
         }
+    }
+
+    #[test]
+    fn new_work_waits_while_the_review_queue_is_full() {
+        let handed_in = |id: &str| {
+            let mut task = task(id, "build", true, Some(("wisp", 5)));
+            task.order.requires_review = true;
+            task.results.push(crate::TaskResult {
+                order_id: id.into(),
+                agent: "wisp".into(),
+                revision: 1,
+                submitted_at: Utc::now(),
+                payload: serde_json::json!({ "output": "done" }),
+                signed_by: None,
+                signature: None,
+            });
+            task
+        };
+        let mut tasks: Vec<crate::Task> = (1..=4).map(|n| handed_in(&format!("h{n}"))).collect();
+        tasks.push(task("open", "build", true, None));
+        assert_eq!(
+            review_hold_among(&tasks, 5),
+            None,
+            "four waiting, room for one"
+        );
+        tasks.push(handed_in("h5"));
+        let hold = review_hold_among(&tasks, 5).expect("five waiting is the limit");
+        assert!(
+            hold.contains("5 hand-ins already wait for review"),
+            "{hold}"
+        );
+        assert_eq!(
+            review_hold_among(&tasks, 6),
+            None,
+            "a project may set its own limit"
+        );
+        assert_eq!(
+            review_hold(0, 0),
+            None,
+            "a limit of 0 never stops an empty queue"
+        );
+        assert!(review_hold(1, 0).is_some());
     }
 
     #[test]

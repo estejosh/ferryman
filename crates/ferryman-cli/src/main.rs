@@ -1840,6 +1840,23 @@ enum Channel {
         #[command(subcommand)]
         action: WorktreeAction,
     },
+    /// Sort the project's unfinished orders into what can close (superseded copies, old
+    /// work, stale self-improvement) and what is left for a person. Reading changes
+    /// nothing; `--close` kills only the ids in the file that are still closable.
+    Triage {
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        /// Who signs the closes. Defaults to this machine's name.
+        #[arg(long, visible_alias = "as", value_parser = agent_name)]
+        agent: Option<String>,
+        /// Print JSON instead of lines.
+        #[arg(long)]
+        json: bool,
+        /// A file of order ids, one per line, from a list the master has seen and said
+        /// yes to. Each one still in a closing bucket is killed with its reason.
+        #[arg(long)]
+        close: Option<PathBuf>,
+    },
     /// Pause, steer or kill a running task from outside the loop.
     Interrupt {
         #[arg(long)]
@@ -13293,6 +13310,69 @@ fn channel(command: Channel) -> Result<()> {
             }
         }
 
+        Channel::Triage {
+            workspace,
+            agent,
+            json,
+            close,
+        } => {
+            let route = here(workspace)?;
+            let tasks = ferryman_channel::list_tasks(&route)?;
+            let items = ferryman_channel::triage::triage(&tasks, chrono::Utc::now());
+            let Some(file) = close else {
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&items)?);
+                } else {
+                    for item in &items {
+                        println!(
+                            "{:<18} {:>3}d {:<16} {} | {}",
+                            format!("{:?}", item.bucket),
+                            item.age_days,
+                            item.state,
+                            item.id,
+                            item.reason
+                        );
+                    }
+                }
+                return Ok(());
+            };
+            let approved: Vec<String> = std::fs::read_to_string(&file)?
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty() && !line.starts_with('#'))
+                .map(str::to_string)
+                .collect();
+            let issuer = ferryman_ops::identity::resolve(agent, &route.attachment)?;
+            let identity = signing_identity(&route, &issuer)?;
+            let closing = ferryman_channel::triage::closable(&items, &approved);
+            for item in &closing {
+                let mut interrupt = ferryman_channel::interrupt::Interrupt {
+                    order_id: item.id.clone(),
+                    action: ferryman_channel::interrupt::InterruptAction::Kill,
+                    note: format!("Closed in the master's triage: {}", item.reason),
+                    issued_by: issuer.clone(),
+                    created_at: chrono::Utc::now(),
+                    signed_by: None,
+                    signature: None,
+                };
+                identity.sign_interrupt(&mut interrupt);
+                ferryman_channel::interrupt::write_interrupt(&route, &interrupt)?;
+                ferryman_channel::ledger::append_ledger_entry(
+                    &route,
+                    &identity,
+                    "interrupt",
+                    &issuer,
+                    &format!("kill interrupt on {} (triage)", item.id),
+                    Some(&item.id),
+                )?;
+                println!("closed {} ({})", item.id, item.reason);
+            }
+            println!(
+                "{} closed; {} listed ids were left alone because they moved on or were never closable",
+                closing.len(),
+                approved.len() - closing.len()
+            );
+        }
         Channel::Interrupt {
             workspace,
             agent,
@@ -14121,6 +14201,7 @@ fn channel(command: Channel) -> Result<()> {
                                 "approve".to_string(),
                                 "reject".to_string(),
                                 "send back".to_string(),
+                                ferryman_channel::questions::NOT_UNDERSTOOD.to_string(),
                             ],
                             order.as_deref(),
                         )?;

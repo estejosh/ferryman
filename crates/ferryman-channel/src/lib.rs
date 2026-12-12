@@ -92,6 +92,7 @@ pub mod tamper;
 pub mod tombstone;
 pub mod trajectory;
 pub mod transports;
+pub mod triage;
 pub mod ttl;
 pub mod work;
 pub mod worktree;

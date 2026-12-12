@@ -55,6 +55,7 @@ HOME = ROOT / "fleet" / "charon"              # stop flag, limit overrides: visi
 STATE = Path.home() / ".local" / "state" / "charon"
 LEDGER = STATE / "ledger.jsonl"
 NOTES = STATE / "notes.json"                   # which one-time notices went out
+DECISIONS = STATE / "decisions.jsonl"          # every tap Josh answered, and why when he said
 PORT = int(os.environ.get("CHARON_PORT", "9471"))
 SPEND_LOG = STATE / "spent-at.json"             # when each wake's spend was recorded: the retry limit
 BIN = Path.home() / ".local" / "bin"
@@ -473,7 +474,10 @@ def decide(dossiers, budget, model="sonnet", general=False):
     run_dir = STATE / "run"
     run_dir.mkdir(parents=True, exist_ok=True)           # empty: no project files load
     knowledge = _read(ROOT / "KNOWLEDGE.md", 24000) if any(d["kind"] == "ask" for d in dossiers) else ""
+    past = decisions() if any(d["kind"] in REQUESTS for d in dossiers) else []
     prompt = ("Knowledge (for ask: items):\n" + knowledge + "\n\n" if knowledge else "") + \
+             ("Josh's past answers to taps, newest last:\n" + json.dumps(past, ensure_ascii=False, indent=1)
+              + "\n\n" if past else "") + \
              "Agents you may route to:\n" + json.dumps(roster(), indent=1) + "\n\n" + \
              "Items:\n" + json.dumps(dossiers, ensure_ascii=False, indent=1)
     try:
@@ -514,6 +518,8 @@ def act(v, d, josh):
             return close(ch, tid, f"Rejected by Ferryman: {note}" + (f" To fix: {fix}" if fix else ""), "rejected")
         if verdict == "tap":
             return tap(ch, tid, v.get("to"), v.get("task") or order_text(ch, tid), note, v.get("recommendation") or "")
+        if verdict == "push_back":
+            return push_back(ch, tid, v, d)
         # Reaches here with no usable verdict, or with a reject on who may do a routine request
         # ("only Ash", "Cerberus only"), which is not a reason: route it.
         return leave_request(ch, tid, d, note)
@@ -708,9 +714,34 @@ def tell_requester(ch, tid):
           f"Done: {plain(order_text(ch, orig))} (your request {orig}). {said[:900]}", ch=ch)
 
 
-def route(ch, tid, to, task, note):
+def hops(tid):
+    """How many times a request was already routed: each route adds `-r` to the id."""
+    n = 0
+    while tid.endswith("-r"):
+        tid, n = tid[:-2], n + 1
+    return n
+
+
+def other(alias):
+    """The other of Josh's two agents. SAM's work never goes to them, so SAM has no other."""
+    return {"Crane": "Ichabod", "Ichabod": "Crane"}.get(alias, alias)
+
+
+def route(ch, tid, to, task, note, approved=False):
     """Accepted and queued: re-issue the request as an order to an agent with a queue, then close
-    the request with the new order's id and its place in that agent's line."""
+    the request with the new order's id and its place in that agent's line.
+
+    Josh, 12 Dec: the orchestrator takes his answer back to the project "to be worked on
+    diligently, not just passing the buck". A request is routed at most twice: once, and once more
+    to the other agent if the first sent it back. A third route never happens (natv-orch-1204 was
+    routed five times between agents that each refused it); it becomes one question for Josh with
+    both refusals as context. Tier 2 or 3 work is never routed to an agent before Josh approves it:
+    `approved` is set only by check_taps, from his press of approve on that request's tap. Words in a
+    note never count, since a model writes most notes and could write "Josh approved"."""
+    if any(w in (task or "").lower() for w in TIER_WORDS) and not approved:
+        return tap(ch, tid, home(task), task, f"only you can decide this. {note}", "")
+    if hops(tid) >= 2:
+        return tap(ch, tid, home(task), task, f"Crane and Ichabod both sent it back. {note}", "")
     alias = next((a for a in ROUTABLE if a.lower() == str(to or "").lower()
                   or ROUTABLE[a] == to), None)
     if not alias:                                     # Cerberus and other no-queue names: never a dead end
@@ -718,6 +749,8 @@ def route(ch, tid, to, task, note):
     dup = same_request(ch, tid)
     if dup:
         return dup
+    if hops(tid) == 1 and ROUTABLE[alias] == order_json(ch, tid).get("assigned_to"):
+        alias = other(alias)                          # it came back from this agent: try the other once
     if alias != "SAM" and (ch == "sem-ferryman" or SAM_RE.search(f"{task} {order_text(ch, tid)}")):
         alias = "SAM"
     ident, new = ROUTABLE[alias], f"{tid}-r"[:120]
@@ -1066,6 +1099,77 @@ def reraise():
     return lines
 
 
+# ---------------------------------------------------------------- what Josh decided before
+
+def short_ch(ch):
+    return ch.removesuffix("-ferryman")
+
+
+NOT_UNDERSTOOD = "don't understand"     # the tap's fourth button: decides nothing
+TAP_BUTTONS = ("approve", "reject", "send back", NOT_UNDERSTOOD)
+
+
+def record_decision(r, answer, why=""):
+    """Keep Josh's answer to a tap, so the next ask like it is judged against it."""
+    task = (r.get("task") or "").strip()
+    title = " ".join(task.splitlines()[0].lstrip("# ").split())[:160] if task else r.get("tid", "")
+    row = {"at": now().isoformat(), "project": short_ch(r.get("ch", "")), "id": r.get("tid", ""),
+           "title": title, "asked_because": (r.get("note") or "")[:300], "to": r.get("to", ""),
+           "answer": answer}
+    if why:
+        row["why"] = why[:300]
+    STATE.mkdir(parents=True, exist_ok=True)
+    with open(DECISIONS, "a") as f:
+        f.write(json.dumps(row) + "\n")
+
+
+def decisions(limit=80):
+    """Josh's past answers, newest last, each with his reason when one was recorded."""
+    try:
+        rows = [json.loads(line) for line in DECISIONS.read_text().splitlines() if line.strip()]
+    except (OSError, ValueError):
+        return []
+    out, why = [], {}
+    for r in rows:
+        if "why" in r and "answer" not in r:
+            why[r.get("id")] = r["why"]
+        else:
+            out.append(r)
+    for r in out:
+        if r.get("id") in why:
+            r["why"] = why[r["id"]]
+    return out[-limit:]
+
+
+def note_why(tid, text):
+    """`charon.py why <request id> --text-file f`: Josh's own reason for his answer, in his words,
+    as the orchestrator heard it. Attached to that decision; it changes no answer."""
+    if not any(r.get("id") == tid for r in decisions(limit=10**6)):
+        return False
+    with open(DECISIONS, "a") as f:
+        f.write(json.dumps({"id": tid, "why": text.strip()[:600], "at": now().isoformat()}) + "\n")
+    return True
+
+
+def push_back(ch, tid, v, d):
+    """Send a request back to its project without asking Josh, because what he decided before says
+    he would refuse it. Only ever spares him a no: nothing is done on a predicted yes. Holds only
+    when the decisions it names are on record and the request does not say what changed since."""
+    # "don't understand" decided nothing, so it is never grounds for a no.
+    past = {r.get("id"): r for r in decisions(limit=10**6) if r.get("answer") != NOT_UNDERSTOOD}
+    based = [past[i] for i in (v.get("based_on") or []) if i in past]
+    note = (v.get("note") or "").strip()
+    text = order_text(ch, tid)
+    if not based or not note or "what changed" in text.lower():
+        return tap(ch, tid, v.get("to"), v.get("task") or text, note or "Ferryman could not predict Josh's answer.",
+                   v.get("recommendation") or "")
+    cited = "; ".join(f"on {r['at'][:10]} he answered '{r['answer']}' to \"{r['title'][:80]}\""
+                      + (f" ({r['why'][:120]})" if r.get("why") else "") for r in based[:3])
+    return close(ch, tid, f"Not put to Josh: Ferryman expects him to say no. {note} Before: {cited}. "
+                          f"If this one is different, file it again with a line starting 'What changed:' "
+                          f"and it goes to him.", "pushed back without asking Josh")
+
+
 def taps():
     try:
         return json.loads((STATE / "taps.json").read_text())
@@ -1098,20 +1202,42 @@ def tap(ch, tid, to, task, note, recommendation):
 
 def check_taps():
     """Carry each answered tap on: approve routes the request, reject or send back closes it."""
-    t, lines = taps(), []
+    t, lines, lost = taps(), [], []
     for qid, r in list(t.items()):
         ok, out = ferry("channel", "head", "tap", "--id", qid, ch=r["ch"])
         answer = out.strip().splitlines()[-1].strip() if ok and out.strip() else ""
         if answer in ("", "pending"):
             continue
-        if answer == "approve":
-            lines.append(route(r["ch"], r["tid"], r["to"], r["task"], f"Josh approved. {r['note']}"))
-        elif answer == "unknown":
-            lines.append(close(r["ch"], r["tid"], "The approval question for this request was lost; file it again.", "rejected"))
+        typed = answer not in TAP_BUTTONS and answer != "unknown"
+        if answer == "unknown":
+            lost.append(r)                 # the question went missing: ask it again, never drop it
         else:
-            lines.append(close(r["ch"], r["tid"], f"Josh answered '{answer}' on the tap: not done. File it again with what he asked for.", "rejected by Josh"))
+            record_decision(r, answer, why=answer if typed else "")
+        if answer == "approve":
+            lines.append(route(r["ch"], r["tid"], r["to"], r["task"], f"Josh approved. {r['note']}", approved=True))
+        elif answer == "send back":
+            lines.append(close(r["ch"], r["tid"], "Josh sent this back: it is not ready for him yet. Do the work it "
+                                                  f"still needs, then file it again with a line starting 'What changed:'. "
+                                                  f"It needed him because: {r['note']}", "sent back by Josh"))
+        elif answer == NOT_UNDERSTOOD:
+            lines.append(close(r["ch"], r["tid"], "Josh did not understand this request, so nothing was decided. "
+                                                  "File it again in plain words: one line on what you want from him, "
+                                                  "one on why only he can decide it, and what happens if he says yes "
+                                                  "and if he says no. Start it with 'What changed: explained in plain "
+                                                  "words.'", "not understood by Josh, asked to explain"))
+        elif typed:
+            # He wrote something rather than pressing a button: his words are the instruction.
+            lines.append(close(r["ch"], r["tid"], f"Josh answered in his own words: \"{answer[:400]}\". Nothing "
+                                                  "is approved. Do what he says, then file it again with a line "
+                                                  "starting 'What changed:'.", "sent back by Josh with a note"))
+        elif answer == "reject":
+            lines.append(close(r["ch"], r["tid"], "Josh said no. Not done. Do not file it again unless "
+                                                  "something has changed, and then start it with 'What changed:'.",
+                               "rejected by Josh"))
         del t[qid]
     (STATE / "taps.json").write_text(json.dumps(t))
+    for r in lost:
+        lines.append(tap(r["ch"], r["tid"], r["to"], r["task"], r["note"], ""))
     return lines
 
 
@@ -1124,6 +1250,164 @@ def ended(ch, tid):
         return True
     return (any(n.startswith(("result", "review", "kill", "cancel", "retire", "superseded")) for n in names)
             or held(names) or f"tap-{tid}"[:120] in taps())
+
+
+# ---------------------------------------------------------------- the daily health line
+
+HEALTH_HOUR_UTC = 14            # 8 in the morning in El Salvador
+REVIEW_CAP = 5                  # policy::DEFAULT_MAX_WAITING: a project's limit when its policy sets none
+LEAD_QUIET_MIN = 30             # marvin::HOLDING_GOES_QUIET_AFTER_MINUTES: when a successor takes the lead
+
+
+def review_cap(ch):
+    """The project's own limit on hand-ins waiting for review (`improve.max_waiting` in its engine
+    policy), the one its workers hold new work at; the default when it sets none. Read for the
+    health line only, so the policy's signature is not checked here."""
+    try:
+        cap = json.loads((COMMS / ch / "ENGINE_POLICY").read_text())["policy"]["max_waiting"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return REVIEW_CAP
+    return cap if isinstance(cap, int) and cap > 0 else REVIEW_CAP
+GONE = ("kill", "cancel", "retire", "superseded")
+
+
+def lead_quiet_min(ch, t):
+    """Minutes since anyone touched the project's lead, or None when nobody ever held it."""
+    best = None
+    folder = COMMS / ch / "marvin"
+    for f in folder.glob("holding.*.json") if folder.is_dir() else []:
+        try:
+            touched = dt.datetime.fromisoformat(json.loads(f.read_text())["touched_at"])
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+        best = touched if best is None or touched > best else best
+    return None if best is None else (t - best).total_seconds() / 60
+
+
+NOTICE_KINDS = ("merge",)       # a notice tells Josh something; it asks him nothing
+
+
+def _when(text, key):
+    try:
+        v = json.loads(text).get(key)
+        w = dt.datetime.fromisoformat(v.replace("Z", "+00:00")) if isinstance(v, str) else None
+    except (ValueError, AttributeError):
+        return None
+    return w if w is None or w.tzinfo else w.replace(tzinfo=dt.timezone.utc)
+
+
+def needed_josh(t, days=1):
+    """How many times the fleet needed Josh in the `days` before `t`: questions put to him (taps
+    included) and hand-ins that went to review. The number his week should see drop."""
+    since = t - dt.timedelta(days=days)
+    asked = handed = 0
+    for ch in os.listdir(COMMS) if COMMS.is_dir() else []:
+        for f in (COMMS / ch / "questions").glob("*.json") if (COMMS / ch / "questions").is_dir() else []:
+            try:
+                text = f.read_text()
+            except OSError:
+                continue
+            w = _when(text, "asked_at")
+            if w and since <= w < t and json.loads(text).get("kind") not in NOTICE_KINDS:
+                asked += 1
+        td = COMMS / ch / "tasks"
+        for f in td.glob("*/result.*.json") if td.is_dir() else []:
+            try:
+                w = _when(f.read_text(), "submitted_at")
+            except OSError:
+                continue
+            if w and since <= w < t:
+                handed += 1
+    return {"asked": asked, "handed_in": handed, "total": asked + handed}
+
+
+def needed_trend(t, today):
+    """Keep one count a day, and say how it moves: the measure of whether Ferryman got better."""
+    path = STATE / "needed.json"
+    try:
+        days = json.loads(path.read_text())
+    except (OSError, ValueError):
+        days = {}
+    days[f"{t:%Y-%m-%d}"] = today["total"]
+    days = dict(sorted(days.items())[-60:])
+    STATE.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(days))
+    past = [v for k, v in days.items() if k < f"{t:%Y-%m-%d}"]
+    line = f"The fleet needed you {today['total']} times in the last day ({today['asked']} questions, " \
+           f"{today['handed_in']} hand-ins to review)"
+    if past:
+        week = past[-7:]
+        line += f", against {past[-1]} the day before and a {len(week)}-day average of {sum(week) / len(week):.0f}"
+    return line + "."
+
+
+def health(t=None):
+    """What Ferryman would want fixed before Josh notices, read from disk with no model: projects
+    over the review limit, projects with work and no live lead, requests open over a day, Charon's
+    own failed wakes, and the taps waiting on him. Returns the facts and one line for him."""
+    t = t or now()
+    over, open_work = {}, set()
+    for ch in sorted(os.listdir(COMMS)) if COMMS.is_dir() else []:
+        td = COMMS / ch / "tasks"
+        if not td.is_dir():
+            continue
+        waiting_review = 0
+        for tid in os.listdir(td):
+            try:
+                names = os.listdir(td / tid)
+            except OSError:
+                continue
+            if any(n.startswith(GONE) for n in names):
+                continue
+            reviewed = any(n.startswith("review") for n in names) and not resubmitted(names)
+            if not reviewed:
+                open_work.add(ch)
+            if any(n.startswith("result") for n in names) and not reviewed:
+                waiting_review += 1
+        if waiting_review >= review_cap(ch):         # the worker holds new work at the limit itself
+            over[short_ch(ch)] = (waiting_review, review_cap(ch))
+    leaderless = sorted(short_ch(ch) for ch in open_work
+                        if (q := lead_quiet_min(ch, t)) is None or int(q) >= LEAD_QUIET_MIN)
+    old = [f"{short_ch(ch)}/{tid}" for kind, ch, tid, _, _ in waiting()
+           if kind in REQUESTS and not ended(ch, tid)
+           and (t - order_created(ch, tid)).total_seconds() > 86400]
+    failed = sum(1 for r in ledger() if r.get("error") and r.get("ts", "") >= (t - dt.timedelta(days=1)).isoformat())
+    pending = taps()
+    facts = {"at": t.isoformat(), "over_review_limit": over, "no_live_lead": leaderless,
+             "requests_over_a_day": old, "failed_wakes_24h": failed, "taps_waiting": len(pending)}
+    parts = []
+    if over:
+        parts.append("at their review limit, so starting no new work: "
+                     + ", ".join(f"{p} ({n} waiting, limit {cap})" for p, (n, cap) in over.items()))
+    if leaderless:
+        parts.append("work with no live lead: " + ", ".join(leaderless[:6]))
+    if old:
+        parts.append(f"{len(old)} requests open over a day")
+    if failed:
+        parts.append(f"Charon failed {failed} wakes in the last day")
+    asks = f" {len(pending)} questions wait on you." if pending else ""
+    facts["line"] = ("Ferryman health: " + "; ".join(parts) + "." + asks) if parts \
+        else "Ferryman health: all clear." + asks
+    facts["needed_josh"] = needed_josh(t)
+    return facts
+
+
+def daily_health():
+    """Send the health line once a day, from the 5-minute watchdog, after 8 in the morning."""
+    t = now()
+    if t.hour < HEALTH_HOUR_UTC:
+        return []
+    key = f"health-{t:%Y-%m-%d}"
+    n = notes()
+    if n.get(key):
+        return []
+    facts = health(t)
+    facts["line"] += " " + needed_trend(t, facts["needed_josh"])
+    (STATE / "health.json").write_text(json.dumps(facts))
+    trouble = not facts["line"].startswith("Ferryman health: all clear.")
+    once(key, text=facts["line"], level="act" if trouble else "info",
+         state="waiting" if trouble else "done", subject="health")
+    return [facts["line"]]
 
 
 # ---------------------------------------------------------------- shared access (Josh, 11 Dec)
@@ -1237,7 +1521,7 @@ def deadlines():
     if (HOME / "stop").exists():
         return {"ran": False, "why": "stopped"}
     with exclusive():
-        lines = access_pass() + check_taps() + reraise() + stuck_routed() + decide_asks()
+        lines = access_pass() + check_taps() + reraise() + stuck_routed() + decide_asks() + daily_health()
         steps_path = STATE / "deadlines.json"
         try:
             steps = json.loads(steps_path.read_text())
@@ -1262,6 +1546,10 @@ def deadlines():
             text = order_text(ch, tid) or title
             # ponytail: keyword split; grouchly's own hardware and services go to Crane, the rest is head work.
             to = "Crane" if any(w in title.lower() for w in GROUCHLY_WORDS) else "Ichabod"
+            if josh_only(text):                       # never routed to a worker to refuse (12 Dec)
+                lines.append(tap(ch, tid, to, text, f"no decision within {3 * DEADLINE_MIN} minutes, "
+                                 "and only you can decide it", ""))
+                continue
             lines.append(route(ch, tid, to, text,
                                f"no decision within {3 * DEADLINE_MIN} minutes, so it goes to {to} without a model; "
                                f"{to} does it or refuses it with the reason. If it is tier 2 or 3 (hardware, root on devices, "
@@ -1284,6 +1572,81 @@ def deadlines():
         if lines:
             log("deadlines: " + " | ".join(lines))
         return {"ran": True, "done": lines}
+
+
+def chains(apply=False):
+    """Bounce chains left from before 12 Dec (natv-orch-1204-r-r-r-r-r): one request routed again and
+    again between agents that each sent it back. For every request with a copy routed twice or more,
+    the newest open copy stays and the older open copies close as superseded by it; when that copy is
+    work only Josh may decide, it becomes one question for him instead of another route. Prints the plan
+    only, unless `apply` (`charon.py chains --close`)."""
+    plan = []
+    for ch in sorted(os.listdir(COMMS)):
+        td = COMMS / ch / "tasks"
+        if not td.is_dir():
+            continue
+        groups = {}
+        for tid in os.listdir(td):
+            if hops(tid):
+                groups.setdefault(tid[:len(tid) - 2 * hops(tid)], []).append(tid)
+        for base, links in sorted(groups.items()):
+            if max(map(hops, links)) < 2:
+                continue
+            live = sorted((t for t in links + [base] if (td / t).is_dir() and not ended(ch, t)), key=hops)
+            if not live:
+                continue
+            keep, extra = live[-1], live[:-1]
+            text = order_text(ch, keep)
+            ask = josh_only(text) and f"tap-{keep}"[:120] not in taps()
+            plan.append({"project": ch, "request": base, "keep": keep, "close": extra, "ask_josh": ask})
+            if not apply:
+                continue
+            for t in extra:
+                close(ch, t, f"Superseded by {keep}: one copy of this request stays open.", f"superseded by {keep}")
+            if ask:
+                tap(ch, keep, home(text), text, "this went back and forth between agents that each "
+                    "sent it back; only you can decide it", "")
+    return plan
+
+
+def triage(apply=False):
+    """One pass over every project's unfinished orders (`ferry channel triage`): what can close and
+    what is left for Josh. Writes the list to triage/ in Charon's state and closes nothing. With
+    `apply` (`charon.py triage --close`, only after Josh has seen that list and said yes), each project
+    closes the ids in its own list that are still closable; anything that moved on since stays open."""
+    out_dir = STATE / "triage"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    summary = []
+    for ch in sorted(os.listdir(COMMS)) if COMMS.is_dir() else []:
+        if not (COMMS / ch / "tasks").is_dir():
+            continue
+        proj = short_ch(ch)
+        ws = ROOT / "repos" / proj
+        ws_args = ["--workspace", str(ws)] if ws.is_dir() else []
+        ids = out_dir / f"{proj}.ids"
+        if apply:
+            if ids.exists():
+                p = subprocess.run(["ferry", "channel", "triage", "--close", str(ids), "--agent", "charon", *ws_args],
+                                   cwd=REPO, env=ENV, capture_output=True, text=True, timeout=600, check=False)
+                summary.append({"project": proj, "closed": (p.stdout + p.stderr).strip().splitlines()[-1:]})
+            continue
+        p = subprocess.run(["ferry", "channel", "triage", "--json", *ws_args], cwd=REPO, env=ENV,
+                           capture_output=True, text=True, timeout=300, check=False)
+        try:
+            items = json.loads(p.stdout)
+        except ValueError:
+            summary.append({"project": proj, "error": (p.stderr or p.stdout).strip()[-200:]})
+            continue
+        (out_dir / f"{proj}.json").write_text(json.dumps(items, indent=1))
+        closing = [i["id"] for i in items if i["bucket"] in ("superseded", "stale_improvement", "old")]
+        ids.write_text("".join(f"{i}\n" for i in closing))
+        counts = {}
+        for i in items:
+            counts[i["bucket"]] = counts.get(i["bucket"], 0) + 1
+        summary.append({"project": proj, "open": len(items), **counts})
+    if not apply:
+        (out_dir / "summary.json").write_text(json.dumps(summary, indent=1))
+    return summary
 
 
 def wake(reason="n8n"):
@@ -1584,6 +1947,20 @@ if __name__ == "__main__":
                 ids.append(rest[0])
                 rest = rest[1:]
         sys.exit(judge_command(ids, budget))
+    elif args[:1] == ["chains"]:
+        with exclusive():
+            print(json.dumps(chains(apply="--close" in args), indent=2))
+    elif args[:1] == ["triage"]:
+        with exclusive():
+            print(json.dumps(triage(apply="--close" in args), indent=1))
+    elif args[:1] == ["why"] and len(args) == 4 and args[2] == "--text-file":
+        ok = note_why(args[1], Path(args[3]).read_text(encoding="utf-8"))
+        print("noted" if ok else f"no decision on record for {args[1]}")
+        sys.exit(0 if ok else 1)
+    elif args[:1] == ["health"]:
+        print(json.dumps(health(), indent=1))
+    elif args[:1] == ["decisions"]:
+        print(json.dumps(decisions(), indent=1))
     elif args[:1] == ["deadlines"]:
         print(json.dumps(deadlines(), indent=2))
     elif args[:1] == ["wake"]:

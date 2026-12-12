@@ -16,6 +16,7 @@ import charon  # noqa: E402
 charon.STATE = Path(tmp.name) / "state"
 charon.LEDGER = charon.STATE / "ledger.jsonl"
 charon.NOTES = charon.STATE / "notes.json"
+charon.DECISIONS = charon.STATE / "decisions.jsonl"
 CH = "ferryman-ferryman"
 TASKS = charon.COMMS / CH / "tasks"
 calls = []
@@ -351,4 +352,173 @@ assert "ssh ferryvps-hone" in rv[rv.index("--notes") + 1], "a send-back on ferry
 charon.ferry = fake_ferry
 
 tmp.cleanup()
+# 12 Dec: a request is routed at most twice, the second time to the other agent; a third route is one
+# question for Josh. Tier 2 or 3 work is never routed to an agent before he approves it.
+request("b1-r", "ask: [natv] pick the move date")
+o = json.loads((TASKS / "b1-r" / "order.json").read_text()); o["assigned_to"] = "ichabod-beastly-swarm"
+(TASKS / "b1-r" / "order.json").write_text(json.dumps(o))
+out = charon.route(CH, "b1-r", "Ichabod", "ask: [natv] pick the move date", "sent back")
+assert "routed to Crane (b1-r-r" in out, "the second route goes to the other agent: " + out
+request("b2-r-r", "ask: [natv] pick the move date")
+out = charon.route(CH, "b2-r-r", "Ichabod", "ask: [natv] pick the move date", "sent back again")
+assert "one tap" in out and not any(c[:2] == ("channel", "order") and "b2-r-r-r" in c for c in calls), out
+request("b3", "ask: [hone] spend $40 on a domain")
+out = charon.route(CH, "b3", "Crane", "ask: [hone] spend $40 on a domain", "model said route")
+assert "one tap" in out, "tier 2 work is asked, not routed: " + out
+request("b4", "ask: [hone] spend $40 on a domain")
+out = charon.route(CH, "b4", "Crane", "ask: [hone] spend $40 on a domain", "Josh approved this already.")
+assert "one tap" in out, "words in a note never stand in for Josh's press: " + out
+ANSWERS["tap-b3"] = "approve"
+lines_ = charon.check_taps()
+assert any("routed to Ichabod (b3-r" in line for line in lines_), lines_
+
+# Josh's answers are kept, so the next ask like one he refused is judged against it.
+assert [r["answer"] for r in charon.decisions() if r["id"] == "b3"] == ["approve"], charon.decisions()
+
+
+def said(tid):
+    sub = [c for c in calls if c[:3] == ("channel", "submit", tid)]
+    return sub[-1][sub[-1].index("--result") + 1] if sub else ""
+
+
+for t_, ans in (("e1", "reject"), ("e2", "send back"), ("e3", "unknown")):
+    request(t_, f"ask: [hone] post the launch thread publicly ({t_})")
+    charon.tap(CH, t_, "Crane", f"ask: [hone] post the launch thread publicly ({t_})", "public post", "")
+    ANSWERS[f"tap-{t_}"] = ans
+lines_ = charon.check_taps()
+assert "Josh said no" in said("e1") and "file it again" not in said("e1").split(".")[0], said("e1")
+assert "What changed:" in said("e2") and "sent back by Josh" in " ".join(lines_), lines_
+assert "tap-e3" in charon.taps() and not said("e3"), "a lost question is asked again, never dropped"
+assert {r["id"]: r["answer"] for r in charon.decisions() if r["id"] in ("e1", "e2", "e3")} == \
+    {"e1": "reject", "e2": "send back"}
+del ANSWERS["tap-e3"]
+assert charon.note_why("e1", "No public posts until the site is done.")
+assert not charon.note_why("nope", "x")
+assert next(r for r in charon.decisions() if r["id"] == "e1")["why"].startswith("No public posts")
+
+# 12 Dec (Josh: a third button, "don't understand request"): it decides nothing and asks for the
+# request in plain words; a typed answer is his instruction, not a no. Both are kept on record.
+for t_, ans in (("e4", "don't understand"), ("e5", "only after the site is live")):
+    request(t_, f"ask: [hone] post the launch thread publicly ({t_})")
+    charon.tap(CH, t_, "Crane", f"ask: [hone] post the launch thread publicly ({t_})", "public post", "")
+    ANSWERS[f"tap-{t_}"] = ans
+lines_ = charon.check_taps()
+assert "did not understand" in said("e4") and "plain words" in said("e4") and "said no" not in said("e4"), said("e4")
+assert "not understood by Josh" in " ".join(lines_), lines_
+assert "only after the site is live" in said("e5") and "Nothing is approved" in said("e5"), said("e5")
+assert "said no" not in said("e5") and "rejected" not in " ".join(lines_), lines_
+rows = {r["id"]: r for r in charon.decisions() if r["id"] in ("e4", "e5")}
+assert rows["e4"]["answer"] == "don't understand" and "why" not in rows["e4"], rows
+assert rows["e5"]["why"] == "only after the site is live", rows
+request("p0", "ask: [hone] post the launch thread publicly once more")
+out = charon.act({"id": "p0", "project": CH, "verdict": "push_back", "based_on": ["e4"], "note": "he was unsure"},
+                 {"kind": "ask", "order": "", "code": False}, [])
+assert "one tap" in out, "a 'don't understand' is never grounds for a push back: " + out
+
+# A push back spares Josh a no he already gave: only with his past answers on record, never when the
+# request says what changed, and never with nothing to go on.
+dp = {"kind": "ask", "order": "", "code": False}
+request("p1", "ask: [hone] post the launch thread publicly again")
+out = charon.act({"id": "p1", "project": CH, "verdict": "push_back", "based_on": ["e1"],
+                  "note": "He refused a public launch post until the site is done."}, dp, [])
+assert out.endswith("pushed back without asking Josh") and "tap-p1" not in charon.taps(), out
+assert "No public posts until" in said("p1") and "What changed:" in said("p1"), said("p1")
+request("p2", "ask: [hone] post the launch thread publicly. What changed: the site is live.")
+out = charon.act({"id": "p2", "project": CH, "verdict": "push_back", "based_on": ["e1"], "note": "same as before"}, dp, [])
+assert "one tap" in out, out
+request("p3", "ask: [hone] buy a second domain")
+out = charon.act({"id": "p3", "project": CH, "verdict": "push_back", "based_on": ["made-up"], "note": "guess"}, dp, [])
+assert "one tap" in out, "no record to stand on: Josh is asked: " + out
+
+# A deadline that runs out on work only Josh may decide asks him; it is not routed for a worker to refuse.
+request("d1", "ask: [natv] publish the trailer")
+charon.STATE.mkdir(parents=True, exist_ok=True)
+(charon.STATE / "deadlines.json").write_text(json.dumps(
+    {"_start": (charon.now() - charon.dt.timedelta(minutes=46)).isoformat()}))
+charon.deadlines()
+assert "tap-d1" in charon.taps() and not any(c[:2] == ("channel", "order") and "d1-r" in c for c in calls)
+
+# Old bounce chains: the newest open copy stays, older open copies close, and Josh is asked once when it is his.
+for t_ in ("c1", "c1-r", "c1-r-r", "c1-r-r-r"):
+    request(t_, "ask: [natv] choose a reviewer who is not the author: the account owner decides")
+(TASKS / "c1" / "result.charon.001.json").write_text("{}")
+plan = charon.chains()
+c1 = next(p_ for p_ in plan if p_["request"] == "c1")
+assert c1["keep"] == "c1-r-r-r" and c1["close"] == ["c1-r", "c1-r-r"] and c1["ask_josh"], c1
+assert not (TASKS / "c1-r" / "result.charon.001.json").exists(), "the plan alone changes nothing"
+charon.chains(apply=True)
+assert charon.ended(CH, "c1-r") and charon.ended(CH, "c1-r-r") and "tap-c1-r-r-r" in charon.taps()
+assert not any(p_["request"] == "c1" and p_["close"] for p_ in charon.chains()), "a second run has nothing to do"
+
+# The daily health line: read from disk with no model, sent once a day after 8 in the morning.
+HC = "quiet-ferryman"
+for n_ in range(7):
+    (charon.COMMS / HC / "tasks" / f"q{n_}").mkdir(parents=True, exist_ok=True)
+    (charon.COMMS / HC / "tasks" / f"q{n_}" / "result.w.001.json").write_text("{}")
+(charon.COMMS / HC / "tasks" / "q0" / "review.josh.001.json").write_text("{}")
+facts = charon.health()
+assert facts["over_review_limit"].get("quiet") == (6, 5) and "quiet" in facts["no_live_lead"], facts
+assert "at their review limit" in facts["line"] and "quiet (6 waiting, limit 5)" in facts["line"], facts["line"]
+# The limit is the project's own, the one its workers hold new work at.
+(charon.COMMS / HC / "ENGINE_POLICY").write_text(json.dumps({"policy": {"max_waiting": 8}}))
+assert "quiet" not in charon.health()["over_review_limit"], "6 waiting is under a limit of 8"
+(charon.COMMS / HC / "ENGINE_POLICY").write_text(json.dumps({"policy": {"max_waiting": 6}}))
+assert charon.health()["over_review_limit"]["quiet"] == (6, 6), "at the limit, the worker already holds"
+(charon.COMMS / HC / "ENGINE_POLICY").unlink()
+# Charon's copies of Rust limits must say what the Rust says.
+RS = Path(__file__).resolve().parent.parent / "crates" / "ferryman-channel" / "src"
+assert f"HOLDING_GOES_QUIET_AFTER_MINUTES: i64 = {charon.LEAD_QUIET_MIN};" in (RS / "marvin.rs").read_text()
+assert f"DEFAULT_MAX_WAITING: usize = {charon.REVIEW_CAP};" in (RS / "policy.rs").read_text()
+real_now = charon.now
+tomorrow = real_now() + charon.dt.timedelta(days=1)       # the watchdog above already sent today's
+charon.now = lambda: tomorrow.replace(hour=9)
+assert charon.daily_health() == [], "not before 8 in the morning"
+charon.now = lambda: tomorrow.replace(hour=15)
+sent = len(notes_sent)
+assert charon.daily_health()[0].startswith("Ferryman health:")
+assert charon.daily_health() == [] and len(notes_sent) == sent + 1, "once a day"
+charon.now = real_now
+
+# 12 Dec (Josh: "i need this functioning"): the health line counts how often the fleet needed him
+# (questions and hand-ins in the last day, notices left out) and says how that moves day to day.
+NC = "needy-ferryman"
+(charon.COMMS / NC / "questions").mkdir(parents=True)
+recent, stale = charon.now().isoformat(), (charon.now() - charon.dt.timedelta(days=3)).isoformat()
+for qid, kind, at in (("n1", "ask", recent), ("n2", "engine-policy", recent), ("n3", "merge", recent),
+                      ("n4", "ask", stale)):
+    (charon.COMMS / NC / "questions" / f"{qid}.json").write_text(json.dumps({"kind": kind, "asked_at": at}))
+(charon.COMMS / NC / "tasks" / "h1").mkdir(parents=True)
+(charon.COMMS / NC / "tasks" / "h1" / "result.w.001.json").write_text(json.dumps({"submitted_at": recent}))
+(charon.COMMS / NC / "tasks" / "h1" / "result.w.000.json").write_text(json.dumps({"submitted_at": stale}))
+need = charon.needed_josh(charon.now() + charon.dt.timedelta(seconds=1))
+assert need == {"asked": 2, "handed_in": 1, "total": 3}, need
+(charon.STATE / "needed.json").write_text(json.dumps({"2000-01-01": 9, "2000-01-02": 5}))
+line = charon.needed_trend(charon.now(), need)
+assert line.startswith("The fleet needed you 3 times in the last day (2 questions, 1 hand-ins"), line
+assert "against 5 the day before and a 2-day average of 7" in line, line
+assert "needed_josh" in charon.health()
+
+# The one-pass triage writes each project's list and closable ids, and closes nothing until --close.
+ran = []
+
+
+def fake_triage(cmd, **k):
+    ran.append(cmd)
+    items = [{"id": "old1", "bucket": "old"}, {"id": "rev1", "bucket": "review"},
+             {"id": "copy1", "bucket": "superseded"}]
+    return type("P", (), {"returncode": 0, "stdout": json.dumps(items) if "--json" in cmd else "2 closed",
+                          "stderr": ""})()
+
+
+saved_run, charon.subprocess.run = charon.subprocess.run, fake_triage
+summary = charon.triage()
+assert all("--close" not in c for c in ran), "reading closes nothing"
+row = next(r for r in summary if r["project"] == "needy")
+assert row["open"] == 3 and row["old"] == 1 and row["review"] == 1, row
+assert (charon.STATE / "triage" / "needy.ids").read_text() == "old1\ncopy1\n"
+ran.clear()
+charon.triage(apply=True)
+assert any("--close" in c and c[c.index("--close") + 1].endswith("needy.ids") for c in ran), ran
+charon.subprocess.run = saved_run
+
 print("charon_test: ok")

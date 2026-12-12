@@ -23,6 +23,9 @@ use crate::{AgentIdentity, ProjectRoute, SignatureCheck, check_signature, delega
 
 /// A question that shapes a plan.
 pub const CLARIFY: &str = "clarify";
+/// The answer that decides nothing: the master did not understand what is asked. The
+/// asker explains it in plain words and asks again (Josh, 12 Dec 2026).
+pub const NOT_UNDERSTOOD: &str = "don't understand";
 /// Accepted work that a person may now merge. A notice: it merges nothing itself.
 pub const MERGE: &str = "merge";
 /// Background work held by the engine policy, or a free tier that asked for money.
