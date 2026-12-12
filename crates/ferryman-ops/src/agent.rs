@@ -2328,7 +2328,10 @@ fn work_prompt_with_skills(config: &AgentConfig, task: &Task, skills_text: &str)
              Your previous attempt was sent back for revision.\n\n\
              What you submitted:\n{previous}\n\n\
              What the reviewer said to change:\n{}\n\n\
-             Produce a corrected version. Keep everything that was already right.",
+             First write a short plan: for each point the reviewer raised, what you will \
+             change and how you will show it is done. Then do the work. Keep everything that \
+             was already right. Do not hand in the same work again: if you cannot make the \
+             change, say exactly why instead.",
             sent_back.notes.as_deref().unwrap_or("(no notes given)")
         ),
     )
@@ -2374,7 +2377,9 @@ fn review_prompt(config: &AgentConfig, task: &Task, revision: u32, roster: &str)
              Judge it against the task as stated, not against what you would have done.\n\n\
              Reply with exactly one JSON object and nothing else:\n\
              {{\"accept\": true|false, \"reasoning\": \"one or two sentences\"}}\n\
-             If you send it back, the reasoning must say specifically what to change."
+             If you send it back, the reasoning must say specifically what to change, and end \
+             with \"Done means:\" and a short checklist the next attempt will be judged \
+             against."
         ),
     )
 }
@@ -4440,6 +4445,116 @@ fn worker_uptime() -> Duration {
 /// in particular. Fail toward the cheap, legible outcome. An operator who knows the cause
 /// was local can re-dispatch deliberately, which is strictly better than the fleet
 /// discovering it one machine at a time.
+/// Send-backs before a redo gets only the largest engine; one more and it stops (fleet 323).
+pub(crate) const MAX_SEND_BACKS: usize = 2;
+
+/// The engines a redo may not use: each one whose work on this order was sent back, every
+/// small model, and after [`MAX_SEND_BACKS`] everything but the largest class there is.
+fn rework_excluded(config: &AgentConfig, task: &Task, sent_back: usize) -> Vec<String> {
+    if sent_back == 0 {
+        return Vec::new();
+    }
+    let failed: Vec<&str> = task
+        .results
+        .iter()
+        .filter(|r| {
+            task.reviews
+                .iter()
+                .any(|v| v.revision == r.revision && !v.accepted)
+        })
+        .filter_map(|r| r.payload.get("engine").and_then(Value::as_str))
+        .collect();
+    let largest = config.engines.iter().map(|e| e.class()).max();
+    config
+        .engines
+        .iter()
+        .filter(|e| {
+            failed.contains(&e.name.as_str())
+                || e.class() == ferryman_channel::policy::ModelClass::Small
+                || (sent_back >= MAX_SEND_BACKS && Some(e.class()) != largest)
+        })
+        .map(|e| e.name.clone())
+        .collect()
+}
+
+/// Sent back more than [`MAX_SEND_BACKS`] times, or with no engine left that has not failed
+/// it: no further round. The order is stopped with a note saying so, for Ash to settle by
+/// hand or put to Josh as one card.
+fn stop_for_a_person(
+    route: &ProjectRoute,
+    identity: &AgentIdentity,
+    agent: &str,
+    task: &Task,
+    sent_back: usize,
+    report: &dyn Progress,
+) {
+    let id = &task.order.id;
+    let last = task
+        .reviews
+        .iter()
+        .rev()
+        .find(|r| !r.accepted)
+        .and_then(|r| r.notes.clone())
+        .unwrap_or_default();
+    let mut interrupt = ferryman_channel::interrupt::Interrupt {
+        order_id: id.clone(),
+        action: ferryman_channel::interrupt::InterruptAction::Kill,
+        note: format!(
+            "stopped after {sent_back} send-backs (fleet 323: no more rounds; a person settles \
+             it). Last review: {}",
+            last.chars().take(600).collect::<String>()
+        ),
+        issued_by: agent.to_string(),
+        created_at: chrono::Utc::now(),
+        signed_by: None,
+        signature: None,
+    };
+    identity.sign_interrupt(&mut interrupt);
+    match ferryman_channel::interrupt::write_interrupt(route, &interrupt) {
+        Ok(_) => report.warn(&format!(
+            "  {id}: sent back {sent_back} times; stopped for a person, not run again"
+        )),
+        Err(error) => report.warn(&format!("  {id}: could not stop it: {error:#}")),
+    }
+    let _ = ferryman_channel::interrupt::abandon_claim(route, id, agent);
+}
+
+/// Whether a redo of sent-back work changed nothing: the same commit on code work, or the
+/// same answer word for word. Such a redo is not submitted (fleet 323).
+fn unchanged_redo(route: &ProjectRoute, task: &Task, payload: &Value) -> bool {
+    let Some(last) = task.latest_revision() else {
+        return false;
+    };
+    if !task
+        .reviews
+        .iter()
+        .any(|r| r.revision == last && !r.accepted)
+    {
+        return false;
+    }
+    let Some(previous) = task.results.iter().find(|r| r.revision == last) else {
+        return false;
+    };
+    let head = |p: &Value| {
+        p.pointer("/evidence/head_after")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    };
+    let said = |p: &Value| {
+        p.get("output")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    };
+    let code = ferryman_channel::work::classify_cached(&task.order, route)
+        .needs
+        .kind
+        .as_str()
+        == "code-change";
+    (code && head(payload).is_some() && head(payload) == head(&previous.payload))
+        || (said(payload).is_some() && said(payload) == said(&previous.payload))
+}
+
 async fn attempt(
     route: &ProjectRoute,
     config: &AgentConfig,
@@ -4481,7 +4596,15 @@ async fn attempt(
     // Engine fallback. An engine that is out of credit, or cannot run here, is not a
     // failed attempt: it is marked, and the same order goes straight to the next engine
     // at its tier or above. Each engine is tried at most once per attempt, so this ends.
-    let mut tried: Vec<String> = Vec::new();
+    // Josh, 12 Dec (fleet 323): "This is not ping pong." Work sent back never goes back to
+    // the engine whose work was sent back, nor to a small model; after MAX_SEND_BACKS it gets
+    // one try on the largest engine only; sent back again, it stops for a person.
+    let sent_back = task.reviews.iter().filter(|r| !r.accepted).count();
+    let mut tried: Vec<String> = rework_excluded(config, task, sent_back);
+    if sent_back > MAX_SEND_BACKS || (sent_back > 0 && tried.len() >= config.engines.len()) {
+        stop_for_a_person(route, identity, &config.agent, task, sent_back, report);
+        return false;
+    }
     // Engines whose model call failed on this order in this attempt - timed out, stalled,
     // returned no tokens, errored - each with why. Each is marked down and the same order
     // goes straight on, up to `max_engines_per_order` of them.
@@ -5629,6 +5752,12 @@ async fn do_work(
             &mut payload,
             report,
         );
+    }
+    if run.ok && unchanged_redo(route, task, &payload) {
+        bail!(
+            "the redo of {id} changed nothing since the revision that was sent back (same \
+             commit or the same answer); not submitted (fleet 323)"
+        )
     }
     if !run.ok {
         // Left claimed on purpose. Marking it failed would need a state this protocol
@@ -7476,6 +7605,43 @@ mod tests {
         assert!(prompt.contains("write the report"));
         assert!(prompt.contains("first go"));
         assert!(prompt.contains("the summary contradicts the table"));
+    }
+
+    /// Fleet 323: a redo never goes back to the engine whose work was sent back nor to a
+    /// small model, and after two send-backs only the largest engine may take it.
+    #[test]
+    fn a_redo_goes_to_a_stronger_engine_and_then_only_the_largest() {
+        let config = AgentConfig::parse(doc_block("agent = \"grouchly-team\"")).unwrap();
+        let back = |revision| Review {
+            order_id: "t-1".into(),
+            revision,
+            reviewer: "orchestrator".into(),
+            reviewed_at: chrono::Utc::now(),
+            accepted: false,
+            notes: Some("wrong".into()),
+            signed_by: None,
+            signature: None,
+        };
+        let by = |revision, engine: &str| {
+            let mut r = result(revision, "go");
+            r.payload["engine"] = json!(engine);
+            r
+        };
+        let fresh = task_with(Vec::new(), Vec::new());
+        assert!(rework_excluded(&config, &fresh, 0).is_empty());
+
+        let once = task_with(vec![by(1, "nemotron")], vec![back(1)]);
+        let mut out = rework_excluded(&config, &once, 1);
+        out.sort();
+        assert_eq!(out, ["local", "nemotron"]);
+
+        let twice = task_with(
+            vec![by(1, "nemotron"), by(2, "deepseek")],
+            vec![back(1), back(2)],
+        );
+        let mut out = rework_excluded(&config, &twice, 2);
+        out.sort();
+        assert_eq!(out, ["deepseek", "local", "nemotron"]);
     }
 
     #[test]
