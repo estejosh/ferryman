@@ -1176,7 +1176,7 @@ mod tests {
             role: crate::DELEGATE_ROLE.into(),
             capabilities: Vec::new(),
             public_key: Some(hex::encode(
-                phone.verifying_key().to_encoded_point(true).as_bytes(),
+                phone.verifying_key().to_sec1_point(true).as_bytes(),
             )),
             encryption_key: None,
         };
@@ -1201,7 +1201,7 @@ mod tests {
             approval.signed_by = Some("phone-josh".into());
             let signature: p256::ecdsa::Signature =
                 phone.sign(approval_payload(&approval).as_bytes());
-            let signature = signature.normalize_s().unwrap_or(signature);
+            let signature = signature.normalize_s();
             approval.signature = Some(hex::encode(signature.to_der().as_bytes()));
             crate::atomic_json(&approval_path(&route, "phone-josh"), &approval).unwrap();
         };

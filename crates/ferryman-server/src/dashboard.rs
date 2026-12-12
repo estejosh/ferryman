@@ -11420,7 +11420,7 @@ mod tests {
         }
         let point = |seed: u8| {
             let key = p256::ecdsa::SigningKey::from_slice(&[seed; 32]).unwrap();
-            hex::encode(key.verifying_key().to_encoded_point(false).as_bytes())
+            hex::encode(key.verifying_key().to_sec1_point(false).as_bytes())
         };
         let body = SignerBody {
             signer_key: point(4),
