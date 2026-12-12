@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+Charon stops passing requests back and forth (12 Dec). A request is routed at most twice, the second time to the other agent; after a second send-back it becomes one question for Josh with both refusals as context. Tier 2 or 3 work is never routed to an agent before he approves it, and the deadline's model-free last step asks him instead of routing it for a worker to refuse. `charon.py chains` lists the old bounce chains (natv-orch-1204-r-r-r-r-r and the like); `charon.py chains --close` keeps each request's newest open copy, closes the older copies as superseded, and asks Josh once where the request is his to decide.
+
 Engines are checked before they run dry. An engine with under 20 percent left of its daily or weekly budget, or a balance under 20 percent of what it held as the week began (top-ups count), moves behind every engine that is fine, so work goes to its fallback first; the operator gets one notice per engine (`engines::low_credit`).
 
 Disk guard: each order run gets its own scratch folder (TMPDIR, TMP and TEMP point there), deleted when the run ends. A disk holding the temp folder or the project at 85 percent sends the operator one notice; at 95 percent the worker starts nothing new and says why in its presence. Whole-disk use only: a per-user quota does not show.

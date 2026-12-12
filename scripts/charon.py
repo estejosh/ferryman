@@ -595,13 +595,37 @@ def scratch(name, text):
     return f
 
 
+def hops(tid):
+    """How many times a request was already routed: each route adds `-r` to the id."""
+    n = 0
+    while tid.endswith("-r"):
+        tid, n = tid[:-2], n + 1
+    return n
+
+
+def other(alias):
+    return next((a for a in ROUTABLE if a != alias), alias)
+
+
 def route(ch, tid, to, task, note):
     """Accepted and queued: re-issue the request as an order to an agent with a queue, then close
-    the request with the new order's id and its place in that agent's line."""
+    the request with the new order's id and its place in that agent's line.
+
+    Josh, 12 Dec: the orchestrator takes his answer back to the project "to be worked on
+    diligently, not just passing the buck". A request is routed at most twice: once, and once more
+    to the other agent if the first sent it back. A third route never happens (natv-orch-1204 was
+    routed five times between agents that each refused it); it becomes one question for Josh with
+    both refusals as context. Tier 2 or 3 work is never routed to an agent before Josh approves it."""
+    if any(w in (task or "").lower() for w in TIER_WORDS) and "Josh approved" not in note:
+        return tap(ch, tid, home(task), task, f"only you can decide this. {note}", "")
+    if hops(tid) >= 2:
+        return tap(ch, tid, home(task), task, f"Crane and Ichabod both sent it back. {note}", "")
     alias = next((a for a in ROUTABLE if a.lower() == str(to or "").lower()
                   or ROUTABLE[a] == to), None)
     if not alias:                                     # Cerberus and other no-queue names: never a dead end
         return leave_request(ch, tid, {"order": task}, f"no queue at '{to}'")
+    if hops(tid) == 1 and ROUTABLE[alias] == order_json(ch, tid).get("assigned_to"):
+        alias = other(alias)                          # it came back from this agent: try the other once
     ident, new = ROUTABLE[alias], f"{tid}-r"[:120]
     f = scratch(f"{new}.md", f"{task.strip()}\n\nFrom Ferryman: {note}\nRequest: {tid} in {ch}.\n"
                              f"If this is outside your charter, refuse it with the reason; it comes back to Charon.\n")
@@ -993,6 +1017,10 @@ def deadlines():
             text = order_text(ch, tid) or title
             # ponytail: keyword split; grouchly's own hardware and services go to Crane, the rest is head work.
             to = "Crane" if any(w in title.lower() for w in GROUCHLY_WORDS) else "Ichabod"
+            if josh_only(text):                       # never routed to a worker to refuse (12 Dec)
+                lines.append(tap(ch, tid, to, text, f"no decision within {3 * DEADLINE_MIN} minutes, "
+                                 "and only you can decide it", ""))
+                continue
             lines.append(route(ch, tid, to, text,
                                f"no decision within {3 * DEADLINE_MIN} minutes, so it goes to {to} without a model; "
                                f"{to} does it or refuses it with the reason. If it is tier 2 or 3 (hardware, root on devices, "
@@ -1015,6 +1043,41 @@ def deadlines():
         if lines:
             log("deadlines: " + " | ".join(lines))
         return {"ran": True, "done": lines}
+
+
+def chains(apply=False):
+    """Bounce chains left from before 12 Dec (natv-orch-1204-r-r-r-r-r): one request routed again and
+    again between agents that each sent it back. For every request with a copy routed twice or more,
+    the newest open copy stays and the older open copies close as superseded by it; when that copy is
+    work only Josh may decide, it becomes one question for him instead of another route. Prints the plan
+    only, unless `apply` (`charon.py chains --close`)."""
+    plan = []
+    for ch in sorted(os.listdir(COMMS)):
+        td = COMMS / ch / "tasks"
+        if not td.is_dir():
+            continue
+        groups = {}
+        for tid in os.listdir(td):
+            if hops(tid):
+                groups.setdefault(tid[:len(tid) - 2 * hops(tid)], []).append(tid)
+        for base, links in sorted(groups.items()):
+            if max(map(hops, links)) < 2:
+                continue
+            live = sorted((t for t in links + [base] if (td / t).is_dir() and not ended(ch, t)), key=hops)
+            if not live:
+                continue
+            keep, extra = live[-1], live[:-1]
+            text = order_text(ch, keep)
+            ask = josh_only(text) and f"tap-{keep}"[:120] not in taps()
+            plan.append({"project": ch, "request": base, "keep": keep, "close": extra, "ask_josh": ask})
+            if not apply:
+                continue
+            for t in extra:
+                close(ch, t, f"Superseded by {keep}: one copy of this request stays open.", f"superseded by {keep}")
+            if ask:
+                tap(ch, keep, home(text), text, "this went back and forth between agents that each "
+                    "sent it back; only you can decide it", "")
+    return plan
 
 
 def wake(reason="n8n"):
@@ -1285,6 +1348,9 @@ if __name__ == "__main__":
                 ids.append(rest[0])
                 rest = rest[1:]
         sys.exit(judge_command(ids, budget))
+    elif args[:1] == ["chains"]:
+        with exclusive():
+            print(json.dumps(chains(apply="--close" in args), indent=2))
     elif args[:1] == ["deadlines"]:
         print(json.dumps(deadlines(), indent=2))
     elif args[:1] == ["wake"]:

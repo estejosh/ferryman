@@ -244,4 +244,41 @@ real_ferry("channel", "head", "decide", "--id", "q1", "--answer", "approve", "--
 assert seen[-1][1:] == ["channel", "head", "--agent", "charon", "decide", "--id", "q1", "--answer", "approve"], seen[-1]
 
 tmp.cleanup()
+# 12 Dec: a request is routed at most twice, the second time to the other agent; a third route is one
+# question for Josh. Tier 2 or 3 work is never routed to an agent before he approves it.
+request("b1-r", "ask: [natv] pick the move date")
+o = json.loads((TASKS / "b1-r" / "order.json").read_text()); o["assigned_to"] = "ichabod-beastly-swarm"
+(TASKS / "b1-r" / "order.json").write_text(json.dumps(o))
+out = charon.route(CH, "b1-r", "Ichabod", "ask: [natv] pick the move date", "sent back")
+assert "routed to Crane (b1-r-r" in out, "the second route goes to the other agent: " + out
+request("b2-r-r", "ask: [natv] pick the move date")
+out = charon.route(CH, "b2-r-r", "Ichabod", "ask: [natv] pick the move date", "sent back again")
+assert "one tap" in out and not any(c[:2] == ("channel", "order") and "b2-r-r-r" in c for c in calls), out
+request("b3", "ask: [hone] spend $40 on a domain")
+out = charon.route(CH, "b3", "Crane", "ask: [hone] spend $40 on a domain", "model said route")
+assert "one tap" in out, "tier 2 work is asked, not routed: " + out
+ANSWERS["tap-b3"] = "approve"
+lines_ = charon.check_taps()
+assert any("routed to Ichabod (b3-r" in line for line in lines_), lines_
+
+# A deadline that runs out on work only Josh may decide asks him; it is not routed for a worker to refuse.
+request("d1", "ask: [natv] publish the trailer")
+charon.STATE.mkdir(parents=True, exist_ok=True)
+(charon.STATE / "deadlines.json").write_text(json.dumps(
+    {"_start": (charon.now() - charon.dt.timedelta(minutes=46)).isoformat()}))
+charon.deadlines()
+assert "tap-d1" in charon.taps() and not any(c[:2] == ("channel", "order") and "d1-r" in c for c in calls)
+
+# Old bounce chains: the newest open copy stays, older open copies close, and Josh is asked once when it is his.
+for t_ in ("c1", "c1-r", "c1-r-r", "c1-r-r-r"):
+    request(t_, "ask: [natv] choose a reviewer who is not the author: the account owner decides")
+(TASKS / "c1" / "result.charon.001.json").write_text("{}")
+plan = charon.chains()
+c1 = next(p_ for p_ in plan if p_["request"] == "c1")
+assert c1["keep"] == "c1-r-r-r" and c1["close"] == ["c1-r", "c1-r-r"] and c1["ask_josh"], c1
+assert not (TASKS / "c1-r" / "result.charon.001.json").exists(), "the plan alone changes nothing"
+charon.chains(apply=True)
+assert charon.ended(CH, "c1-r") and charon.ended(CH, "c1-r-r") and "tap-c1-r-r-r" in charon.taps()
+assert not any(p_["request"] == "c1" and p_["close"] for p_ in charon.chains()), "a second run has nothing to do"
+
 print("charon_test: ok")

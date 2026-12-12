@@ -47,6 +47,8 @@ request ends now in exactly one state. Pick one; leave is not allowed for a requ
   with no backup, changes that could lock the fleet out of a machine (SSH, firewall, DNS, Tailscale),
   releases to sign, money, public posts, legal or client matters. Name in to who does it once Josh
   approves. If the request already quotes Josh approving this exact action, route instead.
+  A request whose id already ends in -r came back from the agent it was routed to: route it to the
+  other agent once, never back to the same one. Charon asks Josh itself after a second send-back.
 
 Hand-ins (kind review):
 - accept: only when the dossier shows the order was actually done and the change is docs, tests or
