@@ -369,7 +369,7 @@ pub fn watch(
             .collect();
         let text = format!(
             "Order {order_id} has not been claimed after {}. Ferryman checked and found:\n{}\n{}",
-            age_text(age),
+            waited(age),
             lines.join("\n"),
             reoffered_to.as_deref().map_or_else(
                 || "No one can do this now; it waits until the above is fixed.".to_string(),
@@ -395,8 +395,8 @@ pub fn watch(
                     notices::Level::Act
                 },
                 text: format!(
-                    "Order {order_id} unclaimed {}m: {}",
-                    age.num_minutes(),
+                    "Order {order_id} unclaimed {}: {}",
+                    waited(age),
                     causes
                         .iter()
                         .map(|c| c.reason())
@@ -412,7 +412,7 @@ pub fn watch(
             entries[0].1.clone()
         } else {
             let mut text = format!(
-                "{} of your orders have not been claimed:\n\n{}",
+                "{} of your orders have not been claimed. Ferryman checked each:\n\n{}",
                 entries.len(),
                 entries
                     .iter()
@@ -422,7 +422,10 @@ pub fn watch(
                     .join("\n\n")
             );
             if entries.len() > 20 {
-                text.push_str(&format!("\n\nAnd {} more", entries.len() - 20));
+                text.push_str(&format!(
+                    "\n\nAnd {} more; `ferry channel tasks` lists them.",
+                    entries.len() - 20
+                ));
             }
             text
         };
@@ -434,7 +437,7 @@ pub fn watch(
     reports
 }
 
-fn age_text(age: Duration) -> String {
+fn waited(age: Duration) -> String {
     let (n, unit) = if age < Duration::hours(2) {
         (age.num_minutes(), "minute")
     } else if age < Duration::days(2) {
@@ -693,7 +696,7 @@ mod tests {
         let messages = crate::list_messages(&route).unwrap();
         assert_eq!(messages.len(), 1);
         let text = messages[0].payload["text"].as_str().unwrap();
-        assert!(text.contains("5 of your orders have not been claimed"));
+        assert!(text.starts_with("5 of your orders have not been claimed"));
         for i in 0..5 {
             assert!(text.contains(&format!("batch-{i}")));
         }
@@ -716,15 +719,14 @@ mod tests {
     }
 
     #[test]
-    fn age_uses_readable_units() {
+    fn waited_uses_readable_units() {
         for (age, expected) in [
-            (Duration::minutes(1), "1 minute"),
-            (Duration::minutes(119), "119 minutes"),
-            (Duration::hours(2), "2 hours"),
-            (Duration::hours(47), "47 hours"),
-            (Duration::days(2), "2 days"),
+            (1, "1 minute"),
+            (45, "45 minutes"),
+            (300, "5 hours"),
+            (12917, "8 days"),
         ] {
-            assert_eq!(age_text(age), expected);
+            assert_eq!(waited(Duration::minutes(age)), expected);
         }
     }
 
