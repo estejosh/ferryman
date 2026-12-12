@@ -22,6 +22,10 @@ const OLD_PRIMARY: &str = "josh";
 fn world() -> World {
     let dir = tempfile::tempdir().unwrap();
     ferryman_channel::licensing::use_machine_state_dir_per_thread(dir.path().join("state"));
+    // The fixture's catch-up must not count the live fleet's review queue: without this,
+    // a run inside a ferry root (or with FERRYMAN_ROOT set) found the real root and the
+    // budget moved with that machine's backlog.
+    ferryman_channel::ferry::isolate_root_search_for_this_thread();
     let workspace = dir.path().join("workspace");
     let attachment = workspace.join(".ferryman");
     let communications = attachment.join("ferryman");
