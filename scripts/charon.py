@@ -1104,6 +1104,63 @@ def lead_quiet_min(ch, t):
     return None if best is None else (t - best).total_seconds() / 60
 
 
+NOTICE_KINDS = ("merge",)       # a notice tells Josh something; it asks him nothing
+
+
+def _when(text, key):
+    try:
+        v = json.loads(text).get(key)
+        w = dt.datetime.fromisoformat(v.replace("Z", "+00:00")) if isinstance(v, str) else None
+    except (ValueError, AttributeError):
+        return None
+    return w if w is None or w.tzinfo else w.replace(tzinfo=dt.timezone.utc)
+
+
+def needed_josh(t, days=1):
+    """How many times the fleet needed Josh in the `days` before `t`: questions put to him (taps
+    included) and hand-ins that went to review. The number his week should see drop."""
+    since = t - dt.timedelta(days=days)
+    asked = handed = 0
+    for ch in os.listdir(COMMS) if COMMS.is_dir() else []:
+        for f in (COMMS / ch / "questions").glob("*.json") if (COMMS / ch / "questions").is_dir() else []:
+            try:
+                text = f.read_text()
+            except OSError:
+                continue
+            w = _when(text, "asked_at")
+            if w and since <= w < t and json.loads(text).get("kind") not in NOTICE_KINDS:
+                asked += 1
+        td = COMMS / ch / "tasks"
+        for f in td.glob("*/result.*.json") if td.is_dir() else []:
+            try:
+                w = _when(f.read_text(), "submitted_at")
+            except OSError:
+                continue
+            if w and since <= w < t:
+                handed += 1
+    return {"asked": asked, "handed_in": handed, "total": asked + handed}
+
+
+def needed_trend(t, today):
+    """Keep one count a day, and say how it moves: the measure of whether Ferryman got better."""
+    path = STATE / "needed.json"
+    try:
+        days = json.loads(path.read_text())
+    except (OSError, ValueError):
+        days = {}
+    days[f"{t:%Y-%m-%d}"] = today["total"]
+    days = dict(sorted(days.items())[-60:])
+    STATE.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(days))
+    past = [v for k, v in days.items() if k < f"{t:%Y-%m-%d}"]
+    line = f"The fleet needed you {today['total']} times in the last day ({today['asked']} questions, " \
+           f"{today['handed_in']} hand-ins to review)"
+    if past:
+        week = past[-7:]
+        line += f", against {past[-1]} the day before and a {len(week)}-day average of {sum(week) / len(week):.0f}"
+    return line + "."
+
+
 def health(t=None):
     """What Ferryman would want fixed before Josh notices, read from disk with no model: projects
     over the review limit, projects with work and no live lead, requests open over a day, Charon's
@@ -1150,6 +1207,7 @@ def health(t=None):
     asks = f" {len(pending)} questions wait on you." if pending else ""
     facts["line"] = ("Ferryman health: " + "; ".join(parts) + "." + asks) if parts \
         else "Ferryman health: all clear." + asks
+    facts["needed_josh"] = needed_josh(t)
     return facts
 
 
@@ -1163,6 +1221,7 @@ def daily_health():
     if n.get(key):
         return []
     facts = health(t)
+    facts["line"] += " " + needed_trend(t, facts["needed_josh"])
     (STATE / "health.json").write_text(json.dumps(facts))
     trouble = not facts["line"].startswith("Ferryman health: all clear.")
     once(key, text=facts["line"], level="act" if trouble else "info",
@@ -1263,6 +1322,46 @@ def chains(apply=False):
                 tap(ch, keep, home(text), text, "this went back and forth between agents that each "
                     "sent it back; only you can decide it", "")
     return plan
+
+
+def triage(apply=False):
+    """One pass over every project's unfinished orders (`ferry channel triage`): what can close and
+    what is left for Josh. Writes the list to triage/ in Charon's state and closes nothing. With
+    `apply` (`charon.py triage --close`, only after Josh has seen that list and said yes), each project
+    closes the ids in its own list that are still closable; anything that moved on since stays open."""
+    out_dir = STATE / "triage"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    summary = []
+    for ch in sorted(os.listdir(COMMS)) if COMMS.is_dir() else []:
+        if not (COMMS / ch / "tasks").is_dir():
+            continue
+        proj = short_ch(ch)
+        ws = ROOT / "repos" / proj
+        ws_args = ["--workspace", str(ws)] if ws.is_dir() else []
+        ids = out_dir / f"{proj}.ids"
+        if apply:
+            if ids.exists():
+                p = subprocess.run(["ferry", "channel", "triage", "--close", str(ids), "--agent", "charon", *ws_args],
+                                   cwd=REPO, env=ENV, capture_output=True, text=True, timeout=600, check=False)
+                summary.append({"project": proj, "closed": (p.stdout + p.stderr).strip().splitlines()[-1:]})
+            continue
+        p = subprocess.run(["ferry", "channel", "triage", "--json", *ws_args], cwd=REPO, env=ENV,
+                           capture_output=True, text=True, timeout=300, check=False)
+        try:
+            items = json.loads(p.stdout)
+        except ValueError:
+            summary.append({"project": proj, "error": (p.stderr or p.stdout).strip()[-200:]})
+            continue
+        (out_dir / f"{proj}.json").write_text(json.dumps(items, indent=1))
+        closing = [i["id"] for i in items if i["bucket"] in ("superseded", "stale_improvement", "old")]
+        ids.write_text("".join(f"{i}\n" for i in closing))
+        counts = {}
+        for i in items:
+            counts[i["bucket"]] = counts.get(i["bucket"], 0) + 1
+        summary.append({"project": proj, "open": len(items), **counts})
+    if not apply:
+        (out_dir / "summary.json").write_text(json.dumps(summary, indent=1))
+    return summary
 
 
 def wake(reason="n8n"):
@@ -1536,6 +1635,9 @@ if __name__ == "__main__":
     elif args[:1] == ["chains"]:
         with exclusive():
             print(json.dumps(chains(apply="--close" in args), indent=2))
+    elif args[:1] == ["triage"]:
+        with exclusive():
+            print(json.dumps(triage(apply="--close" in args), indent=1))
     elif args[:1] == ["why"] and len(args) == 4 and args[2] == "--text-file":
         ok = note_why(args[1], Path(args[3]).read_text(encoding="utf-8"))
         print("noted" if ok else f"no decision on record for {args[1]}")

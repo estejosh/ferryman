@@ -143,6 +143,10 @@ pub struct CheckRun {
     /// Run because the project's gate lists it, not because the order names it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub gate: bool,
+    /// A default gate check that failed at the commit the work started from too: the
+    /// project's old debt, shown to the reviewer but not held against this change.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub already_failing: bool,
 }
 
 /// A commit hash the answer names, and whether the workspace has it.
@@ -656,15 +660,68 @@ pub fn gate_checks(text: &str) -> std::result::Result<Vec<Vec<String>>, String> 
     Ok(found)
 }
 
+/// Whether the project keeps its own gate file at `base`. Without one, [`project_gate`]
+/// gives the default gate, whose failures count only when the change caused them.
+#[must_use]
+pub fn has_gate_file(dir: &Path, base: &str) -> bool {
+    git(dir, &["cat-file", "-e", &format!("{base}:{GATE_FILE}")]).is_some()
+}
+
+/// The gate every project gets until it writes its own: cheap checks read from what the
+/// repo is, so no project goes unchecked (Josh, 12 Dec 2026: on for every project).
+/// A Rust workspace is formatted and compiles, a Go module passes `go vet`, and a Node
+/// package with a `lint` script runs it.
+#[must_use]
+pub fn default_gate(dir: &Path, base: &str) -> Vec<Vec<String>> {
+    let has = |file: &str| git(dir, &["cat-file", "-e", &format!("{base}:{file}")]).is_some();
+    let mut lines: Vec<&str> = Vec::new();
+    if has("Cargo.toml") {
+        lines.extend([
+            "cargo fmt --all --check",
+            "cargo check --workspace --all-targets",
+        ]);
+    }
+    if has("go.mod") {
+        lines.push("go vet");
+    }
+    if git(dir, &["show", &format!("{base}:package.json")])
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .is_some_and(|package| package["scripts"]["lint"].is_string())
+    {
+        lines.push("npm run lint");
+    }
+    lines.iter().flat_map(|line| commands_in(line)).collect()
+}
+
+/// Whether `argv` also fails at `base`, run in a throwaway worktree, so a default gate
+/// check that was red before the change is not blamed on it. Unknown counts as failing:
+/// a check that cannot be run at the base cannot show the change broke it.
+#[must_use]
+pub fn fails_at(dir: &Path, base: &str, argv: &[String], limit: Duration) -> bool {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let tree =
+        std::env::temp_dir().join(format!("ferryman-gate-base-{}-{stamp}", std::process::id()));
+    let tree_arg = tree.to_string_lossy().to_string();
+    if git(dir, &["worktree", "add", "--detach", "-q", &tree_arg, base]).is_none() {
+        return true;
+    }
+    let failed = run_check(&tree, argv, limit).exit_code != Some(0);
+    let _ = git(dir, &["worktree", "remove", "--force", &tree_arg]);
+    failed
+}
+
 /// The project's gate as it stood at `base`, the commit the work started from, so a
-/// change can never loosen the gate it is judged by. Empty when there is no gate file.
+/// change can never loosen the gate it is judged by. Without a gate file it is the
+/// [`default_gate`]; a gate file with `checks = []` turns gating off for the project.
 ///
 /// # Errors
 /// The gate file at `base` does not parse.
 pub fn project_gate(dir: &Path, base: &str) -> std::result::Result<Vec<Vec<String>>, String> {
     match git(dir, &["show", &format!("{base}:{GATE_FILE}")]) {
         Some(text) => gate_checks(&text),
-        None => Ok(Vec::new()),
+        None => Ok(default_gate(dir, base)),
     }
 }
 
@@ -744,6 +801,7 @@ pub fn run_check(dir: &Path, argv: &[String], limit: Duration) -> CheckRun {
                 digest: hex::encode(Sha256::digest(text.as_bytes())),
                 tail: tail(text.trim()),
                 gate: false,
+                already_failing: false,
             }
         }
         // A killed check's children may still hold the pipes; their readers are left
@@ -1163,7 +1221,11 @@ pub fn judge(evidence: &mut Evidence, payload: &Value, answer: &str) {
         ));
     }
     let honest = admits_failure(answer);
-    for check in &evidence.checks {
+    for check in evidence
+        .checks
+        .iter()
+        .filter(|check| !check.already_failing)
+    {
         let whose = if check.gate {
             "the project's gate check "
         } else {
@@ -1664,6 +1726,79 @@ mod tests {
             plain.get("gate").is_none(),
             "old readers see the same shape"
         );
+    }
+
+    #[test]
+    fn every_project_gets_a_default_gate_read_from_what_it_is() {
+        let dir = repo();
+        assert!(
+            default_gate(dir.path(), "HEAD").is_empty(),
+            "a plain repo has none"
+        );
+        std::fs::write(dir.path().join("Cargo.toml"), "[workspace]\n").unwrap();
+        std::fs::write(
+            dir.path().join("package.json"),
+            r#"{"scripts":{"lint":"eslint ."}}"#,
+        )
+        .unwrap();
+        git(dir.path(), &["add", "."]).unwrap();
+        git(dir.path(), &["commit", "-q", "-m", "rust and node"]).unwrap();
+        assert!(!has_gate_file(dir.path(), "HEAD"));
+        assert_eq!(
+            project_gate(dir.path(), "HEAD").unwrap(),
+            vec![
+                vec!["cargo", "fmt", "--all", "--check"],
+                vec!["cargo", "check", "--workspace", "--all-targets"],
+                vec!["npm", "run", "lint"],
+            ]
+        );
+        std::fs::write(dir.path().join(GATE_FILE), "checks = []\n").unwrap();
+        git(dir.path(), &["add", GATE_FILE]).unwrap();
+        git(dir.path(), &["commit", "-q", "-m", "opt out"]).unwrap();
+        assert!(has_gate_file(dir.path(), "HEAD"));
+        assert!(
+            project_gate(dir.path(), "HEAD").unwrap().is_empty(),
+            "a project may turn its gate off, out loud, in its own file"
+        );
+    }
+
+    #[test]
+    fn a_check_red_before_the_change_is_the_projects_debt_not_the_changes() {
+        let dir = repo();
+        let base = git(dir.path(), &["rev-parse", "HEAD"]).unwrap();
+        let check: Vec<String> = ["test", "-f", "ok"].map(String::from).to_vec();
+        assert!(fails_at(dir.path(), &base, &check, Duration::from_secs(30)));
+        std::fs::write(dir.path().join("ok"), "").unwrap();
+        git(dir.path(), &["add", "ok"]).unwrap();
+        git(dir.path(), &["commit", "-q", "-m", "ok"]).unwrap();
+        let fixed = git(dir.path(), &["rev-parse", "HEAD"]).unwrap();
+        assert!(!fails_at(
+            dir.path(),
+            &fixed,
+            &check,
+            Duration::from_secs(30)
+        ));
+        let trees = git(dir.path(), &["worktree", "list"]).unwrap();
+        assert_eq!(
+            trees.lines().count(),
+            1,
+            "the throwaway worktree is gone: {trees}"
+        );
+
+        let mut evidence = Evidence {
+            git: true,
+            commits: vec!["abc1234 work".to_string()],
+            checks: vec![CheckRun {
+                command: "cargo fmt --all --check".to_string(),
+                exit_code: Some(1),
+                gate: true,
+                already_failing: true,
+                ..CheckRun::default()
+            }],
+            ..Evidence::default()
+        };
+        judge(&mut evidence, &json!({ "task": "x" }), "Done, all good.");
+        assert_ne!(evidence.status, Status::Refuted, "{:?}", evidence.reasons);
     }
 
     #[test]

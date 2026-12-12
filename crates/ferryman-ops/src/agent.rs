@@ -5781,6 +5781,9 @@ async fn run_gate(
     let Some(base) = found.head_before.clone() else {
         return;
     };
+    // A project's own gate file is the law; the default gate blames a change only for
+    // what it broke.
+    let strict = evidence::has_gate_file(workdir, &base);
     let gate = match evidence::project_gate(workdir, &base) {
         Ok(gate) => gate,
         Err(error) => {
@@ -5797,6 +5800,7 @@ async fn run_gate(
         }
         report.info(&format!("  {id}: gate: running `{command}`"));
         let dir = workdir.to_path_buf();
+        let argv_copy = argv.clone();
         let mut check =
             tokio::task::spawn_blocking(move || evidence::run_check(&dir, &argv, CHECK_LIMIT))
                 .await
@@ -5806,7 +5810,20 @@ async fn run_gate(
                     ..evidence::CheckRun::default()
                 });
         check.gate = true;
-        let failed = check.exit_code != Some(0);
+        let mut failed = check.exit_code != Some(0);
+        if failed && !strict {
+            report.info(&format!(
+                "  {id}: gate: `{}` failed; checking whether it failed before this change",
+                check.command
+            ));
+            let (dir, base, argv) = (workdir.to_path_buf(), base.clone(), argv_copy);
+            check.already_failing = tokio::task::spawn_blocking(move || {
+                evidence::fails_at(&dir, &base, &argv, CHECK_LIMIT)
+            })
+            .await
+            .unwrap_or(true);
+            failed = !check.already_failing;
+        }
         found.checks.push(check);
         if failed {
             break;

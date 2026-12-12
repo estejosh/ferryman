@@ -359,4 +359,46 @@ assert charon.daily_health()[0].startswith("Ferryman health:")
 assert charon.daily_health() == [] and len(notes_sent) == sent + 1, "once a day"
 charon.now = real_now
 
+# 12 Dec (Josh: "i need this functioning"): the health line counts how often the fleet needed him
+# (questions and hand-ins in the last day, notices left out) and says how that moves day to day.
+NC = "needy-ferryman"
+(charon.COMMS / NC / "questions").mkdir(parents=True)
+recent, stale = charon.now().isoformat(), (charon.now() - charon.dt.timedelta(days=3)).isoformat()
+for qid, kind, at in (("n1", "ask", recent), ("n2", "engine-policy", recent), ("n3", "merge", recent),
+                      ("n4", "ask", stale)):
+    (charon.COMMS / NC / "questions" / f"{qid}.json").write_text(json.dumps({"kind": kind, "asked_at": at}))
+(charon.COMMS / NC / "tasks" / "h1").mkdir(parents=True)
+(charon.COMMS / NC / "tasks" / "h1" / "result.w.001.json").write_text(json.dumps({"submitted_at": recent}))
+(charon.COMMS / NC / "tasks" / "h1" / "result.w.000.json").write_text(json.dumps({"submitted_at": stale}))
+need = charon.needed_josh(charon.now() + charon.dt.timedelta(seconds=1))
+assert need == {"asked": 2, "handed_in": 1, "total": 3}, need
+(charon.STATE / "needed.json").write_text(json.dumps({"2000-01-01": 9, "2000-01-02": 5}))
+line = charon.needed_trend(charon.now(), need)
+assert line.startswith("The fleet needed you 3 times in the last day (2 questions, 1 hand-ins"), line
+assert "against 5 the day before and a 2-day average of 7" in line, line
+assert "needed_josh" in charon.health()
+
+# The one-pass triage writes each project's list and closable ids, and closes nothing until --close.
+ran = []
+
+
+def fake_triage(cmd, **k):
+    ran.append(cmd)
+    items = [{"id": "old1", "bucket": "old"}, {"id": "rev1", "bucket": "review"},
+             {"id": "copy1", "bucket": "superseded"}]
+    return type("P", (), {"returncode": 0, "stdout": json.dumps(items) if "--json" in cmd else "2 closed",
+                          "stderr": ""})()
+
+
+saved_run, charon.subprocess.run = charon.subprocess.run, fake_triage
+summary = charon.triage()
+assert all("--close" not in c for c in ran), "reading closes nothing"
+row = next(r for r in summary if r["project"] == "needy")
+assert row["open"] == 3 and row["old"] == 1 and row["review"] == 1, row
+assert (charon.STATE / "triage" / "needy.ids").read_text() == "old1\ncopy1\n"
+ran.clear()
+charon.triage(apply=True)
+assert any("--close" in c and c[c.index("--close") + 1].endswith("needy.ids") for c in ran), ran
+charon.subprocess.run = saved_run
+
 print("charon_test: ok")
