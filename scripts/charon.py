@@ -51,6 +51,7 @@ HOME = ROOT / "fleet" / "charon"              # stop flag, limit overrides: visi
 STATE = Path.home() / ".local" / "state" / "charon"
 LEDGER = STATE / "ledger.jsonl"
 NOTES = STATE / "notes.json"                   # which one-time notices went out
+DECISIONS = STATE / "decisions.jsonl"          # every tap Josh answered, and why when he said
 PORT = int(os.environ.get("CHARON_PORT", "9471"))
 SPEND_LOG = STATE / "spent-at.json"             # when each wake's spend was recorded: the retry limit
 BIN = Path.home() / ".local" / "bin"
@@ -462,7 +463,10 @@ def decide(dossiers, budget, model="sonnet", general=False):
     run_dir = STATE / "run"
     run_dir.mkdir(parents=True, exist_ok=True)           # empty: no project files load
     knowledge = _read(ROOT / "KNOWLEDGE.md", 24000) if any(d["kind"] == "ask" for d in dossiers) else ""
+    past = decisions() if any(d["kind"] in REQUESTS for d in dossiers) else []
     prompt = ("Knowledge (for ask: items):\n" + knowledge + "\n\n" if knowledge else "") + \
+             ("Josh's past answers to taps, newest last:\n" + json.dumps(past, ensure_ascii=False, indent=1)
+              + "\n\n" if past else "") + \
              "Agents you may route to:\n" + json.dumps(roster(), indent=1) + "\n\n" + \
              "Items:\n" + json.dumps(dossiers, ensure_ascii=False, indent=1)
     try:
@@ -503,6 +507,8 @@ def act(v, d, josh):
             return close(ch, tid, f"Rejected by Ferryman: {note}" + (f" To fix: {fix}" if fix else ""), "rejected")
         if verdict == "tap":
             return tap(ch, tid, v.get("to"), v.get("task") or order_text(ch, tid), note, v.get("recommendation") or "")
+        if verdict == "push_back":
+            return push_back(ch, tid, v, d)
         # Reaches here with no usable verdict, or with a reject on who may do a routine request
         # ("only Ash", "Cerberus only"), which is not a reason: route it.
         return leave_request(ch, tid, d, note)
@@ -927,6 +933,70 @@ def reraise():
     return lines
 
 
+# ---------------------------------------------------------------- what Josh decided before
+
+def short_ch(ch):
+    return ch.removesuffix("-ferryman")
+
+
+def record_decision(r, answer):
+    """Keep Josh's answer to a tap, so the next ask like it is judged against it."""
+    task = (r.get("task") or "").strip()
+    title = " ".join(task.splitlines()[0].lstrip("# ").split())[:160] if task else r.get("tid", "")
+    row = {"at": now().isoformat(), "project": short_ch(r.get("ch", "")), "id": r.get("tid", ""),
+           "title": title, "asked_because": (r.get("note") or "")[:300], "to": r.get("to", ""),
+           "answer": answer}
+    STATE.mkdir(parents=True, exist_ok=True)
+    with open(DECISIONS, "a") as f:
+        f.write(json.dumps(row) + "\n")
+
+
+def decisions(limit=80):
+    """Josh's past answers, newest last, each with his reason when one was recorded."""
+    try:
+        rows = [json.loads(line) for line in DECISIONS.read_text().splitlines() if line.strip()]
+    except (OSError, ValueError):
+        return []
+    out, why = [], {}
+    for r in rows:
+        if "why" in r and "answer" not in r:
+            why[r.get("id")] = r["why"]
+        else:
+            out.append(r)
+    for r in out:
+        if r.get("id") in why:
+            r["why"] = why[r["id"]]
+    return out[-limit:]
+
+
+def note_why(tid, text):
+    """`charon.py why <request id> --text-file f`: Josh's own reason for his answer, in his words,
+    as the orchestrator heard it. Attached to that decision; it changes no answer."""
+    if not any(r.get("id") == tid for r in decisions(limit=10**6)):
+        return False
+    with open(DECISIONS, "a") as f:
+        f.write(json.dumps({"id": tid, "why": text.strip()[:600], "at": now().isoformat()}) + "\n")
+    return True
+
+
+def push_back(ch, tid, v, d):
+    """Send a request back to its project without asking Josh, because what he decided before says
+    he would refuse it. Only ever spares him a no: nothing is done on a predicted yes. Holds only
+    when the decisions it names are on record and the request does not say what changed since."""
+    past = {r.get("id"): r for r in decisions(limit=10**6)}
+    based = [past[i] for i in (v.get("based_on") or []) if i in past]
+    note = (v.get("note") or "").strip()
+    text = order_text(ch, tid)
+    if not based or not note or "what changed" in text.lower():
+        return tap(ch, tid, v.get("to"), v.get("task") or text, note or "Ferryman could not predict Josh's answer.",
+                   v.get("recommendation") or "")
+    cited = "; ".join(f"on {r['at'][:10]} he answered '{r['answer']}' to \"{r['title'][:80]}\""
+                      + (f" ({r['why'][:120]})" if r.get("why") else "") for r in based[:3])
+    return close(ch, tid, f"Not put to Josh: Ferryman expects him to say no. {note} Before: {cited}. "
+                          f"If this one is different, file it again with a line starting 'What changed:' "
+                          f"and it goes to him.", "pushed back without asking Josh")
+
+
 def taps():
     try:
         return json.loads((STATE / "taps.json").read_text())
@@ -957,20 +1027,30 @@ def tap(ch, tid, to, task, note, recommendation):
 
 def check_taps():
     """Carry each answered tap on: approve routes the request, reject or send back closes it."""
-    t, lines = taps(), []
+    t, lines, lost = taps(), [], []
     for qid, r in list(t.items()):
         ok, out = ferry("channel", "head", "tap", "--id", qid, ch=r["ch"])
         answer = out.strip().splitlines()[-1].strip() if ok and out.strip() else ""
         if answer in ("", "pending"):
             continue
+        if answer == "unknown":
+            lost.append(r)                 # the question went missing: ask it again, never drop it
+        else:
+            record_decision(r, answer)
         if answer == "approve":
             lines.append(route(r["ch"], r["tid"], r["to"], r["task"], f"Josh approved. {r['note']}"))
-        elif answer == "unknown":
-            lines.append(close(r["ch"], r["tid"], "The approval question for this request was lost; file it again.", "rejected"))
-        else:
-            lines.append(close(r["ch"], r["tid"], f"Josh answered '{answer}' on the tap: not done. File it again with what he asked for.", "rejected by Josh"))
+        elif answer == "send back":
+            lines.append(close(r["ch"], r["tid"], "Josh sent this back: it is not ready for him yet. Do the work it "
+                                                  f"still needs, then file it again with a line starting 'What changed:'. "
+                                                  f"It needed him because: {r['note']}", "sent back by Josh"))
+        elif answer != "unknown":
+            lines.append(close(r["ch"], r["tid"], f"Josh said no ('{answer}'). Not done. Do not file it again unless "
+                                                  "something has changed, and then start it with 'What changed:'.",
+                               "rejected by Josh"))
         del t[qid]
     (STATE / "taps.json").write_text(json.dumps(t))
+    for r in lost:
+        lines.append(tap(r["ch"], r["tid"], r["to"], r["task"], r["note"], ""))
     return lines
 
 
@@ -1351,6 +1431,12 @@ if __name__ == "__main__":
     elif args[:1] == ["chains"]:
         with exclusive():
             print(json.dumps(chains(apply="--close" in args), indent=2))
+    elif args[:1] == ["why"] and len(args) == 4 and args[2] == "--text-file":
+        ok = note_why(args[1], Path(args[3]).read_text(encoding="utf-8"))
+        print("noted" if ok else f"no decision on record for {args[1]}")
+        sys.exit(0 if ok else 1)
+    elif args[:1] == ["decisions"]:
+        print(json.dumps(decisions(), indent=1))
     elif args[:1] == ["deadlines"]:
         print(json.dumps(deadlines(), indent=2))
     elif args[:1] == ["wake"]:

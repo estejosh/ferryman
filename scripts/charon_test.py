@@ -16,6 +16,7 @@ import charon  # noqa: E402
 charon.STATE = Path(tmp.name) / "state"
 charon.LEDGER = charon.STATE / "ledger.jsonl"
 charon.NOTES = charon.STATE / "notes.json"
+charon.DECISIONS = charon.STATE / "decisions.jsonl"
 CH = "ferryman-ferryman"
 TASKS = charon.COMMS / CH / "tasks"
 calls = []
@@ -260,6 +261,45 @@ assert "one tap" in out, "tier 2 work is asked, not routed: " + out
 ANSWERS["tap-b3"] = "approve"
 lines_ = charon.check_taps()
 assert any("routed to Ichabod (b3-r" in line for line in lines_), lines_
+
+# Josh's answers are kept, so the next ask like one he refused is judged against it.
+assert [r["answer"] for r in charon.decisions() if r["id"] == "b3"] == ["approve"], charon.decisions()
+
+
+def said(tid):
+    sub = [c for c in calls if c[:3] == ("channel", "submit", tid)]
+    return sub[-1][sub[-1].index("--result") + 1] if sub else ""
+
+
+for t_, ans in (("e1", "reject"), ("e2", "send back"), ("e3", "unknown")):
+    request(t_, f"ask: [hone] post the launch thread publicly ({t_})")
+    charon.tap(CH, t_, "Crane", f"ask: [hone] post the launch thread publicly ({t_})", "public post", "")
+    ANSWERS[f"tap-{t_}"] = ans
+lines_ = charon.check_taps()
+assert "Josh said no" in said("e1") and "file it again" not in said("e1").split(".")[0], said("e1")
+assert "What changed:" in said("e2") and "sent back by Josh" in " ".join(lines_), lines_
+assert "tap-e3" in charon.taps() and not said("e3"), "a lost question is asked again, never dropped"
+assert {r["id"]: r["answer"] for r in charon.decisions() if r["id"] in ("e1", "e2", "e3")} == \
+    {"e1": "reject", "e2": "send back"}
+del ANSWERS["tap-e3"]
+assert charon.note_why("e1", "No public posts until the site is done.")
+assert not charon.note_why("nope", "x")
+assert next(r for r in charon.decisions() if r["id"] == "e1")["why"].startswith("No public posts")
+
+# A push back spares Josh a no he already gave: only with his past answers on record, never when the
+# request says what changed, and never with nothing to go on.
+dp = {"kind": "ask", "order": "", "code": False}
+request("p1", "ask: [hone] post the launch thread publicly again")
+out = charon.act({"id": "p1", "project": CH, "verdict": "push_back", "based_on": ["e1"],
+                  "note": "He refused a public launch post until the site is done."}, dp, [])
+assert out.endswith("pushed back without asking Josh") and "tap-p1" not in charon.taps(), out
+assert "No public posts until" in said("p1") and "What changed:" in said("p1"), said("p1")
+request("p2", "ask: [hone] post the launch thread publicly. What changed: the site is live.")
+out = charon.act({"id": "p2", "project": CH, "verdict": "push_back", "based_on": ["e1"], "note": "same as before"}, dp, [])
+assert "one tap" in out, out
+request("p3", "ask: [hone] buy a second domain")
+out = charon.act({"id": "p3", "project": CH, "verdict": "push_back", "based_on": ["made-up"], "note": "guess"}, dp, [])
+assert "one tap" in out, "no record to stand on: Josh is asked: " + out
 
 # A deadline that runs out on work only Josh may decide asks him; it is not routed for a worker to refuse.
 request("d1", "ask: [natv] publish the trailer")
