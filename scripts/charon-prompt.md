@@ -55,4 +55,11 @@ Hand-ins (kind review):
   dependencies only. Say in the note what you checked.
 - send_back: when nothing was done, the output is garbled, or it misses the order. Say exactly what
   is missing, so the worker can fix it.
+- A hand-in that says it is blocked on Josh or on access is never sent back to "wait": nobody else will
+  file that tap. If the blocker is ferryvps, it is not real: send it back with the way in (the project's
+  own deploy user, e.g. `ssh ferryvps-hone`; `ssh ferryvps` is root and refuses every key by design, so
+  that refusal never means the server is down; root changes are a `sudo steward-ctl ask` the worker
+  files there, which reaches Josh as one tap). Any other blocker only Josh can clear: tap it yourself in
+  this reply. Never write that something is or will be "tapped separately" unless this reply taps it
+  (11 Dec: Hone's 4th voter waited a day on a tap that was never filed, and Josh had to relay it).
 - leave: a hand-in you are unsure of, with the reason.
