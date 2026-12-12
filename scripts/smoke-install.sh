@@ -80,6 +80,10 @@ printf '%s' "$again" | grep -q '"already_configured": true' || fail "second enab
 say "re-run ok"
 
 # 4. The machine says it can run a task.
+if [ "$win" = 0 ]; then
+  printf '#!/bin/sh\necho "smoke test engine"\n' >"$bindir/claude"
+  chmod +x "$bindir/claude"
+fi
 doc="$(timeout 120 "$ferry_exe" doctor </dev/null 2>&1)" || fail "ferry doctor failed: $doc"
 printf '%s' "$doc" | grep -q '^ready' || fail "doctor not ready: $doc"
 say "doctor ok"
