@@ -1,0 +1,8 @@
+# The checks every change to Ferryman must pass before anyone reviews it, cheapest
+# first. The worker runs them on each hand-in that changed code, stops at the first
+# failure and sends the work back on what it printed. Read from the commit the work
+# started from, so a change to this file only counts once it is merged.
+checks = [
+  "cargo fmt --all --check",
+  "cargo clippy --workspace --all-targets -- -D warnings",
+]

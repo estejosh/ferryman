@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+Work is checked by programs before any model reads it (12 Dec). A project can list its checks in `.ferryman-gate.toml`, cheapest first. The worker runs them on every hand-in that changed code, after the order's own checks and before any model reads it, and stops at the first failure. A failing gate check refutes the hand-in, so it goes back to the project on what the check printed. The file is read from the commit the work started from. Ferryman's own gate is format and clippy. See `docs/QUALITY_GATE.md`. A project with as many hand-ins waiting for review as its limit (5 by default, `improve.max_waiting`) starts no new order until some are reviewed. The master's own orders and verifications are not held.
+
 Charon stops passing requests back and forth (12 Dec). A request is routed at most twice, the second time to the other agent; after a second send-back it becomes one question for Josh with both refusals as context. Tier 2 or 3 work is never routed to an agent before he approves it, and the deadline's model-free last step asks him instead of routing it for a worker to refuse. `charon.py chains` lists the old bounce chains (natv-orch-1204-r-r-r-r-r and the like); `charon.py chains --close` keeps each request's newest open copy, closes the older copies as superseded, and asks Josh once where the request is his to decide.
 
 Engines are checked before they run dry. An engine with under 20 percent left of its daily or weekly budget, or a balance under 20 percent of what it held as the week began (top-ups count), moves behind every engine that is fine, so work goes to its fallback first; the operator gets one notice per engine (`engines::low_credit`).
