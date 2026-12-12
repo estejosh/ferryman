@@ -16,3 +16,7 @@ regexes = [
   # Fake key in the answer-scrubbing test (mcp_agent_tests.rs); not a credential.
   'sk-abcdefghijklmnopqrstuvwxyz0123456789',
 ]
+# The Android seal test pins one sealed-envelope test vector produced by the Rust seal
+# code (public keys, nonce, ciphertext). It is a fixture, not a credential; this path
+# is the only file it covers.
+paths = ['''android/app/src/test/java/im/ferryman/phone/SealTest\.kt''']
