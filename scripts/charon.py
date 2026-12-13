@@ -394,6 +394,62 @@ LIGHT = re.compile(r"(^|/)(docs?/|tests?/|test_|.*_test\.|.*\.md$|.*\.txt$|CHANG
                    r"requirements.*\.txt$)")
 PER_WAKE_ITEMS = 6
 
+# Code hand-ins (Josh, 13 Dec): Charon reviews them itself instead of sending every one to him. The
+# project's quality gate runs first, with no model: the worker ran it on the hand-in
+# (evidence::project_gate and run_check, docs/QUALITY_GATE.md) and signed what it found into the
+# result's evidence. A failing check sends the work back by name. Work that passed is read by the model
+# for faults only. What only Josh should judge goes to him unread. Accepting never merges: merging
+# code stays his.
+DIFF_CAP = 20_000             # characters of hand-in patch the model reads; a bigger change goes to Josh
+SENSITIVE_PATH = re.compile(r"secret|token|passw|credential|passkey|sign|auth|(^|[/_.-])keys?([/_.-]|$)|\.env\b|"
+                            r"(^|/)\.(github|forgejo|gitea|gitlab)/|(^|/)\.?ci[/.-]|release|deploy|selfheal|"
+                            r"(^|/)install[^/]*\.(sh|ps1)$|\.ferryman-gate\.toml$|access-policy", re.I)
+SENSITIVE_ADDED = re.compile(r"BEGIN [A-Z ]*PRIVATE KEY|\b(api[_-]?key|secret|token|passw(or)?d)\w*\s*[:=][^'\"\n]{0,24}['\"][^'\"\s]{8,}",
+                             re.I)
+
+
+def gate_of(ch, tid):
+    """The quality gate as the worker ran it on the newest hand-in: the checks that failed (the order's
+    own and the gate's, minus a default check that already failed before this change), the ones that
+    never finished, and whether the project's gate ran at all."""
+    td = COMMS / ch / "tasks" / tid
+    res = sorted(n for n in os.listdir(td) if n.startswith("result") and "sync-conflict" not in n) if td.is_dir() else []
+    ev = ((json.loads(_read(td / res[-1], 400000) or "{}").get("payload") or {}).get("evidence") or {}) if res else {}
+    checks = [c for c in ev.get("checks") or [] if isinstance(c, dict)]
+    failed = [c.get("command") or "?" for c in checks if c.get("exit_code") not in (0, None) and not c.get("already_failing")]
+    broken = [c.get("command") or "?" for c in checks if c.get("exit_code") is None]
+    return failed, broken, any(c.get("gate") for c in checks)
+
+
+def handin_patch(ch, tid):
+    found = sorted((WORK / short_ch(ch)).glob(f"*{tid}*/handin.patch"), key=lambda p: p.stat().st_mtime)
+    return _read(found[-1], DIFF_CAP + 1) if found else ""
+
+
+def code_path(ch, tid):
+    """How a code hand-in is judged: ("send_back", why) when the gate failed, ("josh", why) when only
+    Josh should judge it, or ("model", patch) for a fault review of the capped diff."""
+    failed, broken, ran = gate_of(ch, tid)
+    if failed:
+        return "send_back", ("the quality gate failed: " + "; ".join(f"`{c}`" for c in failed[:3])
+                             + ". Make it pass, then hand it in again.")
+    if broken or not ran:
+        return "josh", "the quality gate could not run" + (f" (`{broken[0]}` did not finish)" if broken else "")
+    patch = handin_patch(ch, tid)
+    if not patch:
+        return "josh", "no hand-in patch to read"
+    if len(patch) > DIFF_CAP:
+        return "josh", f"diff over {DIFF_CAP:,} characters"
+    touchy = [f for f in re.findall(r"^diff --git a/(\S+)", patch, re.M) if SENSITIVE_PATH.search(f)]
+    if touchy:
+        return "josh", "touches " + ", ".join(touchy[:3])
+    added = "\n".join(line for line in patch.splitlines() if line.startswith("+") and not line.startswith("+++"))
+    if SENSITIVE_ADDED.search(added):
+        return "josh", "adds what looks like a secret"
+    if any(w in order_text(ch, tid).lower() for w in TIER_WORDS):
+        return "josh", "tier 2 or 3 work"
+    return "model", patch
+
 SYSTEM = (Path(__file__).with_name("charon-prompt.md").read_text(encoding="utf-8").strip()
           if Path(__file__).with_name("charon-prompt.md").exists() else "")
 
@@ -504,8 +560,12 @@ def act(v, d, josh):
     tid, ch, verdict, note = v.get("id"), v.get("project"), v.get("verdict"), (v.get("note") or "").strip()
     if d is None:
         return f"{tid}: unknown item, ignored"
-    if d.get("code") and verdict == "accept":
-        verdict = "josh"                                  # code never accepted by Charon
+    code = d.get("code") and d.get("kind") == "review"
+    if code and not ((d.get("review") == "model" and verdict in ("accept", "send_back"))
+                     or (d.get("review") == "send_back" and verdict == "send_back")):
+        verdict = v["verdict"] = "josh"                    # gate not passed, or only Josh may judge it
+    if code and verdict in ("accept", "send_back") and not note:
+        verdict = v["verdict"] = "josh"                    # a code verdict says what was checked or found
     if verdict == "answer" and d["kind"] == "ask" and v.get("answer"):
         ok1, o1 = ferry("channel", "claim", tid, ch=ch)
         ok2, o2 = ferry("channel", "submit", tid, "--result", v["answer"], ch=ch) if ok1 else (False, o1)
@@ -524,19 +584,25 @@ def act(v, d, josh):
         # ("only Ash", "Cerberus only"), which is not a reason: route it.
         return leave_request(ch, tid, d, note)
     if verdict == "accept":
-        ok, o = ferry("channel", "review", tid, "--accept", "--notes", f"Charon: {note}", ch=ch)
+        # Never a merge: an accept signed by Charon is not the master's key, so nothing auto-merges it,
+        # and accepted code waits for Josh to merge it.
+        ok, o = ferry("channel", "review", tid, "--accept", "--notes", f"Charon: {note}"
+                      + (" Merging stays with Josh." if code else ""), ch=ch)
         if ok:
             tell_requester(ch, tid)
+            if code:
+                josh.append(f"{tid} ({short_ch(ch)}): accepted by Charon, ready for you to merge")
+                return f"{tid}: code accepted ({note})"
             return f"{tid}: accepted ({note})"
         return ask_josh(ch, tid, f"accept not filed: {note}")
     if verdict == "send_back":
         howto = vps_howto(ch, f"{note} {d.get('order') or ''}").strip()
         ok, o = ferry("channel", "review", tid, "--notes", f"Charon: {note}" + (f"\n\n{howto}" if howto else ""), ch=ch)
         if ok:
-            return f"{tid}: sent back ({note})"
+            return f"{tid}: {'code ' if code else ''}sent back ({note})"
         return ask_josh(ch, tid, f"send-back not filed: {note}")
     if verdict == "josh":
-        josh.append(f"{tid} ({ch[:-9] if ch.endswith('-ferryman') else ch}): {note[:80]}")
+        josh.append(f"{tid} ({short_ch(ch)}): {note[:80]}")
         return f"{tid}: code change, to Josh"
     return ask_josh(ch, tid, note or "no decision")
 
@@ -1741,7 +1807,16 @@ def judge(items, budget, lim, day, month, reason="manual", model="sonnet", gener
     by_id = {(d["project"], d["id"]): d for d in dossiers}
     started = now()
     lines, josh = [], []
-    paid = [d for d in dossiers if not d["code"]]
+    gated = {}
+    for d in dossiers:
+        if d["code"] and d["kind"] == "review":
+            how, why = code_path(d["project"], d["id"])
+            d["review"] = how
+            if how == "model":
+                d["diff"] = why
+            else:
+                gated[(d["project"], d["id"])] = (how, why)
+    paid = [d for d in dossiers if not d["code"] or d.get("review") == "model"]
     # The spend is recorded *before* anything that can raise, and never taken back: a call that
     # fails or times out has still been paid for, so it counts against the wake and the day and
     # month caps and the retry is not free. Until the call reports its real cost, the estimate is
@@ -1765,10 +1840,16 @@ def judge(items, budget, lim, day, month, reason="manual", model="sonnet", gener
         cost = round(cost if math.isfinite(cost) and 0 <= cost <= budget else budget, 4)
         if cost != reserve["cost_usd"]:          # a real cost below the estimate restates the row
             bump({**reserve, "cost_usd": cost, "pending": False})
-    for d in dossiers:                                   # code hand-ins go to Josh without a model call
-        if d["code"]:
+    judged = {(v.get("project"), v.get("id")) for v in verdicts}
+    for d in dossiers:            # gate failures and Josh's code: decided with no model call
+        key = (d["project"], d["id"])
+        if key in gated:
+            verdicts = [v for v in verdicts if (v.get("project"), v.get("id")) != key]
+            how, why = gated[key]
+            verdicts.append({"id": d["id"], "project": d["project"], "verdict": how, "note": why})
+        elif d["code"] and key not in judged and not err:   # a failed call is retried next wake
             verdicts.append({"id": d["id"], "project": d["project"], "verdict": "josh",
-                             "note": f"{len(d['files'])} files: " + ", ".join(d["files"][:3])})
+                             "note": "no verdict from the review"})
     seen = {}                                            # items already judged and left: skip a day
     try:
         seen = json.loads((STATE / "seen.json").read_text())

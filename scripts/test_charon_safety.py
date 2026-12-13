@@ -154,6 +154,9 @@ class SafetyTests(unittest.TestCase):
         """Every wake the deployed version wrote left a keyless summary beside its reserve. The new
         code must charge that spend once, not twice, and must keep a keyless row that has no
         reserve (the deployed version's own $0.10 wake) exactly once."""
+        # Midday, so rows two hours old are still today: run just after midnight UTC they were not.
+        noon = dt.datetime.now(dt.timezone.utc).replace(hour=12, minute=0, second=0, microsecond=0)
+        self.enterContext(patch.object(charon, "now", return_value=noon))
         paid = self.today(0.10, minutes_ago=120)
         reserve = {"ts": paid["ts"], "wake": "seed-0.1-120", "cost_usd": 0.1, "pending": True}
         summary = {k: v for k, v in paid.items() if k != "wake"}          # the old keyless summary
