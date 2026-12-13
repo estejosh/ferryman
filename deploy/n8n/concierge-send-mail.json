@@ -1,0 +1,194 @@
+{
+ "name": "Concierge send mail",
+ "nodes": [
+  {
+   "parameters": {
+    "httpMethod": "POST",
+    "path": "concierge-send-mail",
+    "authentication": "headerAuth",
+    "responseMode": "lastNode",
+    "options": {}
+   },
+   "name": "Webhook",
+   "type": "n8n-nodes-base.webhook",
+   "typeVersion": 2,
+   "position": [
+    0,
+    0
+   ],
+   "webhookId": "concierge-send-mail",
+   "credentials": {
+    "httpHeaderAuth": {
+     "id": "",
+     "name": "Concierge mail hook"
+    }
+   }
+  },
+  {
+   "parameters": {
+    "conditions": {
+     "options": {
+      "caseSensitive": true,
+      "leftValue": "",
+      "typeValidation": "strict"
+     },
+     "conditions": [
+      {
+       "id": "t",
+       "leftValue": "={{ $json.body.thread_id }}",
+       "rightValue": "",
+       "operator": {
+        "type": "string",
+        "operation": "notEmpty"
+       }
+      }
+     ],
+     "combinator": "and"
+    }
+   },
+   "name": "Reply in a thread?",
+   "type": "n8n-nodes-base.if",
+   "typeVersion": 2,
+   "position": [
+    240,
+    0
+   ]
+  },
+  {
+   "parameters": {
+    "method": "GET",
+    "url": "=https://gmail.googleapis.com/gmail/v1/users/me/threads/{{ $json.body.thread_id }}",
+    "authentication": "predefinedCredentialType",
+    "nodeCredentialType": "gmailOAuth2",
+    "options": {},
+    "sendQuery": true,
+    "queryParameters": {
+     "parameters": [
+      {
+       "name": "format",
+       "value": "metadata"
+      },
+      {
+       "name": "metadataHeaders",
+       "value": "Message-Id"
+      },
+      {
+       "name": "metadataHeaders",
+       "value": "References"
+      }
+     ]
+    }
+   },
+   "name": "Get thread headers",
+   "type": "n8n-nodes-base.httpRequest",
+   "typeVersion": 4.2,
+   "position": [
+    480,
+    -120
+   ],
+   "credentials": {
+    "gmailOAuth2": {
+     "id": "joshGmail01",
+     "name": "Josh Gmail (export watcher)"
+    }
+   }
+  },
+  {
+   "parameters": {
+    "jsCode": "// Plain text mail from Josh's Gmail. Recipients were fixed by the concierge and approved by his tap.\nconst b = $('Webhook').first().json.body;\nconst clean = s => String(s || '').replace(/[\\r\\n]+/g, ' ').slice(0, 300);\nconst to = (Array.isArray(b.to) ? b.to : []).map(clean).filter(a => /^[^@\\s,<>]+@[^@\\s,<>]+$/.test(a));\nif (!to.length) throw new Error('no valid recipient');\nconst head = [`To: ${to.join(', ')}`, `Subject: =?UTF-8?B?${Buffer.from(clean(b.subject)).toString('base64')}?=`,\n  'Content-Type: text/plain; charset=UTF-8', 'MIME-Version: 1.0'];\nlet threadId;\nif (b.thread_id) {\n  try {\n    const msgs = $('Get thread headers').first().json.messages || [];\n    const last = msgs[msgs.length - 1];\n    const mid = ((last.payload.headers || []).find(h => h.name.toLowerCase() === 'message-id') || {}).value;\n    if (mid) { head.push(`In-Reply-To: ${mid}`, `References: ${mid}`); threadId = b.thread_id; }\n  } catch (e) { /* send as a new mail if the thread cannot be read */ }\n}\nconst raw = Buffer.from(head.join('\\r\\n') + '\\r\\n\\r\\n' + String(b.body).slice(0, 8000), 'utf8').toString('base64').replace(/\\+/g, '-').replace(/\\//g, '_').replace(/=+$/, '');\nreturn [{ json: { raw, threadId } }];"
+   },
+   "name": "Build mail",
+   "type": "n8n-nodes-base.code",
+   "typeVersion": 2,
+   "position": [
+    720,
+    0
+   ]
+  },
+  {
+   "parameters": {
+    "method": "POST",
+    "url": "https://gmail.googleapis.com/gmail/v1/users/me/messages/send",
+    "authentication": "predefinedCredentialType",
+    "nodeCredentialType": "gmailOAuth2",
+    "options": {},
+    "sendBody": true,
+    "specifyBody": "json",
+    "jsonBody": "={{ JSON.stringify($json.threadId ? { raw: $json.raw, threadId: $json.threadId } : { raw: $json.raw }) }}"
+   },
+   "name": "Send through Gmail",
+   "type": "n8n-nodes-base.httpRequest",
+   "typeVersion": 4.2,
+   "position": [
+    960,
+    0
+   ],
+   "credentials": {
+    "gmailOAuth2": {
+     "id": "joshGmail01",
+     "name": "Josh Gmail (export watcher)"
+    }
+   }
+  }
+ ],
+ "connections": {
+  "Webhook": {
+   "main": [
+    [
+     {
+      "node": "Reply in a thread?",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  },
+  "Reply in a thread?": {
+   "main": [
+    [
+     {
+      "node": "Get thread headers",
+      "type": "main",
+      "index": 0
+     }
+    ],
+    [
+     {
+      "node": "Build mail",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  },
+  "Get thread headers": {
+   "main": [
+    [
+     {
+      "node": "Build mail",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  },
+  "Build mail": {
+   "main": [
+    [
+     {
+      "node": "Send through Gmail",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  }
+ },
+ "active": false,
+ "settings": {
+  "executionOrder": "v1"
+ },
+ "meta": {
+  "note": "POST /webhook/concierge-send-mail on 127.0.0.1:5678 only; header X-Concierge-Key checked by the 'Concierge mail hook' header-auth credential. The value is the channel secret CONCIERGE_MAIL_HOOK and is never in this file."
+ }
+}

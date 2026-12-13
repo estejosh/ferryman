@@ -1,0 +1,315 @@
+{
+ "name": "Concierge mail and calendar",
+ "nodes": [
+  {
+   "parameters": {
+    "rule": {
+     "interval": [
+      {
+       "field": "minutes",
+       "minutesInterval": 30
+      }
+     ]
+    }
+   },
+   "name": "Every 30 min",
+   "type": "n8n-nodes-base.scheduleTrigger",
+   "typeVersion": 1.2,
+   "position": [
+    0,
+    0
+   ]
+  },
+  {
+   "parameters": {},
+   "name": "Manual run",
+   "type": "n8n-nodes-base.manualTrigger",
+   "typeVersion": 1,
+   "position": [
+    0,
+    160
+   ]
+  },
+  {
+   "parameters": {
+    "method": "GET",
+    "url": "https://gmail.googleapis.com/gmail/v1/users/me/messages",
+    "authentication": "predefinedCredentialType",
+    "nodeCredentialType": "gmailOAuth2",
+    "options": {},
+    "sendQuery": true,
+    "queryParameters": {
+     "parameters": [
+      {
+       "name": "q",
+       "value": "in:inbox category:primary is:unread newer_than:1d"
+      },
+      {
+       "name": "maxResults",
+       "value": "40"
+      }
+     ]
+    }
+   },
+   "name": "List Primary unread",
+   "type": "n8n-nodes-base.httpRequest",
+   "typeVersion": 4.2,
+   "position": [
+    240,
+    0
+   ],
+   "credentials": {
+    "gmailOAuth2": {
+     "id": "joshGmail01",
+     "name": "Josh Gmail (export watcher)"
+    }
+   }
+  },
+  {
+   "parameters": {
+    "jsCode": "return ($input.first().json.messages || []).map(m => ({ json: { id: m.id } }));"
+   },
+   "name": "Flatten",
+   "type": "n8n-nodes-base.code",
+   "typeVersion": 2,
+   "position": [
+    480,
+    0
+   ]
+  },
+  {
+   "parameters": {
+    "method": "GET",
+    "url": "=https://gmail.googleapis.com/gmail/v1/users/me/messages/{{ $json.id }}",
+    "authentication": "predefinedCredentialType",
+    "nodeCredentialType": "gmailOAuth2",
+    "options": {
+     "batching": {
+      "batch": {
+       "batchSize": 10,
+       "batchInterval": 1000
+      }
+     }
+    },
+    "sendQuery": true,
+    "queryParameters": {
+     "parameters": [
+      {
+       "name": "format",
+       "value": "metadata"
+      },
+      {
+       "name": "metadataHeaders",
+       "value": "From"
+      },
+      {
+       "name": "metadataHeaders",
+       "value": "Subject"
+      }
+     ]
+    }
+   },
+   "name": "Metadata only",
+   "type": "n8n-nodes-base.httpRequest",
+   "typeVersion": 4.2,
+   "position": [
+    720,
+    0
+   ],
+   "credentials": {
+    "gmailOAuth2": {
+     "id": "joshGmail01",
+     "name": "Josh Gmail (export watcher)"
+    }
+   }
+  },
+  {
+   "parameters": {
+    "jsCode": "// Only from, subject, a 200-character snippet and the thread id. Never a body, never an attachment.\nconst h = (m, n) => ((m.payload && m.payload.headers) || []).find(x => x.name.toLowerCase() === n)?.value || '';\nconst items = $input.all().map(i => i.json).map(m => ({ from: h(m, 'from').slice(0, 200), subject: h(m, 'subject').slice(0, 200),\n  snippet: String(m.snippet || '').slice(0, 200), thread_id: m.threadId, at: new Date(Number(m.internalDate || 0)).toISOString() }));\nconst body = JSON.stringify({ updated: new Date().toISOString(), items }, null, 1);\nreturn [{ json: {}, binary: { data: await this.helpers.prepareBinaryData(Buffer.from(body, 'utf8'), 'inbox.json', 'application/json') } }];"
+   },
+   "name": "Build inbox.json",
+   "type": "n8n-nodes-base.code",
+   "typeVersion": 2,
+   "position": [
+    960,
+    0
+   ]
+  },
+  {
+   "parameters": {
+    "operation": "write",
+    "fileName": "/data/concierge/inbox.json",
+    "dataPropertyName": "data",
+    "options": {}
+   },
+   "name": "Write inbox.json",
+   "type": "n8n-nodes-base.readWriteFile",
+   "typeVersion": 1,
+   "position": [
+    1200,
+    0
+   ]
+  },
+  {
+   "parameters": {
+    "operation": "getAll",
+    "calendar": {
+     "__rl": true,
+     "value": "primary",
+     "mode": "id"
+    },
+    "returnAll": true,
+    "timeMin": "={{ $now.toISO() }}",
+    "timeMax": "={{ $now.plus({hours: 36}).toISO() }}",
+    "options": {
+     "singleEvents": true
+    }
+   },
+   "name": "Calendar next 36 h",
+   "type": "n8n-nodes-base.googleCalendar",
+   "typeVersion": 1.2,
+   "position": [
+    240,
+    320
+   ],
+   "disabled": true,
+   "credentials": {
+    "googleCalendarOAuth2Api": {
+     "id": "",
+     "name": "Google Calendar (Josh)"
+    }
+   }
+  },
+  {
+   "parameters": {
+    "jsCode": "const items = $input.all().map(i => i.json).map(e => ({ title: String(e.summary || '(no title)').slice(0, 120),\n  start: (e.start && (e.start.dateTime || e.start.date)) || '', end: (e.end && (e.end.dateTime || e.end.date)) || '',\n  guests: (e.attendees || []).length }));\nconst body = JSON.stringify({ updated: new Date().toISOString(), items }, null, 1);\nreturn [{ json: {}, binary: { data: await this.helpers.prepareBinaryData(Buffer.from(body, 'utf8'), 'calendar.json', 'application/json') } }];"
+   },
+   "name": "Build calendar.json",
+   "type": "n8n-nodes-base.code",
+   "typeVersion": 2,
+   "position": [
+    480,
+    320
+   ],
+   "disabled": true
+  },
+  {
+   "parameters": {
+    "operation": "write",
+    "fileName": "/data/concierge/calendar.json",
+    "dataPropertyName": "data",
+    "options": {}
+   },
+   "name": "Write calendar.json",
+   "type": "n8n-nodes-base.readWriteFile",
+   "typeVersion": 1,
+   "position": [
+    720,
+    320
+   ],
+   "disabled": true
+  }
+ ],
+ "connections": {
+  "Every 30 min": {
+   "main": [
+    [
+     {
+      "node": "List Primary unread",
+      "type": "main",
+      "index": 0
+     },
+     {
+      "node": "Calendar next 36 h",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  },
+  "Manual run": {
+   "main": [
+    [
+     {
+      "node": "List Primary unread",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  },
+  "List Primary unread": {
+   "main": [
+    [
+     {
+      "node": "Flatten",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  },
+  "Flatten": {
+   "main": [
+    [
+     {
+      "node": "Metadata only",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  },
+  "Metadata only": {
+   "main": [
+    [
+     {
+      "node": "Build inbox.json",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  },
+  "Build inbox.json": {
+   "main": [
+    [
+     {
+      "node": "Write inbox.json",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  },
+  "Calendar next 36 h": {
+   "main": [
+    [
+     {
+      "node": "Build calendar.json",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  },
+  "Build calendar.json": {
+   "main": [
+    [
+     {
+      "node": "Write calendar.json",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  }
+ },
+ "active": false,
+ "settings": {
+  "executionOrder": "v1"
+ },
+ "meta": {
+  "note": "Writes /data/concierge/inbox.json and calendar.json (the container needs that bind mount). Calendar nodes stay disabled until a Google Calendar credential exists."
+ }
+}
