@@ -539,6 +539,7 @@ def fake_run(cmd, **k):
     if cmd[:3] == ["ferry", "channel", "gate"]:
         gate_calls.append(cmd[3])
         assert Path(k["env"]["CARGO_TARGET_DIR"]).is_relative_to(charon.GATE_SCRATCH), "build output in scratch"
+        assert str(Path.home() / ".cargo" / "bin") in k["env"]["PATH"].split(":"), "cargo is on the gate's PATH"
         ans = GATE.get(cmd[3], {"ran": False, "why": "no gate to run"})
         if ans == "timeout":
             raise charon.subprocess.TimeoutExpired(cmd, k.get("timeout"))
@@ -591,7 +592,7 @@ assert "code accepted" in out[0], "a default check that already failed before is
 
 # 13 Dec (Josh): "i am not a programmer, i do not want to have it handed to me for me to fix it". What
 # needs fixing goes back to the worker with what to do; Josh only gets a yes or no on a clean change.
-for tid, kw, fix in [("j2", {"checks": (dict(OK, exit_code=None, error="timed out"),)}, "did not finish in time"),
+for tid, kw, fix in [("j2", {"checks": (dict(OK, exit_code=None, error="timed out"),)}, "did not run to the end"),
                      ("j3", {"patch": None}, "no change here to check"),
                      ("j4", {"patch": PATCH + "+" + "x" * charon.DIFF_CAP + "\n"}, "too big to check in one go"),
                      ("j8", {"patch": PATCH + '+const API_KEY: &str = "sk-abcdefghijklmnop";\n'}, "password, key or token")]:
@@ -669,6 +670,17 @@ assert gate_calls == ["o5", "o6"] and "o6: code accepted" in out[0], out
 GATE["o7"] = {"ran": True, "checks": [OK], "diff": PATCH.replace("src/lib.rs", "deploy/run.sh")}
 out = run([handin("o7", checks=(), patch=None)], model=[{"id": "o7", "verdict": "accept", "note": "ok"}])
 assert "o7: code checked, Josh decides (how it is deployed)" in out[0], ("the gate's diff is held to the same rules", out)
+# 13 Dec: cargo was not on Charon's PATH and every old hand-in was sent back for it. A check that could
+# not start is this machine's fault: nothing is sent back or kept, and the fleet hears it is broken.
+GATE["s1"] = {"ran": True, "checks": [dict(OK, exit_code=None, error="could not start: No such file or directory (os error 2)")],
+              "diff": PATCH}
+gate_calls.clear()
+out = run([handin("s1", checks=(), patch=None)], model=[{"id": "s1", "verdict": "accept", "note": "ok"}])
+assert out == [] and not any(c[:2] == ("channel", "review") for c in calls), ("the worker is not blamed", out)
+assert any("checker on grouchly is broken" in n for n in notes_sent), notes_sent
+GATE["s1"] = {"ran": True, "checks": [OK], "diff": PATCH}
+out = run([handin("s1", checks=(), patch=None)], model=[{"id": "s1", "verdict": "accept", "note": "ok"}])
+assert gate_calls == ["s1", "s1"] and "s1: code accepted" in out[0], ("not kept: checked again once fixed", out)
 charon.GATE_MIN_FREE = 2**62
 GATE["o8"] = {"ran": True, "checks": [OK], "diff": PATCH}
 gate_calls.clear()
