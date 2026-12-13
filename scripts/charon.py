@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Charon (head.grouchly): the always-on head, metered.
 
-A small local service. n8n POSTs /wake every 10 minutes. Charon looks for waiting work with plain file
+A small local service that wakes on events (hand-ins, messages, Josh's answers); n8n POSTs /wake every
+10 minutes as a safety net. Charon looks for waiting work with plain file
 reads (no model). Only when something waits, and only inside its limits, it runs one Claude Code headless
 decision call (no tools) with a per-wake budget, records the real cost in its ledger, and tells Josh through ferry notify.
 
@@ -44,6 +45,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
 import tomllib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -471,8 +473,8 @@ def gate_run(ch, tid, left):
         return json.loads(cache.read_text())
     except (OSError, ValueError):
         pass
-    if left["gates"] < 1:
-        return None
+    if left["gates"] < 1 and time.monotonic() >= left.get("until", 0):
+        return None                    # one per wake, then more only while the wake's time allows
     GATE_SCRATCH.mkdir(parents=True, exist_ok=True)
     if shutil.disk_usage(GATE_SCRATCH).free < GATE_MIN_FREE:
         log(f"gate: {ch}/{tid} waits: under {GATE_MIN_FREE >> 30} GB free")
@@ -2044,7 +2046,7 @@ def judge(items, budget, lim, day, month, reason="manual", model="sonnet", gener
     by_id = {(d["project"], d["id"]): d for d in dossiers}
     started = now()
     lines, josh = [], []
-    gated, diffs, left = {}, 0, {"gates": GATE_PER_WAKE}
+    gated, diffs, left = {}, 0, {"gates": GATE_PER_WAKE, "until": time.monotonic() + GATE_WAKE_SECS}
     for d in dossiers:
         if d["code"] and d["kind"] == "review":
             how, why, area = code_path(d["project"], d["id"], left)
@@ -2154,6 +2156,118 @@ def status():
 
 # ---------------------------------------------------------------- local HTTP (127.0.0.1 only)
 
+# ---------------------------------------------------------------- waking on events (Josh, 13 Dec)
+#
+# Charon wakes when something happens instead of on a fixed 10-minute timer. Ferryman has no event to
+# subscribe to, but every event lands as a file: a hand-in or any signed action appends to a ledger
+# (`ledger.<agent>.jsonl` in the channel or in `handins/<agent>/`), a message is a new file under
+# `messages/<project>/`, and Josh's answer is a new `questions/<id>.answer.json`. A thread reads those
+# paths' change times (a few hundred stats, no model) and wakes once things go quiet, so a burst is one
+# run. While a wake leaves work waiting it runs again straight away, inside the same spend limits; it
+# stops when nothing waits. n8n's 10-minute call is the safety net: it always keeps the heartbeat, and
+# runs a wake only when something changed or an hour has passed.
+EVENT_SCAN_SECS = 30           # how often the change times are read
+EVENT_QUIET_SECS = 60          # a burst is one run: wake once nothing new has come for this long
+EVENT_MAX_WAIT_SECS = 300      # ...but never wait longer than this after the first change
+BACKLOG_PAUSE_SECS = 20        # between back-to-back runs (paid calls still wait RETRY_MIN, in wake())
+FALLBACK_SECS = 3600           # n8n's tick runs a wake at least this often even with no change
+GATE_WAKE_SECS = 480           # old code hand-ins gated in one wake: one, then more while under this
+BACKLOG = threading.Event()    # set while the last wake left work waiting
+EVENTS = {"mark": 0.0, "first": None, "last_change": None, "last_run": 0.0}
+
+
+def event_mark():
+    """The newest change time among the places events land. Charon's own ledger is left out, so its
+    own writes do not wake it."""
+    newest = 0.0
+    try:
+        channels = [p for p in COMMS.iterdir() if p.is_dir()]
+    except OSError:
+        return newest
+    for ch in channels:
+        # handins/ also holds one folder per order, thousands of them: list it once and stat only
+        # handins/<agent>/ledger.<agent>.jsonl, the one place a worker's ledger is (13 Dec: a glob
+        # into every order folder took 6 s on grouchly).
+        try:
+            agents = [e.name for e in os.scandir(ch / "handins") if e.is_dir()]
+        except OSError:
+            agents = []
+        paths = [*ch.glob("ledger.*.jsonl"), *(ch / "handins" / a / f"ledger.{a}.jsonl" for a in agents),
+                 ch / "messages", *ch.glob("messages/*"), ch / "questions"]
+        for p in paths:
+            if p.name == "ledger.charon.jsonl":
+                continue
+            try:
+                newest = max(newest, p.stat().st_mtime)
+            except OSError:
+                pass
+    return newest
+
+
+def run_wake(reason):
+    """Start one wake in the background unless one is running. True when it started."""
+    if RUNNING.is_set() or not LOCK.acquire(blocking=False):
+        return False
+    RUNNING.set()
+    EVENTS["last_run"], EVENTS["first"] = time.time(), None   # this run handles what was pending
+
+    def go():
+        result = {}
+        try:
+            with exclusive():
+                result = wake(reason)
+            log(json.dumps(result))
+        except Exception as e:
+            log(f"wake failed: {e}")
+        finally:
+            # Work left waiting: run again. Nothing waiting, or a spend limit or the stop flag: stop.
+            # "too soon" is the paid-call retry limit; the backlog run comes back after it.
+            if result.get("ran") or result.get("why") == "too soon":
+                BACKLOG.set()
+            else:
+                BACKLOG.clear()
+            RUNNING.clear()
+            LOCK.release()
+    threading.Thread(target=go, daemon=True).start()
+    return True
+
+
+def event_tick(t, mark):
+    """One look: note a change, wake once a burst has gone quiet, or run again while work waits.
+    Returns what it started ("event", "backlog") or None."""
+    if mark > EVENTS["mark"]:
+        EVENTS["mark"], EVENTS["last_change"] = mark, t
+        EVENTS["first"] = EVENTS["first"] or t
+    first = EVENTS["first"]
+    due = first is not None and (t - (EVENTS["last_change"] or first) >= EVENT_QUIET_SECS
+                                 or t - first >= EVENT_MAX_WAIT_SECS)
+    if due and run_wake("event"):
+        EVENTS["first"] = None
+        return "event"
+    if BACKLOG.is_set() and t - EVENTS.get("last_backlog", 0.0) >= BACKLOG_PAUSE_SECS and run_wake("backlog"):
+        EVENTS["last_backlog"] = t
+        return "backlog"
+    return None
+
+
+def watch_events():
+    """The event loop, for the life of the service."""
+    EVENTS["mark"] = event_mark()
+    while True:
+        time.sleep(EVENT_SCAN_SECS)
+        try:
+            event_tick(time.time(), event_mark())
+        except Exception as e:                 # the loop must outlive any one bad look
+            log(f"event watch: {e}")
+
+
+def fallback_due():
+    """Whether n8n's tick should run a full wake: something changed and is not yet handled, work is
+    waiting, or an hour has passed since the last run."""
+    return bool(EVENTS["first"] or BACKLOG.is_set() or time.time() - EVENTS["last_run"] >= FALLBACK_SECS)
+
+
+
 class H(BaseHTTPRequestHandler):
     def _send(self, code, body):
         b = json.dumps(body).encode()
@@ -2171,20 +2285,19 @@ class H(BaseHTTPRequestHandler):
     def do_POST(self):
         HOME.mkdir(parents=True, exist_ok=True)
         if self.path == "/wake":
-            if RUNNING.is_set() or not LOCK.acquire(blocking=False):
+            # n8n's tick is now the safety net. It always keeps the heartbeat (a quiet Charon must still
+            # be seen alive); it runs a wake only when something is due (fallback_due).
+            if RUNNING.is_set():
                 return self._send(200, {"ran": False, "why": "already running"})
-            RUNNING.set()
-
-            def go():
+            if not fallback_due():
                 try:
-                    with exclusive():
-                        log(json.dumps(wake()))
+                    bridge()
+                    heartbeat()
                 except Exception as e:
-                    log(f"wake failed: {e}")
-                finally:
-                    RUNNING.clear()
-                    LOCK.release()
-            threading.Thread(target=go, daemon=True).start()
+                    log(f"heartbeat failed: {e}")
+                return self._send(200, {"ran": False, "why": "no change since the last run", "heartbeat": True})
+            if not run_wake("n8n"):
+                return self._send(200, {"ran": False, "why": "already running"})
             return self._send(202, {"started": True})
         if self.path == "/stop":
             (HOME / "stop").write_text(now().isoformat())
@@ -2295,5 +2408,6 @@ if __name__ == "__main__":
             print(json.dumps(wake("manual"), indent=2))
     else:
         HOME.mkdir(parents=True, exist_ok=True)
-        log(f"charon listening on 127.0.0.1:{PORT}")
+        log(f"charon listening on 127.0.0.1:{PORT}; waking on events")
+        threading.Thread(target=watch_events, daemon=True).start()
         ThreadingHTTPServer(("127.0.0.1", PORT), H).serve_forever()
