@@ -70,6 +70,10 @@ Hand-ins (kind review):
   taste or what you would have done instead. accept when you find no fault, and say in the note what
   you checked. send_back when you find one, naming each fault with its file and what is wrong. For code
   the verdict is accept or send_back, nothing else. Accepting never merges: Josh merges.
+- A code item with `"decide"` changes an area only Josh approves (named there). Review it the same way.
+  If you accept, Josh gets a yes or no with your note: he is not a programmer, so write that note in
+  plain words (what the change does and what you checked), with no code, paths or jargon. Send back
+  anything that needs fixing: Josh is never asked to fix code.
 - send_back: when nothing was done, the output is garbled, or it misses the order. Say exactly what
   is missing, so the worker can fix it.
 - A hand-in that says it is blocked on Josh or on access is never sent back to "wait": nobody else will
