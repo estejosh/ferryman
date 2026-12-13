@@ -689,11 +689,18 @@ assert "o4: code sent back" in out[0] and "did not finish" in out[0], out
 assert not (charon.GATE_SCRATCH / "run").exists(), "a killed run's scratch is removed too"
 GATE["o5"] = GATE["o6"] = {"ran": True, "checks": [OK], "diff": PATCH}
 gate_calls.clear()
+charon.GATE_WAKE_SECS = 0
 out = run([handin("o5", checks=(), patch=None), handin("o6", checks=(), patch=None)],
           model=[{"id": "o5", "verdict": "accept", "note": "ok"}, {"id": "o6", "verdict": "accept", "note": "ok"}])
 assert gate_calls == ["o5"] and len(out) == 1 and "o5" in out[0], ("one gate run per wake; the other waits", out)
 out = run([handin("o6", checks=(), patch=None)], model=[{"id": "o6", "verdict": "accept", "note": "ok"}])
 assert gate_calls == ["o5", "o6"] and "o6: code accepted" in out[0], out
+charon.GATE_WAKE_SECS = 480                          # 13 Dec: more than one per wake while time allows
+GATE["o9"] = GATE["o10"] = {"ran": True, "checks": [OK], "diff": PATCH}
+gate_calls.clear()
+out = run([handin("o9", checks=(), patch=None), handin("o10", checks=(), patch=None)],
+          model=[{"id": "o9", "verdict": "accept", "note": "ok"}, {"id": "o10", "verdict": "accept", "note": "ok"}])
+assert gate_calls == ["o9", "o10"] and len(out) == 2, ("both gated in one wake, one at a time", out)
 GATE["o7"] = {"ran": True, "checks": [OK], "diff": PATCH.replace("src/lib.rs", "deploy/run.sh")}
 out = run([handin("o7", checks=(), patch=None)], model=[{"id": "o7", "verdict": "accept", "note": "ok"}])
 assert "o7: code checked, Josh decides (how it is deployed)" in out[0], ("the gate's diff is held to the same rules", out)
@@ -769,5 +776,79 @@ assert charon.limits()["per_day_usd"] == 150, "no end: raised until Josh lowers 
 (charon.HOME / "limits.json").unlink()
 charon.subprocess.run = real_run
 ctmp.cleanup()
+
+
+# 13 Dec (Josh): Charon wakes on events, not a fixed timer. A change where events land wakes it once the
+# burst goes quiet; it runs again while work waits; n8n's tick is an hourly safety net with a heartbeat.
+etmp = tempfile.TemporaryDirectory()
+charon.COMMS = Path(etmp.name) / "comms"
+ech = charon.COMMS / "proj-ferryman"
+(ech / "messages" / "proj").mkdir(parents=True)
+(ech / "questions").mkdir()
+(ech / "ledger.crane.jsonl").write_text("")
+(ech / "ledger.charon.jsonl").write_text("")
+def bump(p):
+    t = charon.time.time() + 5 + bump.n
+    bump.n += 5
+    os.utime(p, (t, t))
+bump.n = 0
+m0 = charon.event_mark()
+bump(ech / "ledger.charon.jsonl")
+assert charon.event_mark() == m0, "Charon's own writes do not wake it"
+for p in (ech / "ledger.crane.jsonl", ech / "messages" / "proj", ech / "questions"):
+    m = charon.event_mark(); bump(p)
+    assert charon.event_mark() > m, f"a change in {p.name} is an event"
+
+(ech / "handins" / "crane").mkdir(parents=True)
+(ech / "handins" / "crane" / "ledger.crane.jsonl").write_text("")
+(ech / "handins" / "o-123").mkdir()
+m = charon.event_mark(); bump(ech / "handins" / "crane" / "ledger.crane.jsonl")
+assert charon.event_mark() > m, "a worker's hand-in ledger is an event"
+
+started, results = [], []
+real_run_wake = charon.run_wake
+charon.run_wake = lambda reason: started.append(reason) or True
+charon.EVENTS.update(mark=charon.event_mark(), first=None, last_change=None, last_run=charon.time.time())
+charon.BACKLOG.clear()
+T = 1_000_000.0
+assert charon.event_tick(T, charon.EVENTS["mark"]) is None and started == [], "nothing changed: no run"
+assert charon.event_tick(T + 30, charon.EVENTS["mark"] + 1) is None, "a change starts the quiet wait"
+assert charon.event_tick(T + 60, charon.EVENTS["mark"] + 1) is None, "a burst keeps waiting"
+assert charon.event_tick(T + 119, charon.EVENTS["mark"]) is None and started == []
+assert charon.event_tick(T + 121, charon.EVENTS["mark"]) == "event" and started == ["event"], "one run per burst"
+started.clear()
+for k in range(12):                                   # a steady trickle still runs within the cap
+    charon.event_tick(T + 200 + 30 * k, charon.EVENTS["mark"] + 1)
+assert started == ["event"], ("never waits past EVENT_MAX_WAIT_SECS", started)
+started.clear(); charon.EVENTS["first"] = None
+charon.BACKLOG.set()
+assert charon.event_tick(T + 1000, charon.EVENTS["mark"]) == "backlog"
+assert charon.event_tick(T + 1005, charon.EVENTS["mark"]) is None, "a short pause between back-to-back runs"
+assert charon.event_tick(T + 1030, charon.EVENTS["mark"]) == "backlog"
+charon.BACKLOG.clear(); charon.EVENTS.update(first=T + 2000, last_change=None)
+assert charon.event_tick(T + 2100, charon.EVENTS["mark"]) == "event", "a pending change with no time of its own"
+charon.run_wake = real_run_wake
+
+# Back to back while work waits; stop when nothing waits or a spend limit holds.
+real_wake = charon.wake
+for res, backlog in [({"ran": True}, True), ({"ran": False, "why": "too soon"}, True),
+                     ({"ran": False, "why": "nothing waiting"}, False), ({"ran": False, "why": "day limit"}, False)]:
+    charon.wake = lambda reason, res=res: res
+    assert charon.run_wake("event")
+    for _ in range(200):
+        if not charon.RUNNING.is_set():
+            break
+        charon.time.sleep(0.01)
+    assert charon.BACKLOG.is_set() == backlog, (res, backlog)
+charon.wake = real_wake
+
+# n8n's tick: a wake only when something is due, else just the heartbeat.
+charon.BACKLOG.clear(); charon.EVENTS.update(first=None, last_run=charon.time.time())
+assert not charon.fallback_due()
+charon.EVENTS["last_run"] = charon.time.time() - charon.FALLBACK_SECS - 1
+assert charon.fallback_due(), "at least hourly"
+charon.EVENTS.update(last_run=charon.time.time(), first=1.0)
+assert charon.fallback_due(), "a change not yet handled"
+etmp.cleanup()
 
 print("charon_test: ok")
