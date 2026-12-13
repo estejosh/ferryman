@@ -739,10 +739,20 @@ assert asked and asked[0]["diff"] == PATCH and "h1: code accepted" in out[0], ou
 # One wake's call carries at most DIFF_WAKE_CAP of diff; the rest waits, unjudged, for the next wake.
 charon.decide = fake_decide
 big = PATCH + "+" + "y" * (charon.DIFF_CAP - len(PATCH) - 10) + "\n"
+# 13 Dec (Josh): the cap follows the limit in force: full while the per-wake limit is $1.50 or more.
+assert charon.wake_diff_cap({"per_wake_usd": 5}) == charon.wake_diff_cap({"per_wake_usd": 1.5}) == 120_000
+assert charon.wake_diff_cap({"per_wake_usd": 0.5}) == charon.wake_diff_cap({"per_wake_usd": 1.49}) == 40_000
+assert charon.wake_diff_cap({}) == 40_000 and charon.wake_diff_cap({"per_wake_usd": "x"}) == 40_000
+assert charon.wake_diff_cap(charon.limits()) in (40_000, 120_000)
 many = [handin(f"w{n}", patch=big) for n in range(charon.DIFF_WAKE_CAP // charon.DIFF_CAP + 2)]
 out = run(many, model=[{"id": f"w{n}", "verdict": "accept", "note": "checked"} for n in range(len(many))])
-assert 0 < len(asked) < len(many) and sum(len(d["diff"]) for d in asked) <= charon.DIFF_WAKE_CAP, len(asked)
+assert 0 < len(asked) < len(many) and sum(len(d["diff"]) for d in asked) <= charon.DIFF_WAKE_CAP_LOW, len(asked)
 assert len(out) == len(asked) and not any("to Josh" in line for line in out), out
+low = len(asked)
+MODEL[:] = [{"id": f"w{n}", "verdict": "accept", "note": "checked"} for n in range(len(many))]
+calls.clear(); asked.clear()
+real_judge(many, 5.0, {"per_wake_usd": 5, "per_day_usd": 150, "per_month_usd": 500, "warn_at": 0.8}, 0, 0)
+assert low < len(asked) and sum(len(d["diff"]) for d in asked) <= charon.DIFF_WAKE_CAP, ("full size at $5 a wake", low, len(asked))
 
 # 13 Dec (Josh): raised limits can end on their own. Past "until" Charon is back on its normal limits,
 # and says so once; the items per wake come from the limits, 6 unless raised.

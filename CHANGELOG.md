@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+How much diff Charon reads in one call follows its per-wake limit (13 Dec): up to 120,000 characters while that limit is $1.50 or more, 40,000 below it, so a call at the normal $0.50 fits its budget and ends with verdicts instead of hitting the budget stop. It switches by itself when raised limits end.
+
 Charon sends its prompt to Claude on standard input (13 Dec). With code diffs in it, the prompt had grown past Linux's 128 KB limit for one command-line argument, so every paid wake died before the call; and a call that never started was still booked at the whole per-wake budget. A call that cannot start now books nothing; one that starts and then fails still counts in full.
 
 ferry sends a local wake signal (13 Dec). The moment it writes a hand-in's result, a message or the master's answer, it sends one small datagram (`kind`, `project`, `id`, `at`) to every port registered under `wake/` in this machine's Ferryman state folder: fire-and-forget, so it never slows or fails the write. Any agent can register a port (`ferryman_channel::wake::register`) and sleep until something for it arrives; only Charon listens today. Charon wakes ten seconds after a burst of signals goes quiet, never later than a minute; its file check and n8n's hourly tick stay behind it for writes that arrive by sync from another machine.
