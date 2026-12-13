@@ -87,6 +87,24 @@ class ChatTest {
         assertEquals(listOf("new"), Chat.fresh(lines, "2026-12-14T01:30:00+00:00").map { it.text })
     }
 
+    @Test fun theBrowserCodeMatchesTheWebApp() {
+        // Same vector the web app's code() gives: sha256("04abab..:cdcd..") starts 9e81696d.
+        val s = "04" + "ab".repeat(64); val x = "cd".repeat(32)
+        assertEquals("281 261", Chat.webCode(s, x))
+        assertEquals(s to x, Chat.parseWebTicket(" ferry-web-v1:phone-josh-web:${s.uppercase()}:$x \n"))
+        assertEquals(null, Chat.parseWebTicket("ferry-web-v1:phone-josh-web:$s:abc"))
+        assertEquals(null, Chat.parseWebTicket("hello"))
+    }
+
+    @Test fun buttonAnswersKeepTheirCase() {
+        val l = Chat.parseLines(JSONObject("""{"chat":[{"who":"concierge","text":"x","at":"t","buttons":[{"label":"Approve","project":"p","question":"q","answer":"send back"}]}]}"""))
+        assertEquals("send back", l[0].buttons[0].answer)
+    }
+
+    @Test fun theAudioLimitIs360K() {
+        assertEquals(368_640, Chat.MAX_AUDIO_BYTES)
+    }
+
     @Test fun voiceNotesAreRefusedPastFiveMinutes() {
         assertFalse(Chat.voiceTooLong(300))
         assertTrue(Chat.voiceTooLong(301))

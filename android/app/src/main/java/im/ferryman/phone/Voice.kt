@@ -7,7 +7,7 @@ import android.os.Build
 import android.os.SystemClock
 import java.io.File
 
-/** Hold-to-talk recording: OGG/Opus, mono, 16 kbps (5 minutes fits home's 700 KB limit). */
+/** Hold-to-talk recording: OGG/Opus, mono, 8 kbps (5 minutes is about 300 KB, under home's 360 KB limit). */
 class Recorder(private val c: Context) {
     private var rec: MediaRecorder? = null
     private var file: File? = null
@@ -23,7 +23,7 @@ class Recorder(private val c: Context) {
             r.setAudioEncoder(MediaRecorder.AudioEncoder.OPUS)
             r.setAudioChannels(1)
             r.setAudioSamplingRate(16000)
-            r.setAudioEncodingBitRate(16000)
+            r.setAudioEncodingBitRate(8000)
             r.setMaxDuration(6 * 60 * 1000) // longer than allowed, so a too-long note is refused, not cut
             r.setOutputFile(f.absolutePath)
             r.prepare(); r.start()

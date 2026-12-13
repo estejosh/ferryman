@@ -25,10 +25,28 @@ data class ChatLine(
 object Chat {
     const val FORMAT = "ferryman-chat-v1"
     const val MAX_VOICE_S = 300
-    const val MAX_AUDIO_BYTES = 700_000
+    // A sealed blob is ~2.7x the audio and the relay takes 1 MB; home refuses more than this.
+    const val MAX_AUDIO_BYTES = 360 * 1024
     const val TOO_LONG = "Voice notes can be at most 5 minutes."
 
     fun voiceTooLong(seconds: Int) = seconds > MAX_VOICE_S
+
+    /** The browser's admit text, `ferry-web-v1:<name>:<P-256 SEC1 hex>:<X25519 hex>`, as (signer, x25519), or null. */
+    fun parseWebTicket(text: String): Pair<String, String>? {
+        val p = text.trim().split(":")
+        if (p.size != 4 || p[0] != "ferry-web-v1" || p[1] != "phone-josh-web") return null
+        val signer = p[2].lowercase(); val x = p[3].lowercase()
+        val hex = Regex("^[0-9a-f]+$")
+        if (signer.length != 130 || !signer.startsWith("04") || x.length != 64 || !hex.matches(signer) || !hex.matches(x)) return null
+        return signer to x
+    }
+
+    /** The code both screens show for Josh to compare, like "482 913" (same as web/chat/app.js). */
+    fun webCode(signer: String, x: String): String {
+        val h = Seal.hex(Seal.sha256("$signer:$x".toByteArray(Charsets.UTF_8)))
+        val n = (h.substring(0, 8).toLong(16) % 1_000_000).toString().padStart(6, '0')
+        return n.substring(0, 3) + " " + n.substring(3)
+    }
 
     fun newId(): String = Seal.hex(ByteArray(16).also { SecureRandom().nextBytes(it) })
 

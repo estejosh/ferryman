@@ -238,6 +238,7 @@ class MainActivity : AppCompatActivity() {
     private var chatNote by mutableStateOf<String?>(null)
     private var chatAt = 0L
     private var chatBusy = false
+    private var browserOpen by mutableStateOf(false)
     private var resumed = false
     private var recording by mutableStateOf(false)
     private var playingKey by mutableStateOf<String?>(null)
@@ -827,6 +828,49 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun addBrowser(signer: String, x: String) {
+        val t = token ?: run { notice = "Your home computer isn't reachable. Try again when it is."; return }
+        fingerprint("Add this browser", "Code ${Chat.webCode(signer, x)}. Only approve if it matches your browser.", null) {
+            busy = true
+            background {
+                Api.addBrowser(Vault.base(this), t, signer, x)
+                runOnUiThread { busy = false; browserOpen = false; notice = "The browser is added. It can now chat with your concierge." }
+            }
+        }
+    }
+
+    private fun removeBrowser() {
+        val t = token ?: run { notice = "Your home computer isn't reachable. Try again when it is."; return }
+        fingerprint("Remove the browser", null, null) {
+            busy = true
+            background {
+                Api.removeBrowser(Vault.base(this), t)
+                runOnUiThread { busy = false; browserOpen = false; notice = "The browser is removed." }
+            }
+        }
+    }
+
+    @Composable
+    private fun BrowserDialog() {
+        var text by remember { mutableStateOf("") }
+        val ticket = Chat.parseWebTicket(text)
+        AlertDialog(
+            onDismissRequest = { browserOpen = false },
+            title = { Text("Add a browser") },
+            text = {
+                Column {
+                    Text("In your browser, open the chat page and copy the text it shows. Paste it here, check that the code matches the one in the browser, then approve.", fontSize = 15.sp)
+                    OutlinedTextField(text, { text = it }, Modifier.fillMaxWidth().padding(top = 8.dp), placeholder = { Text("Paste the text from the browser") }, maxLines = 4)
+                    if (text.isNotBlank() && ticket == null) Text("That isn't the text from the browser's chat page.", color = Bad, fontSize = 14.sp, modifier = Modifier.padding(top = 8.dp))
+                    ticket?.let { (s, x) -> Text(Chat.webCode(s, x), fontSize = 32.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(top = 12.dp)) }
+                    TextButton({ removeBrowser() }) { Text("Remove the browser", color = Bad) }
+                }
+            },
+            confirmButton = { TextButton({ ticket?.let { (s, x) -> addBrowser(s, x) } }, enabled = ticket != null) { Text("Approve") } },
+            dismissButton = { TextButton({ browserOpen = false }) { Text("Cancel") } },
+        )
+    }
+
     private fun update() {
         if (!packageManager.canRequestPackageInstalls()) {
             // Android asks once whether Ferry may install its own updates.
@@ -878,6 +922,7 @@ class MainActivity : AppCompatActivity() {
                 }
             }
             if (addressOpen) AddressDialog { addressOpen = false }
+            if (browserOpen) BrowserDialog()
         }
     }
 
@@ -1346,6 +1391,7 @@ class MainActivity : AppCompatActivity() {
                                             { Text(if (Signer.ready(this@MainActivity)) "Renew this phone as a signer" else "Make this phone a signer (approve with computers off)") },
                                             { menu = false; makeSigner() },
                                         )
+                                        if (!relayMode) DropdownMenuItem({ Text("Add a browser") }, { menu = false; browserOpen = true })
                                         DropdownMenuItem({ Text("Check for a new version") }, { menu = false; updateLater = false; update() })
                                         DropdownMenuItem({ Text("Computer address") }, { menu = false; addressOpen = true })
                                         DropdownMenuItem({ Text("Get help ($SUPPORT)") }, { menu = false; getHelp() })
