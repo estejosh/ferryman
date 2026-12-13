@@ -121,6 +121,7 @@ def limits():
     if over.exists():
         raised = json.loads(over.read_text())
         until = raised.pop("until", None)
+        after = raised.pop("after", None)      # Josh's normal, for when the raised limits end
         try:
             ends = dt.datetime.fromisoformat(str(until).replace("Z", "+00:00")) if until else None
             live = ends is None or now() < ends
@@ -128,9 +129,11 @@ def limits():
             live = False                       # an end Charon cannot read never keeps limits raised
         if live:
             lim = {**lim, **raised}
-        elif until not in EXPIRED:
-            EXPIRED.add(until)
-            log(f"limits.json ended at {until}: back to the normal limits")
+        else:
+            lim = {**lim, **(after if isinstance(after, dict) else {})}
+            if until not in EXPIRED:
+                EXPIRED.add(until)
+                log(f"limits.json ended at {until}: back to the normal limits")
     return lim
 
 

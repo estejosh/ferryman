@@ -632,7 +632,14 @@ assert sum("back to the normal limits" in m for m in logged) == 1, logged
 raised["until"] = "Sunday night"
 (charon.HOME / "limits.json").write_text(json.dumps(raised))
 assert charon.limits()["per_day_usd"] == charon.CHARTER["per_day_usd"], "an unreadable end never keeps limits raised"
-del raised["until"]
+raised["until"], raised["after"] = "2026-01-01T00:00:00Z", {"per_day_usd": 5.0, "per_month_usd": 100.0}
+(charon.HOME / "limits.json").write_text(json.dumps(raised))
+lim = charon.limits()
+assert (lim["per_day_usd"], lim["per_month_usd"], lim["per_wake_usd"], charon.wake_items(lim)) == (5.0, 100.0, 0.5, 6), lim
+raised["until"] = (charon.now() + charon.dt.timedelta(hours=1)).isoformat()
+(charon.HOME / "limits.json").write_text(json.dumps(raised))
+assert charon.limits()["per_day_usd"] == 150 and "after" not in charon.limits(), "until then, the raised limits"
+del raised["until"], raised["after"]
 (charon.HOME / "limits.json").write_text(json.dumps(raised))
 assert charon.limits()["per_day_usd"] == 150, "no end: raised until Josh lowers them"
 (charon.HOME / "limits.json").unlink()
