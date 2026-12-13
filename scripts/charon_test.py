@@ -675,6 +675,12 @@ gate_calls.clear()
 out = run([handin("o8", checks=(), patch=None)])
 assert gate_calls == [] and out == [], "a short disk starts no build, and the hand-in waits"
 charon.GATE_MIN_FREE = 0
+# A worker's signed hand-in syncs to the channel's handins/<agent>/<order>/: the review reads it there.
+handin("h1", patch=None)
+(charon.COMMS / CC / "handins" / "ichabod-beastly-swarm" / "h1").mkdir(parents=True)
+(charon.COMMS / CC / "handins" / "ichabod-beastly-swarm" / "h1" / "handin.patch").write_text(PATCH)
+out = run([("review", CC, "h1", "", 0)], model=[{"id": "h1", "verdict": "accept", "note": "a() returns 1"}])
+assert asked and asked[0]["diff"] == PATCH and "h1: code accepted" in out[0], out
 
 # One wake's call carries at most DIFF_WAKE_CAP of diff; the rest waits, unjudged, for the next wake.
 charon.decide = fake_decide

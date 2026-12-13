@@ -669,8 +669,8 @@ pub fn has_gate_file(dir: &Path, base: &str) -> bool {
 
 /// The gate every project gets until it writes its own: cheap checks read from what the
 /// repo is, so no project goes unchecked (Josh, 12 Dec 2026: on for every project).
-/// A Rust workspace is formatted and compiles, a Go module passes `go vet`, and a Node
-/// package with a `lint` script runs it.
+/// A Rust workspace is formatted and compiles, a Go module passes `go vet`, a Node
+/// package with a `lint` script runs it, and a Python project runs its tests (Josh, 13 Dec).
 #[must_use]
 pub fn default_gate(dir: &Path, base: &str) -> Vec<Vec<String>> {
     let has = |file: &str| git(dir, &["cat-file", "-e", &format!("{base}:{file}")]).is_some();
@@ -689,6 +689,9 @@ pub fn default_gate(dir: &Path, base: &str) -> Vec<Vec<String>> {
         .is_some_and(|package| package["scripts"]["lint"].is_string())
     {
         lines.push("npm run lint");
+    }
+    if has("pyproject.toml") || has("setup.py") || has("pytest.ini") {
+        lines.push("pytest -q");
     }
     lines.iter().flat_map(|line| commands_in(line)).collect()
 }
@@ -1751,6 +1754,18 @@ mod tests {
                 vec!["cargo", "check", "--workspace", "--all-targets"],
                 vec!["npm", "run", "lint"],
             ]
+        );
+        std::fs::write(
+            dir.path().join("pyproject.toml"),
+            "[project]\nname = \"p\"\n",
+        )
+        .unwrap();
+        git(dir.path(), &["add", "."]).unwrap();
+        git(dir.path(), &["commit", "-q", "-m", "and python"]).unwrap();
+        assert_eq!(
+            project_gate(dir.path(), "HEAD").unwrap().last().unwrap(),
+            &vec!["pytest", "-q"],
+            "a Python project runs its tests"
         );
         std::fs::write(dir.path().join(GATE_FILE), "checks = []\n").unwrap();
         git(dir.path(), &["add", GATE_FILE]).unwrap();
