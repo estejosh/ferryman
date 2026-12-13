@@ -923,8 +923,10 @@ def settle(ch, tid, d, note):
     if josh_only(f"{text} {note}"):
         return ask_josh(ch, tid, note)
     if d.get("kind") in REQUESTS:
+        how = (" Merge it yourself: run the project's checks first and never force-push."
+               if "merge" in f"{text} {note}".lower() else "")
         return route(ch, tid, home(f"{text} {note}"), text or note,
-                     f"Settled by Ferryman: not a decision only Josh makes. {note}")
+                     f"Settled by Ferryman: not a decision only Josh makes.{how} {note}")
     ok, o = ferry("channel", "review", tid, "--notes",
                   f"Charon: Ferryman could not tell from this hand-in whether the order is done ({scrub(note)[:300]}). "
                   "Say plainly in the result what was done and how it was checked, then hand it in again.", ch=ch)
@@ -1192,7 +1194,9 @@ def leave_request(ch, tid, d, note):
     that does it, anything else is one tap for Josh."""
     text = d.get("order") or ""
     if routine(text):
-        return route(ch, tid, home(text), text, f"Routine by standing approval (SYSTEMDIRECTIVES v26). {note}")
+        how = (" Merge it yourself: run the project's checks first and never force-push."
+               if "merge" in text.lower() else "")
+        return route(ch, tid, home(text), text, f"Routine by standing approval (SYSTEMDIRECTIVES v26).{how} {note}")
     return tap(ch, tid, home(text), text, note, "")
 
 
@@ -1340,8 +1344,9 @@ ASK_MIN = 10                                                  # an agent's ask w
 # Words that keep an ask with Josh (tier 2 and 3, SYSTEMDIRECTIVES v26), on top of TIER_WORDS.
 JOSH_WORDS = TIER_WORDS + ("release", "public", "publish", "post to", "password", "account", "paid", "purchase",
                            "pay ", "price", "client", "contract", "root", "ssh", "rules.md", "wipe", "erase",
-                           # Josh, 13 Dec: merging, and hardware, stay his too.
-                           "merge", "hardware", "firmware", "radio", "lora", "nebra")
+                           # Josh, 13 Dec: hardware stays his too. Merging does not: agents merge, checks
+                           # first and never forced (Josh, 12 Dec: "You have to do it. I have no clue how").
+                           "hardware", "firmware", "radio", "lora", "nebra")
 
 
 def josh_only(text):

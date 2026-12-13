@@ -129,8 +129,8 @@ for tid, (text, note) in HONE.items():
                      {"kind": "ask", "order": text, "code": False}, [])
     assert "left" not in out and (routed(out) or "one tap" in out), out
 
-# 13 Dec (Josh): a hand-in Charon cannot decide reaches Josh only when it is his (merging, releases,
-# money, hardware or root, legal or client); anything else goes back to its worker to be made clear.
+# 13 Dec (Josh): a hand-in Charon cannot decide reaches Josh only when it is his (releases, money,
+# hardware or root, legal or client); anything else goes back to its worker to be made clear.
 request("rv0", "docs: fix a link")
 calls.clear()
 out = charon.act({"id": "rv0", "project": CH, "verdict": "leave", "note": "unsure"},
@@ -138,11 +138,26 @@ out = charon.act({"id": "rv0", "project": CH, "verdict": "leave", "note": "unsur
 rv = next(c for c in calls if c[:2] == ("channel", "review"))
 assert "sent back to be made clear" in out and f"{CH}/rv0" not in charon.left_items(), out
 assert "--accept" not in rv and "Say plainly" in rv[rv.index("--notes") + 1], rv
+# Merging is not his (Josh, 12 Dec): an undecided merge request goes to the agent that merges, checks
+# first and never forced; a merge hand-in goes back to its worker, not to Josh.
+assert not charon.josh_only("merge the reviewed branch into main")
+sent_tasks = []
+def peek(*args, ch=None):
+    if args[:2] == ("channel", "order") and "--task-file" in args:
+        sent_tasks.append(Path(args[args.index("--task-file") + 1]).read_text())
+    return fake_ferry(*args, ch=ch)
+charon.ferry = peek
+request("mg1", "merge ash/feature-1 into main once its tests pass")
+out = charon.act({"id": "mg1", "project": CH, "verdict": "leave", "note": "unsure who merges"},
+                 {"kind": "ask", "order": "merge ash/feature-1 into main once its tests pass", "code": False}, [])
+assert "routed to Ichabod" in out and f"{CH}/mg1" not in charon.left_items(), out
+assert "checks first" in sent_tasks[-1] and "never force" in sent_tasks[-1], sent_tasks[-1]
+charon.ferry = fake_ferry
 # One that is his goes to him as one tap and a notice, is kept in left.json, is re-raised once it is
 # 30 minutes old, and leaves the list when the item is handed in or closed.
-request("rv1", "merge the reviewed docs branch")
+request("rv1", "restart nginx as root on ferryvps")
 out =charon.act({"id": "rv1", "project": CH, "verdict": "leave", "note": "unsure"},
-                 {"kind": "review", "order": "merge the reviewed docs branch", "code": False}, [])
+                 {"kind": "review", "order": "restart nginx as root on ferryvps", "code": False}, [])
 assert "put to Josh" in out and f"{CH}/rv1" in charon.left_items(), out
 left = charon.left_items()
 left[f"{CH}/rv1"]["at"] = (charon.now() - charon.dt.timedelta(minutes=31)).isoformat()
