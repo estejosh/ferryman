@@ -460,12 +460,13 @@ GATE_PER_WAKE = 1
 GATE_CHECK_SECS = 900          # one check
 GATE_TIMEOUT = 2400            # the whole run; past it the run is killed and its scratch removed
 GATE_MIN_FREE = 20 * 2**30     # bytes free on the scratch disk before a build is started
+GATE_CACHE = 2                 # raised when a kept answer can no longer be trusted (13 Dec: cargo was not on PATH)
 
 
 def gate_run(ch, tid, left):
     """The gate's answer for a hand-in with none recorded: cached per result revision; None when
     it has to wait for a later wake (this wake's run is used up, or the disk is short)."""
-    cache = STATE / "gate" / f"{ch}__{tid}__{result_rev(ch, tid)}.json"
+    cache = STATE / "gate" / f"{ch}__{tid}__{result_rev(ch, tid)}__g{GATE_CACHE}.json"
     try:
         return json.loads(cache.read_text())
     except (OSError, ValueError):
@@ -481,7 +482,8 @@ def gate_run(ch, tid, left):
     run_dir = GATE_SCRATCH / "run"
     shutil.rmtree(run_dir, ignore_errors=True)
     (run_dir / "tmp").mkdir(parents=True)
-    env = {**ENV, "CARGO_TARGET_DIR": str(run_dir / "target"), "TMPDIR": str(run_dir / "tmp")}
+    env = {**ENV, "CARGO_TARGET_DIR": str(run_dir / "target"), "TMPDIR": str(run_dir / "tmp"),
+           "PATH": f"{Path.home() / '.cargo' / 'bin'}:{Path.home() / '.local' / 'bin'}:{ENV.get('PATH', '')}"}
     try:
         p = subprocess.run(["ferry", "channel", "gate", tid, "--workspace", str(repo), "--scratch", str(run_dir),
                             "--limit-secs", str(GATE_CHECK_SECS), "--diff-cap", str(DIFF_CAP)],
@@ -497,6 +499,15 @@ def gate_run(ch, tid, left):
         shutil.rmtree(run_dir, ignore_errors=True)
         subprocess.run(["git", "-C", str(repo), "worktree", "prune"], capture_output=True, check=False)
     if found.get("why") == "another gate run is in progress":
+        return None
+    # A check that could not even start is this machine's fault, not the worker's: nothing is sent
+    # back or kept, the hand-in waits, and the fleet hears once a day that the checker is broken.
+    stuck = [c.get("command") for c in found.get("checks") or [] if str(c.get("error") or "").startswith("could not start")]
+    if stuck or str(found.get("why") or "").startswith("the gate could not be started"):
+        what = f"`{stuck[0]}` could not start" if stuck else str(found.get("why"))
+        log(f"gate: {ch}/{tid} waits: {what} here")
+        once(f"gate-broken-{now():%Y-%m-%d}", level="act", state="failed", subject="gate",
+             text=f"Charon's checker on grouchly is broken: {what}. Old code hand-ins wait until it is fixed.")
         return None
     cache.parent.mkdir(parents=True, exist_ok=True)
     cache.write_text(json.dumps(found))
@@ -536,7 +547,7 @@ SEND = {
                   "`ferry work hand-in` (a signed patch) so it can be checked. If it changed no code, say so "
                   "plainly in the result and hand it in again."),
     "unchecked": "Ferryman could not run the project's checks on it ({why}). Make it checkable, then hand it in again.",
-    "slow": "The check `{cmd}` did not finish in time. Make it finish within 15 minutes, then hand it in again.",
+    "slow": "The check `{cmd}` did not run to the end on your machine (it timed out or could not start). Make it run, then hand it in again.",
     "none": ("There is no change here to check. Hand it in with `ferry work hand-in`, or if it changed no code, "
              "say so plainly in the result and hand it in again."),
     "big": ("The change is too big to check in one go (over {cap:,} characters of diff). Split it into smaller "
