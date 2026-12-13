@@ -5619,24 +5619,40 @@ async fn run(cli: Cli) -> Result<()> {
                 }
                 Ok::<_, anyhow::Error>(report)
             };
+            // While a chat message waits for the concierge's answer, run again in 5 s so
+            // the reply reaches the phone in seconds (Concierge app 1/3).
+            let mut chat_waiting = false;
             match run.await {
-                Ok(report) => println!(
-                    "relay sync: {} asks sent, {} answers filed, {} already answered{}",
-                    report.asks,
-                    report.filed,
-                    report.already,
-                    if report.refused.is_empty() {
-                        String::new()
-                    } else {
-                        format!("; refused: {}", report.refused.join("; "))
+                Ok(report) => {
+                    chat_waiting = report.chat_waiting;
+                    // Quiet in the fast loop: only runs that did something are logged.
+                    if !chat_waiting
+                        || report.filed + report.chats > 0
+                        || !report.refused.is_empty()
+                    {
+                        println!(
+                            "relay sync: {} asks sent, {} answers filed, {} already answered, {} chat messages{}",
+                            report.asks,
+                            report.filed,
+                            report.already,
+                            report.chats,
+                            if report.refused.is_empty() {
+                                String::new()
+                            } else {
+                                format!("; refused: {}", report.refused.join("; "))
+                            }
+                        );
                     }
-                ),
+                }
                 Err(error) if every.is_some() => eprintln!("relay sync: {error:#}"),
                 Err(error) => return Err(error),
             }
             match every {
+                Some(_) if chat_waiting => {
+                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                }
                 Some(seconds) => {
-                    tokio::time::sleep(std::time::Duration::from_secs(seconds.max(10))).await
+                    tokio::time::sleep(std::time::Duration::from_secs(seconds.max(10))).await;
                 }
                 None => break,
             }

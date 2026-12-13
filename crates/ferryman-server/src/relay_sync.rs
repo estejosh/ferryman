@@ -44,6 +44,10 @@ pub struct AskList {
     pub machine: String,
     pub made_at: DateTime<Utc>,
     pub asks: Vec<Ask>,
+    /// The concierge conversation (Duet replacement): last [`CHAT_LINES`] lines, oldest
+    /// first. Older apps ignore it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub chat: Vec<ChatLine>,
 }
 
 /// What the phone seals to the home machines: one signed answer.
@@ -64,6 +68,10 @@ pub struct Report {
     pub filed: usize,
     pub already: usize,
     pub refused: Vec<String>,
+    /// Chat messages filed as concierge orders this run.
+    pub chats: usize,
+    /// A chat message is waiting for the concierge's answer: sync again in seconds.
+    pub chat_waiting: bool,
 }
 
 /// Everything a run needs, gathered by [`home`] from the ferry root, or by a test.
@@ -74,6 +82,8 @@ pub struct Home {
     pub routes: Vec<ProjectRoute>,
     /// Answers already taken, by name: kept so a run does not fetch them again.
     pub seen_file: PathBuf,
+    /// The concierge's conversation file (`<fleet>/concierge/conversation.jsonl`).
+    pub chat_file: Option<PathBuf>,
 }
 
 /// Gather this machine's [`Home`] from the ferry root.
@@ -146,6 +156,7 @@ pub fn home(root: &ferryman_channel::ferry::Root) -> Result<Home> {
         list,
         routes,
         seen_file: root.fleet_local().join("relay-seen.json"),
+        chat_file: Some(root.fleet_dir().join("concierge").join(CHAT_FILE)),
     })
 }
 
@@ -179,6 +190,7 @@ pub fn ask_list(machine: &str, routes: &[ProjectRoute]) -> AskList {
         machine: machine.to_string(),
         made_at: Utc::now(),
         asks,
+        chat: Vec::new(),
     }
 }
 
@@ -251,19 +263,27 @@ pub async fn sync_once(home: &Home, base: &str) -> Result<Report> {
     }
     let mut report = Report::default();
 
-    // 1. The key list. 409 means the relay already holds this one or a newer one.
-    let (status, _) = client
-        .send("PUT", "/v1/keys", serde_json::to_vec(&home.list)?)
-        .await?;
-    if !matches!(status, 204 | 409) {
-        bail!("the relay refused the key list ({status})");
+    // 1. The key list. 409 means the relay already holds this one or a newer one. Sent
+    // again only when it changed or ten minutes passed: a chat sync runs every 5 s, and the
+    // relay allows 60 requests a minute per key.
+    if keys_due(base, &home.list) {
+        let (status, _) = client
+            .send("PUT", "/v1/keys", serde_json::to_vec(&home.list)?)
+            .await?;
+        if !matches!(status, 204 | 409) {
+            bail!("the relay refused the key list ({status})");
+        }
+        keys_sent(base, &home.list);
     }
 
     // 2. Asks, sealed to the phone.
     let phones = sealing_keys(&home.list, ROLE_PHONE);
     if !phones.is_empty() {
-        let asks = ask_list(&machine, &home.routes);
+        let mut asks = ask_list(&machine, &home.routes);
         report.asks = asks.asks.len();
+        let (chat, waiting) = conversation(home);
+        asks.chat = chat;
+        report.chat_waiting = waiting;
         let sealed = relay::seal(&serde_json::to_vec(&asks)?, &phones)?;
         let (status, _) = client
             .send(
@@ -308,11 +328,34 @@ pub async fn sync_once(home: &Home, base: &str) -> Result<Report> {
         };
         // A blob that is not for this machine, or never opens, is done with; an answer whose
         // project or question is not here yet is tried again next run.
-        let opened = (blob.len() <= crate::relay::MAX_BLOB)
+        let plain = (blob.len() <= crate::relay::MAX_BLOB)
             .then(|| serde_json::from_slice::<Sealed>(&blob).ok())
             .flatten()
-            .and_then(|sealed| relay::open(&sealed, &home.encryption).ok())
-            .and_then(|plain| serde_json::from_slice::<AnswerEnvelope>(&plain).ok());
+            .and_then(|sealed| relay::open(&sealed, &home.encryption).ok());
+        // A chat message is its own kind: it never parses as an answer (no `answer` key),
+        // and an answer never parses as a chat message (no `chat` key).
+        if let Some(chat) = plain
+            .as_deref()
+            .and_then(|plain| serde_json::from_slice::<ChatEnvelope>(plain).ok())
+        {
+            match file_chat(home, &chat.chat) {
+                Ok(ChatFiled::Filed) => {
+                    report.chats += 1;
+                    report.chat_waiting = true;
+                }
+                Ok(ChatFiled::Already) => {}
+                Ok(ChatFiled::Refused(why)) => report.refused.push(format!("{}: {why}", item.name)),
+                Err(error) => {
+                    report
+                        .refused
+                        .push(format!("{}: {error:#} (will retry)", item.name));
+                    continue;
+                }
+            }
+            seen.insert(item.name, now);
+            continue;
+        }
+        let opened = plain.and_then(|plain| serde_json::from_slice::<AnswerEnvelope>(&plain).ok());
         let Some(envelope) = opened else {
             seen.insert(item.name, now);
             continue;
@@ -350,6 +393,433 @@ pub async fn sync_once(home: &Home, base: &str) -> Result<Report> {
     std::fs::write(&tmp, serde_json::to_vec(&seen)?)?;
     std::fs::rename(&tmp, &home.seen_file)?;
     Ok(report)
+}
+
+// --- The concierge chat (Duet replacement, Concierge app 1/3) ------------------------------
+//
+// The phone (and an admitted browser) seal a signed `ChatEnvelope` to the home machines
+// through the same `answers` mailbox; home files each one as a new order in the concierge
+// project, and seals the conversation back with the asks. A chat message is signed by the
+// poll key (no fingerprint), so it can only ever become words for the concierge: never an
+// answer, never an approval.
+
+/// The project the concierge answers in.
+pub const CHAT_PROJECT: &str = "concierge";
+/// The agent every chat order is addressed to, so no other worker takes it.
+pub const CHAT_AGENT: &str = "concierge";
+/// The concierge's conversation, one JSON [`ChatLine`] a line, in `<fleet>/concierge/`.
+pub const CHAT_FILE: &str = "conversation.jsonl";
+/// The relay keys that may chat: the phone's poll key and an admitted browser.
+pub const CHAT_SENDERS: &[&str] = &["phone-josh-poll", "phone-josh-web"];
+/// Lines sealed to the phone.
+pub const CHAT_LINES: usize = 100;
+pub const MAX_CHAT_TEXT: usize = 8000;
+/// A voice note: at most this many bytes and seconds (one sealed blob stays under 1 MB).
+pub const MAX_VOICE_BYTES: usize = 700 * 1024;
+pub const MAX_VOICE_SECS: u32 = 300;
+/// Base64 audio in one sealed list at most; older lines lose theirs first.
+pub const MAX_LIST_AUDIO: usize = 600 * 1024;
+/// A message older than this is refused: a captured blob cannot be filed a day later.
+const CHAT_MAX_AGE_SECS: i64 = 24 * 3600;
+/// Sync fast while a chat order this young waits for its answer.
+pub const CHAT_FAST_SECS: i64 = 120;
+
+/// What the phone or browser says, before sealing. See `ferryman-chat-v1` in [`chat_payload`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ChatMessage {
+    pub id: String,
+    #[serde(default)]
+    pub text: String,
+    /// RFC 3339, UTC, whole seconds, `+00:00`: signed exactly as it appears here.
+    pub sent_at: String,
+    pub by: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_mime: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_s: Option<u32>,
+    #[serde(default)]
+    pub voice_reply: bool,
+    pub signature: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatEnvelope {
+    pub chat: ChatMessage,
+}
+
+/// A button the concierge offers on a line: it answers an ask in the same list, through
+/// the phone's fingerprint answer path, never through chat.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct ChatButton {
+    pub label: String,
+    pub project: String,
+    pub question: String,
+    pub answer: String,
+}
+
+/// One line of the conversation, as the phone shows it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct ChatLine {
+    /// `josh` or `concierge`.
+    pub who: String,
+    #[serde(default)]
+    pub text: String,
+    /// RFC 3339.
+    #[serde(default)]
+    pub at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order: Option<String>,
+    /// `sent`, `read`, `answered` or `notice`.
+    #[serde(default)]
+    pub state: String,
+    /// `chat`, `brief`, `checkin`, `notice` or `draft`.
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcript: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_s: Option<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub buttons: Vec<ChatButton>,
+}
+
+fn sha_hex(bytes: &[u8]) -> String {
+    use sha2::Digest as _;
+    hex::encode(sha2::Sha256::digest(bytes))
+}
+
+fn b64() -> base64::engine::GeneralPurpose {
+    base64::engine::general_purpose::STANDARD
+}
+
+/// The words a chat message's sender signs:
+/// `ferryman-chat-v1\n{id}\n{by}\n{sent_at}\n{sha256(text)}\n{sha256(audio bytes)}`.
+///
+/// # Errors
+/// The audio is not base64.
+pub fn chat_payload(message: &ChatMessage) -> Result<String> {
+    use base64::Engine as _;
+    let audio = match &message.audio {
+        Some(audio) => b64()
+            .decode(audio)
+            .context("the voice note is not base64")?,
+        None => Vec::new(),
+    };
+    Ok(format!(
+        "ferryman-chat-v1\n{}\n{}\n{}\n{}\n{}",
+        message.id,
+        message.by,
+        message.sent_at,
+        sha_hex(message.text.as_bytes()),
+        sha_hex(&audio)
+    ))
+}
+
+/// ECDSA P-256 over SHA-256, DER or raw r||s, low-S only (as `check_p256` in the channel).
+fn p256_holds(public_hex: &str, signature_hex: &str, payload: &str) -> bool {
+    use p256::ecdsa::signature::Verifier as _;
+    let Some(key) = hex::decode(public_hex)
+        .ok()
+        .and_then(|bytes| p256::ecdsa::VerifyingKey::from_sec1_bytes(&bytes).ok())
+    else {
+        return false;
+    };
+    let Ok(bytes) = hex::decode(signature_hex) else {
+        return false;
+    };
+    let raw = (bytes.len() == 64)
+        .then(|| p256::ecdsa::Signature::from_slice(&bytes).ok())
+        .flatten();
+    let der = p256::ecdsa::Signature::from_der(&bytes).ok();
+    [raw, der].into_iter().flatten().any(|signature| {
+        signature.normalize_s().is_none() && key.verify(payload.as_bytes(), &signature).is_ok()
+    })
+}
+
+/// Whether a chat message holds: a chat key on the list signed it, recently, within the
+/// limits. The voice note's bytes when it does; why not when it does not.
+///
+/// # Errors
+/// Why the message is refused, in plain words.
+pub fn check_chat(list: &KeyList, message: &ChatMessage) -> std::result::Result<Vec<u8>, String> {
+    use base64::Engine as _;
+    let by = message.by.to_ascii_lowercase();
+    if !CHAT_SENDERS.contains(&by.as_str()) {
+        return Err(format!("{} may not chat", message.by));
+    }
+    let Some(key) = list
+        .keys
+        .iter()
+        .find(|k| k.role == ROLE_PHONE && k.name.eq_ignore_ascii_case(&by))
+    else {
+        return Err(format!("{} is not on the relay key list", message.by));
+    };
+    if message.id.len() != 32
+        || !message
+            .id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return Err("the message id is not 32 lowercase hex characters".into());
+    }
+    let sent = DateTime::parse_from_rfc3339(&message.sent_at)
+        .map(|t| t.with_timezone(&Utc))
+        .map_err(|_| "the message time is not RFC 3339".to_string())?;
+    if sent.format("%Y-%m-%dT%H:%M:%S+00:00").to_string() != message.sent_at {
+        return Err("the message time is not UTC in whole seconds".into());
+    }
+    let age = Utc::now().signed_duration_since(sent).num_seconds();
+    if !(-300..=CHAT_MAX_AGE_SECS).contains(&age) {
+        return Err("the message is older than a day, or from the future".into());
+    }
+    if message.text.len() > MAX_CHAT_TEXT {
+        return Err("the message is too long".into());
+    }
+    let audio = match &message.audio {
+        Some(audio) => b64()
+            .decode(audio)
+            .map_err(|_| "the voice note is not base64".to_string())?,
+        None => Vec::new(),
+    };
+    if audio.len() > MAX_VOICE_BYTES || message.duration_s.unwrap_or(0) > MAX_VOICE_SECS {
+        return Err("the voice note is longer than 5 minutes".into());
+    }
+    if message.text.trim().is_empty() && audio.is_empty() {
+        return Err("the message is empty".into());
+    }
+    let payload = chat_payload(message).map_err(|e| format!("{e:#}"))?;
+    if !p256_holds(&key.public_key, &message.signature, &payload) {
+        return Err(format!(
+            "the message's signature does not hold for {}",
+            message.by
+        ));
+    }
+    Ok(audio)
+}
+
+/// What filing a chat message did.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ChatFiled {
+    Filed,
+    Already,
+    Refused(String),
+}
+
+/// File one chat message as a new order `app-<id>` in the concierge project, addressed to
+/// the concierge and signed by this machine. The first machine to file it wins.
+///
+/// # Errors
+/// No concierge project here yet, or the channel cannot be written: tried again next run.
+pub fn file_chat(home: &Home, message: &ChatMessage) -> Result<ChatFiled> {
+    let audio = match check_chat(&home.list, message) {
+        Ok(audio) => audio,
+        Err(why) => return Ok(ChatFiled::Refused(why)),
+    };
+    let Some(route) = home.routes.iter().find(|r| r.project_id == CHAT_PROJECT) else {
+        bail!("no {CHAT_PROJECT} project here yet");
+    };
+    let id = format!("app-{}", message.id);
+    if ferryman_channel::task_dir(route, &id)
+        .join("order.json")
+        .exists()
+    {
+        return Ok(ChatFiled::Already);
+    }
+    let seconds = message.duration_s.unwrap_or(0);
+    let text = if message.text.trim().is_empty() {
+        format!("[voice note, {seconds} s]")
+    } else {
+        message.text.clone()
+    };
+    let mut payload = serde_json::json!({
+        "task": text,
+        "kind": "chat",
+        "from": message.by.to_ascii_lowercase(),
+        "chat_id": message.id,
+        "sent_at": message.sent_at,
+        "voice_reply": message.voice_reply,
+    });
+    if !audio.is_empty() {
+        let mime = message
+            .audio_mime
+            .clone()
+            .unwrap_or_else(|| "audio/ogg".into());
+        let name = if mime.contains("webm") {
+            "voice.webm"
+        } else {
+            "voice.ogg"
+        };
+        payload["audio_mime"] = mime.into();
+        payload["duration_s"] = seconds.into();
+        let scratch =
+            home.seen_file
+                .with_file_name(format!("relay-chat-{}.{}", message.id, &name[6..]));
+        std::fs::write(&scratch, &audio)?;
+        let staged = ferryman_channel::order_files::stage(
+            route,
+            &id,
+            &[ferryman_channel::order_files::FileSpec {
+                source: scratch.clone(),
+                name: name.into(),
+            }],
+            &[],
+            &ferryman_channel::order_files::limits(route),
+        );
+        let _ = std::fs::remove_file(&scratch);
+        ferryman_channel::order_files::attach(&mut payload, &staged?)?;
+    }
+    let mut order = ferryman_channel::Order {
+        id: id.clone(),
+        project_id: CHAT_PROJECT.into(),
+        issued_by: home.identity.name().to_string(),
+        assigned_to: Some(CHAT_AGENT.into()),
+        created_at: Utc::now(),
+        payload,
+        requires_review: false,
+        requires_approval: false,
+        depends_on: Vec::new(),
+        signed_by: None,
+        signature: None,
+        result_contract: None,
+        interface: None,
+        touches: Vec::new(),
+        needs: None,
+        allow_overlap: false,
+        priority: None,
+    };
+    home.identity.sign_order(&mut order);
+    match ferryman_channel::issue_order(route, &order) {
+        Ok(_) => Ok(ChatFiled::Filed),
+        Err(error) => {
+            ferryman_channel::order_files::discard(route, &id);
+            if ferryman_channel::task_dir(route, &id)
+                .join("order.json")
+                .exists()
+            {
+                Ok(ChatFiled::Already)
+            } else {
+                Err(error)
+            }
+        }
+    }
+}
+
+/// The conversation to seal to the phone, and whether a chat order still waits for its
+/// answer (then the sync runs every few seconds).
+///
+/// Lines come from the concierge's own file; Josh's messages it has not taken yet come
+/// from the orders, and every message of Josh's carries its order's state.
+#[must_use]
+pub fn conversation(home: &Home) -> (Vec<ChatLine>, bool) {
+    use ferryman_channel::TaskState;
+    let mut lines: Vec<ChatLine> = home
+        .chat_file
+        .as_ref()
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .map(|text| {
+            text.lines()
+                .filter_map(|line| serde_json::from_str(line).ok())
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut waiting = false;
+    let now = Utc::now();
+    // ponytail: reads every concierge task each run; keep only recent app- orders if the
+    // channel grows large enough for this to show.
+    let tasks = home
+        .routes
+        .iter()
+        .find(|r| r.project_id == CHAT_PROJECT)
+        .and_then(|route| ferryman_channel::list_tasks(route).ok())
+        .unwrap_or_default();
+    for task in tasks.iter().filter(|t| t.order.id.starts_with("app-")) {
+        let state = match task.state() {
+            TaskState::Open | TaskState::Offered { .. } => "sent",
+            TaskState::Claimed { .. } | TaskState::Stale { .. } => "read",
+            _ => "answered",
+        };
+        if state != "answered"
+            && now
+                .signed_duration_since(task.order.created_at)
+                .num_seconds()
+                <= CHAT_FAST_SECS
+        {
+            waiting = true;
+        }
+        let id = &task.order.id;
+        if let Some(line) = lines
+            .iter_mut()
+            .find(|l| l.who == "josh" && l.order.as_deref() == Some(id.as_str()))
+        {
+            line.state = state.into();
+        } else {
+            lines.push(ChatLine {
+                who: "josh".into(),
+                text: task
+                    .order
+                    .payload
+                    .get("task")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+                at: task.order.created_at.to_rfc3339(),
+                order: Some(id.clone()),
+                state: state.into(),
+                kind: "chat".into(),
+                duration_s: task
+                    .order
+                    .payload
+                    .get("duration_s")
+                    .and_then(serde_json::Value::as_u64)
+                    .and_then(|s| u32::try_from(s).ok()),
+                ..ChatLine::default()
+            });
+        }
+    }
+    // Stable by time; a line whose time does not parse keeps its place among the oldest.
+    lines.sort_by_key(|l| {
+        DateTime::parse_from_rfc3339(&l.at)
+            .map(|t| t.timestamp_millis())
+            .unwrap_or(i64::MIN)
+    });
+    let skip = lines.len().saturating_sub(CHAT_LINES);
+    lines.drain(..skip);
+    let mut budget = MAX_LIST_AUDIO;
+    for line in lines.iter_mut().rev() {
+        if let Some(audio) = &line.audio {
+            if audio.len() <= budget {
+                budget -= audio.len();
+            } else {
+                line.audio = None;
+            }
+        }
+    }
+    (lines, waiting)
+}
+
+/// The key lists this process has put on a relay, by relay: (base, issued_at, when).
+static KEYS_SENT: std::sync::Mutex<Vec<(String, DateTime<Utc>, std::time::Instant)>> =
+    std::sync::Mutex::new(Vec::new());
+
+fn keys_due(base: &str, list: &KeyList) -> bool {
+    let sent = KEYS_SENT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    !sent
+        .iter()
+        .any(|(b, at, when)| b == base && *at == list.issued_at && when.elapsed().as_secs() < 600)
+}
+
+fn keys_sent(base: &str, list: &KeyList) {
+    let mut sent = KEYS_SENT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    sent.retain(|(b, _, _)| b != base);
+    sent.push((base.to_string(), list.issued_at, std::time::Instant::now()));
 }
 
 /// The first key list, before any phone is a signer: this machine alone, as home, signed by
@@ -480,6 +950,17 @@ mod tests {
         path: &str,
         body: Vec<u8>,
     ) -> (u16, Vec<u8>) {
+        phone_request_as(base, "phone-josh", key, method, path, body).await
+    }
+
+    async fn phone_request_as(
+        base: &str,
+        by: &str,
+        key: &p256::ecdsa::SigningKey,
+        method: &str,
+        path: &str,
+        body: Vec<u8>,
+    ) -> (u16, Vec<u8>) {
         use p256::ecdsa::signature::Signer as _;
         let at = Utc::now().timestamp();
         let signature: p256::ecdsa::Signature =
@@ -490,7 +971,7 @@ mod tests {
                 reqwest::Method::from_bytes(method.as_bytes()).unwrap(),
                 format!("{base}{path}"),
             )
-            .header(relay::HEADER_BY, "phone-josh")
+            .header(relay::HEADER_BY, by)
             .header(relay::HEADER_AT, at.to_string())
             .header(
                 relay::HEADER_SIGNATURE,
@@ -608,6 +1089,7 @@ mod tests {
             list,
             routes: vec![route.clone()],
             seen_file: dir.path().join("seen.json"),
+            chat_file: None,
         };
         let first = sync_once(&home, &base).await.unwrap();
         assert_eq!((first.asks, first.filed), (1, 0));
@@ -733,6 +1215,263 @@ mod tests {
         assert_eq!(fifth.refused.len(), 0);
     }
 
+    fn signed_chat(key: &p256::ecdsa::SigningKey, text: &str, audio: Option<&[u8]>) -> ChatMessage {
+        use base64::Engine as _;
+        use p256::ecdsa::signature::Signer as _;
+        let mut message = ChatMessage {
+            id: uuid::Uuid::new_v4().simple().to_string(),
+            text: text.into(),
+            sent_at: Utc::now().format("%Y-%m-%dT%H:%M:%S+00:00").to_string(),
+            by: "phone-josh-poll".into(),
+            audio: audio.map(|a| b64().encode(a)),
+            audio_mime: audio.map(|_| "audio/ogg".into()),
+            duration_s: audio.map(|_| 3),
+            voice_reply: audio.is_some(),
+            signature: String::new(),
+        };
+        let signature: p256::ecdsa::Signature =
+            key.sign(chat_payload(&message).unwrap().as_bytes());
+        let signature = signature.normalize_s().unwrap_or(signature);
+        message.signature = hex::encode(signature.to_der().as_bytes());
+        message
+    }
+
+    #[test]
+    fn the_chat_payload_is_the_documented_text() {
+        let message = ChatMessage {
+            id: "0123456789abcdef0123456789abcdef".into(),
+            text: "hi".into(),
+            sent_at: "2026-12-14T01:02:03+00:00".into(),
+            by: "phone-josh-poll".into(),
+            audio: None,
+            audio_mime: None,
+            duration_s: None,
+            voice_reply: false,
+            signature: String::new(),
+        };
+        assert_eq!(
+            chat_payload(&message).unwrap(),
+            "ferryman-chat-v1\n0123456789abcdef0123456789abcdef\nphone-josh-poll\n\
+             2026-12-14T01:02:03+00:00\n\
+             8f434346648f6b96df89dda901c5176b10a6d83961dd3c1ac88b59b2dc327aa4\n\
+             e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        // A chat never reads as an answer, and an answer never as a chat.
+        let chat = serde_json::to_vec(&ChatEnvelope { chat: message }).unwrap();
+        assert!(serde_json::from_slice::<AnswerEnvelope>(&chat).is_err());
+        assert!(serde_json::from_slice::<ChatEnvelope>(br#"{"answer":{}}"#).is_err());
+        // A list from before the chat still parses.
+        let old = br#"{"machine":"beastly","made_at":"2026-12-14T01:02:03Z","asks":[]}"#;
+        assert!(
+            serde_json::from_slice::<AskList>(old)
+                .unwrap()
+                .chat
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_chat_from_the_phone_becomes_a_concierge_order_and_the_reply_comes_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let josh = AgentIdentity::from_seed("josh", [1; 32]);
+        let beastly = AgentIdentity::from_seed("beastly", [2; 32]);
+        let beastly_enc = EncryptionIdentity::from_seed("beastly", [3; 32]);
+        let poll = p256::ecdsa::SigningKey::from_slice(&[4; 32]).unwrap();
+        let poll_public = hex::encode(poll.verifying_key().to_encoded_point(true).as_bytes());
+        let phone_enc = EncryptionIdentity::from_seed("phone-josh", [5; 32]);
+
+        let communications = dir.path().join("concierge-ferryman");
+        std::fs::create_dir_all(&communications).unwrap();
+        let mut route = ProjectRoute {
+            project_id: CHAT_PROJECT.into(),
+            workspace: dir.path().join("concierge"),
+            attachment: dir.path().join("attachment"),
+            communications,
+            shared_remote: String::new(),
+            git_remote: String::new(),
+            git_visibility: String::new(),
+            agents: Vec::new(),
+        };
+        member(&mut route, "josh", "operator", josh.public_key_hex());
+        member(&mut route, "beastly", "operator", beastly.public_key_hex());
+        ferryman_channel::master::initialize_master(&route, &josh, "josh").unwrap();
+
+        let list = sign_key_list(
+            &josh,
+            vec![
+                RelayKey {
+                    name: "beastly".into(),
+                    public_key: beastly.public_key_hex(),
+                    role: ROLE_HOME.into(),
+                    encryption_key: Some(beastly_enc.public_key_hex()),
+                },
+                RelayKey {
+                    name: "phone-josh-poll".into(),
+                    public_key: poll_public,
+                    role: ROLE_PHONE.into(),
+                    encryption_key: Some(phone_enc.public_key_hex()),
+                },
+            ],
+        );
+        let state =
+            RelayState::open(&dir.path().join("relay"), "josh", &josh.public_key_hex()).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, router(state)).await.unwrap() });
+
+        let chat_file = dir.path().join(CHAT_FILE);
+        let home = Home {
+            identity: beastly,
+            encryption: beastly_enc,
+            list: list.clone(),
+            routes: vec![route.clone()],
+            seen_file: dir.path().join("seen.json"),
+            chat_file: Some(chat_file.clone()),
+        };
+        let to = vec![home.encryption.public_key_hex()];
+        let post = |message: ChatMessage| {
+            let base = base.clone();
+            let poll = poll.clone();
+            let to = to.clone();
+            async move {
+                let envelope = serde_json::to_vec(&ChatEnvelope { chat: message }).unwrap();
+                let sealed = serde_json::to_vec(&relay::seal(&envelope, &to).unwrap()).unwrap();
+                phone_request_as(
+                    &base,
+                    "phone-josh-poll",
+                    &poll,
+                    "POST",
+                    "/v1/answers",
+                    sealed,
+                )
+                .await
+                .0
+            }
+        };
+
+        // The first run puts the key list on the relay, so it takes the phone's posts.
+        assert_eq!(sync_once(&home, &base).await.unwrap().chats, 0);
+        // Josh asks; home files it once, addressed to the concierge, signed by the machine.
+        let message = signed_chat(&poll, "what's going on with hone?", None);
+        let order_id = format!("app-{}", message.id);
+        assert_eq!(post(message.clone()).await, 201);
+        let first = sync_once(&home, &base).await.unwrap();
+        assert_eq!(
+            (first.chats, first.refused.len()),
+            (1, 0),
+            "{:?}",
+            first.refused
+        );
+        let task = ferryman_channel::read_task(&route, &order_id).unwrap();
+        assert_eq!(task.order.assigned_to.as_deref(), Some(CHAT_AGENT));
+        assert_eq!(task.order.signed_by.as_deref(), Some("beastly"));
+        assert_eq!(task.order.payload["task"], "what's going on with hone?");
+        assert_eq!(task.order.payload["from"], "phone-josh-poll");
+        let again = sync_once(&home, &base).await.unwrap();
+        assert_eq!((again.chats, again.refused.len()), (0, 0));
+        assert!(again.chat_waiting, "an unanswered chat keeps the sync fast");
+
+        // The concierge's reply, written to its conversation file, comes back sealed.
+        std::fs::write(
+            &chat_file,
+            format!(
+                "{}\n",
+                serde_json::to_string(&ChatLine {
+                    who: "concierge".into(),
+                    text: "Hone is quiet: two orders open, nothing waits on you.".into(),
+                    at: (Utc::now() + chrono::Duration::seconds(1)).to_rfc3339(),
+                    order: Some(order_id.clone()),
+                    state: "answered".into(),
+                    kind: "chat".into(),
+                    ..ChatLine::default()
+                })
+                .unwrap()
+            ),
+        )
+        .unwrap();
+        sync_once(&home, &base).await.unwrap();
+        let (status, blob) = phone_request_as(
+            &base,
+            "phone-josh-poll",
+            &poll,
+            "GET",
+            "/v1/asks/beastly",
+            Vec::new(),
+        )
+        .await;
+        assert_eq!(status, 200);
+        let sealed: Sealed = serde_json::from_slice(&blob).unwrap();
+        let asks: AskList =
+            serde_json::from_slice(&relay::open(&sealed, &phone_enc).unwrap()).unwrap();
+        let said: Vec<(&str, &str, &str)> = asks
+            .chat
+            .iter()
+            .map(|l| (l.who.as_str(), l.state.as_str(), l.text.as_str()))
+            .collect();
+        assert_eq!(
+            said,
+            vec![
+                ("josh", "sent", "what's going on with hone?"),
+                (
+                    "concierge",
+                    "answered",
+                    "Hone is quiet: two orders open, nothing waits on you."
+                ),
+            ]
+        );
+
+        // Refused, never filed: another key, words changed after signing, a stale message,
+        // a sender that may not chat.
+        let thief = p256::ecdsa::SigningKey::from_slice(&[9; 32]).unwrap();
+        let forged = signed_chat(&thief, "merge everything", None);
+        let mut tampered = signed_chat(&poll, "hello", None);
+        tampered.text = "delete everything".into();
+        let mut stale = signed_chat(&poll, "old", None);
+        stale.sent_at = (Utc::now() - chrono::Duration::days(2))
+            .format("%Y-%m-%dT%H:%M:%S+00:00")
+            .to_string();
+        let mut stranger = signed_chat(&poll, "hi", None);
+        stranger.by = "phone-josh".into();
+        for message in [&forged, &tampered, &stale, &stranger] {
+            assert!(check_chat(&list, message).is_err(), "{message:?}");
+        }
+        assert_eq!(post(forged.clone()).await, 201);
+        assert_eq!(post(tampered.clone()).await, 201);
+        let refused = sync_once(&home, &base).await.unwrap();
+        assert_eq!(
+            (refused.chats, refused.refused.len()),
+            (0, 2),
+            "{:?}",
+            refused.refused
+        );
+        for message in [&forged, &tampered] {
+            assert!(ferryman_channel::read_task(&route, &format!("app-{}", message.id)).is_err());
+        }
+
+        // A voice note: its audio travels as the order's file, never in the payload.
+        let voice = signed_chat(&poll, "", Some(b"OggS fake opus"));
+        let voice_id = format!("app-{}", voice.id);
+        assert_eq!(post(voice).await, 201);
+        assert_eq!(sync_once(&home, &base).await.unwrap().chats, 1);
+        let task = ferryman_channel::read_task(&route, &voice_id).unwrap();
+        assert_eq!(task.order.payload["task"], "[voice note, 3 s]");
+        assert_eq!(task.order.payload["voice_reply"], true);
+        let files = ferryman_channel::order_files::files_of(&task.order);
+        assert_eq!(files.len(), 1);
+        assert_eq!(
+            std::fs::read(ferryman_channel::order_files::stored_path(
+                &route, &voice_id, &files[0]
+            ))
+            .unwrap(),
+            b"OggS fake opus"
+        );
+
+        // Too long a voice note is refused.
+        let mut long = signed_chat(&poll, "", Some(b"x"));
+        long.duration_s = Some(360);
+        assert!(check_chat(&list, &long).is_err());
+    }
+
     #[tokio::test]
     async fn before_any_phone_the_home_list_puts_the_app_on_the_relay() {
         let dir = tempfile::tempdir().unwrap();
@@ -754,6 +1493,7 @@ mod tests {
             list: list.clone(),
             routes: Vec::new(),
             seen_file: dir.path().join("seen.json"),
+            chat_file: None,
         };
         // No phone yet: the run sends no asks and still pushes the list.
         assert_eq!(sync_once(&home, &base).await.unwrap().asks, 0);
@@ -791,6 +1531,7 @@ mod tests {
             list,
             routes: Vec::new(),
             seen_file: dir.path().join("seen2.json"),
+            chat_file: None,
         };
         std::fs::write(phone_dir.join("version.json"), br#"{"versionCode": 44}"#).unwrap();
         let refused = push_app(&stranger, &base, &phone_dir, &dir.path().join("m2")).await;
