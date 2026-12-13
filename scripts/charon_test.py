@@ -531,6 +531,21 @@ charon.STATE = Path(ctmp.name) / "state"
 charon.STATE.mkdir(parents=True)
 charon.LEDGER, charon.NOTES = charon.STATE / "ledger.jsonl", charon.STATE / "notes.json"
 charon.mark_spent = lambda *a: None
+charon.GATE_SCRATCH, charon.GATE_MIN_FREE = Path(ctmp.name) / "gate", 0
+GATE = {}                                            # order id -> what `ferry channel gate` answers
+gate_calls = []
+real_run = charon.subprocess.run
+def fake_run(cmd, **k):
+    if cmd[:3] == ["ferry", "channel", "gate"]:
+        gate_calls.append(cmd[3])
+        assert Path(k["env"]["CARGO_TARGET_DIR"]).is_relative_to(charon.GATE_SCRATCH), "build output in scratch"
+        ans = GATE.get(cmd[3], {"ran": False, "why": "no gate to run"})
+        if ans == "timeout":
+            raise charon.subprocess.TimeoutExpired(cmd, k.get("timeout"))
+        (charon.GATE_SCRATCH / "run" / "target" / "big").mkdir(parents=True, exist_ok=True)
+        return type("P", (), {"returncode": 0, "stdout": json.dumps(ans), "stderr": ""})()
+    return type("P", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+charon.subprocess.run = fake_run
 CC = "codey-ferryman"
 OK = {"command": "cargo fmt --all --check", "exit_code": 0, "seconds": 1, "gate": True}
 PATCH = "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-fn a() {}\n+fn a() -> u8 { 1 }\n"
@@ -604,6 +619,44 @@ charon.decide = lambda *a, **k: (0.5, [], "timed out")
 out = run([handin("m6")])
 assert out == [] and not any("waiting for you" in n for n in notes_sent), (out, notes_sent)
 assert not any(c[:2] == ("channel", "review") for c in calls), "a failed review call is retried next wake"
+# 13 Dec (Josh): an old hand-in (no gate result) gets the gate run by Charon, one per wake, in a scratch
+# work copy removed afterwards; then the same rules as a new one.
+charon.decide = fake_decide
+gate_calls.clear()
+GATE["o1"] = {"ran": True, "checks": [OK], "diff": PATCH}
+out = run([handin("o1", checks=(), patch=None)], model=[{"id": "o1", "verdict": "accept", "note": "a() returns 1; checked callers"}])
+assert gate_calls == ["o1"] and asked and asked[0]["diff"] == PATCH, "gated, then reviewed on the gate's diff"
+assert "o1: code accepted" in out[0], out
+assert not (charon.GATE_SCRATCH / "run").exists(), "the scratch work copy and its build output are removed"
+out = run([handin("o1", checks=(), patch=None)], model=[{"id": "o1", "verdict": "accept", "note": "again"}])
+assert gate_calls == ["o1"], "a hand-in's gate runs once: the answer is kept per revision"
+GATE["o2"] = {"ran": True, "checks": [OK, bad], "diff": PATCH}
+out = run([handin("o2", checks=(), patch=None)], model=[{"id": "o2", "verdict": "accept", "note": "fine"}])
+assert "o2: code sent back" in out[0] and "`cargo test --workspace`" in out[0] and not asked, out
+GATE["o3"] = {"ran": False, "why": "the hand-in's commits are not on this machine and there is no hand-in patch"}
+out = run([handin("o3", checks=(), patch=None)], model=[{"id": "o3", "verdict": "accept", "note": "fine"}])
+assert "o3: code change, to Josh" in out[0] and any("commits are not on this machine" in n for n in notes_sent), notes_sent
+GATE["o4"] = "timeout"
+out = run([handin("o4", checks=(), patch=None)])
+assert "o4: code change, to Josh" in out[0] and any("did not finish" in n for n in notes_sent), notes_sent
+assert not (charon.GATE_SCRATCH / "run").exists(), "a killed run's scratch is removed too"
+GATE["o5"] = GATE["o6"] = {"ran": True, "checks": [OK], "diff": PATCH}
+gate_calls.clear()
+out = run([handin("o5", checks=(), patch=None), handin("o6", checks=(), patch=None)],
+          model=[{"id": "o5", "verdict": "accept", "note": "ok"}, {"id": "o6", "verdict": "accept", "note": "ok"}])
+assert gate_calls == ["o5"] and len(out) == 1 and "o5" in out[0], ("one gate run per wake; the other waits", out)
+out = run([handin("o6", checks=(), patch=None)], model=[{"id": "o6", "verdict": "accept", "note": "ok"}])
+assert gate_calls == ["o5", "o6"] and "o6: code accepted" in out[0], out
+GATE["o7"] = {"ran": True, "checks": [OK], "diff": PATCH.replace("src/lib.rs", "deploy/run.sh")}
+out = run([handin("o7", checks=(), patch=None)], model=[{"id": "o7", "verdict": "accept", "note": "ok"}])
+assert "o7: code change, to Josh" in out[0] and not asked, "the gate's diff is held to the same rules"
+charon.GATE_MIN_FREE = 2**62
+GATE["o8"] = {"ran": True, "checks": [OK], "diff": PATCH}
+gate_calls.clear()
+out = run([handin("o8", checks=(), patch=None)])
+assert gate_calls == [] and out == [], "a short disk starts no build, and the hand-in waits"
+charon.GATE_MIN_FREE = 0
+
 # One wake's call carries at most DIFF_WAKE_CAP of diff; the rest waits, unjudged, for the next wake.
 charon.decide = fake_decide
 big = PATCH + "+" + "y" * (charon.DIFF_CAP - len(PATCH) - 10) + "\n"
@@ -643,6 +696,7 @@ del raised["until"], raised["after"]
 (charon.HOME / "limits.json").write_text(json.dumps(raised))
 assert charon.limits()["per_day_usd"] == 150, "no end: raised until Josh lowers them"
 (charon.HOME / "limits.json").unlink()
+charon.subprocess.run = real_run
 ctmp.cleanup()
 
 print("charon_test: ok")
