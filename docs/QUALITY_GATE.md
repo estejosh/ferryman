@@ -31,6 +31,7 @@ A project with no gate file still gets one, read from what the repo is at the ba
 - `Cargo.toml`: `cargo fmt --all --check`, then `cargo check --workspace --all-targets`.
 - `go.mod`: `go vet`.
 - `package.json` with a `lint` script: `npm run lint`.
+- `pyproject.toml`, `setup.py` or `pytest.ini`: `pytest -q`.
 
 A default check that fails is run again at the base commit in a throwaway worktree. If it failed there too, it is the project's old debt: the check stays in the evidence, marked `already_failing`, for the reviewer to see, and is not held against the change. Only breakage the change caused refutes it. A project's own gate file is strict: any failure refutes.
 

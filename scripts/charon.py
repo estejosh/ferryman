@@ -508,7 +508,15 @@ def gate_run(ch, tid, left):
 
 
 def handin_patch(ch, tid):
-    found = sorted((WORK / short_ch(ch)).glob(f"*{tid}*/handin.patch"), key=lambda p: p.stat().st_mtime)
+    """The newest signed hand-in patch for an order, wherever it synced to: the channel's own
+    `handins/` (one level, or under the agent's folder), the project's `handins/` in the ferry root,
+    or the old `work/<project>/` layout."""
+    proj = short_ch(ch)
+    places = [COMMS / ch / "handins" / tid, *(COMMS / ch / "handins").glob(f"*/{tid}"),
+              ROOT / "projects" / proj / "handins" / tid, *(ROOT / "projects" / proj / "handins").glob(f"*/{tid}"),
+              *(WORK / proj).glob(f"*{tid}*")]
+    found = sorted((p / "handin.patch" for p in places if (p / "handin.patch").is_file()),
+                   key=lambda p: p.stat().st_mtime)
     return _read(found[-1], DIFF_CAP + 1) if found else ""
 
 
