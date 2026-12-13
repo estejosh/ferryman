@@ -40,6 +40,7 @@ import json
 import math
 import os
 import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -449,21 +450,89 @@ def gate_of(ch, tid):
     return failed, broken, any(c.get("gate") for c in checks)
 
 
+# Old hand-ins (Josh, 13 Dec): one handed in before workers ran the gate has no gate result, so
+# Charon runs it (`ferry channel gate`, the worker's own gate code) in a scratch work copy on this
+# machine: one per wake, with a time limit, its build output in the scratch folder, all of it removed
+# afterwards, and only when the disk has room.
+GATE_SCRATCH = Path(os.environ.get("CHARON_GATE_SCRATCH", "/mnt/nvme-storage/ferrytest-tmp/charon-gate"))
+GATE_PER_WAKE = 1
+GATE_CHECK_SECS = 900          # one check
+GATE_TIMEOUT = 2400            # the whole run; past it the run is killed and its scratch removed
+GATE_MIN_FREE = 20 * 2**30     # bytes free on the scratch disk before a build is started
+
+
+def gate_run(ch, tid, left):
+    """The gate's answer for a hand-in with none recorded: cached per result revision; None when
+    it has to wait for a later wake (this wake's run is used up, or the disk is short)."""
+    cache = STATE / "gate" / f"{ch}__{tid}__{result_rev(ch, tid)}.json"
+    try:
+        return json.loads(cache.read_text())
+    except (OSError, ValueError):
+        pass
+    if left["gates"] < 1:
+        return None
+    GATE_SCRATCH.mkdir(parents=True, exist_ok=True)
+    if shutil.disk_usage(GATE_SCRATCH).free < GATE_MIN_FREE:
+        log(f"gate: {ch}/{tid} waits: under {GATE_MIN_FREE >> 30} GB free")
+        return None
+    left["gates"] -= 1
+    repo = ROOT / "repos" / short_ch(ch)
+    run_dir = GATE_SCRATCH / "run"
+    shutil.rmtree(run_dir, ignore_errors=True)
+    (run_dir / "tmp").mkdir(parents=True)
+    env = {**ENV, "CARGO_TARGET_DIR": str(run_dir / "target"), "TMPDIR": str(run_dir / "tmp")}
+    try:
+        p = subprocess.run(["ferry", "channel", "gate", tid, "--workspace", str(repo), "--scratch", str(run_dir),
+                            "--limit-secs", str(GATE_CHECK_SECS), "--diff-cap", str(DIFF_CAP)],
+                           cwd=REPO, env=env, capture_output=True, text=True, timeout=GATE_TIMEOUT, check=False)
+        found = json.loads(p.stdout or "{}") or {"ran": False, "why": (p.stderr or "no answer").strip()[-200:]}
+    except subprocess.TimeoutExpired:
+        found = {"ran": False, "why": f"the gate did not finish in {GATE_TIMEOUT // 60} minutes"}
+    except ValueError:
+        found = {"ran": False, "why": "the gate's answer could not be read"}
+    except OSError as e:
+        found = {"ran": False, "why": f"the gate could not be started: {e.strerror or e}"}
+    finally:
+        shutil.rmtree(run_dir, ignore_errors=True)
+        subprocess.run(["git", "-C", str(repo), "worktree", "prune"], capture_output=True, check=False)
+    if found.get("why") == "another gate run is in progress":
+        return None
+    cache.parent.mkdir(parents=True, exist_ok=True)
+    cache.write_text(json.dumps(found))
+    checks = found.get("checks") or []
+    log(f"gate: {ch}/{tid} " + ("could not run: " + str(found.get("why")) if not found.get("ran") else
+                                "failed" if any(c.get("exit_code") != 0 and not c.get("already_failing") for c in checks)
+                                else "passed"))
+    return found
+
+
 def handin_patch(ch, tid):
     found = sorted((WORK / short_ch(ch)).glob(f"*{tid}*/handin.patch"), key=lambda p: p.stat().st_mtime)
     return _read(found[-1], DIFF_CAP + 1) if found else ""
 
 
-def code_path(ch, tid):
+def code_path(ch, tid, left=None):
     """How a code hand-in is judged: ("send_back", why) when the gate failed, ("josh", why) when only
-    Josh should judge it, or ("model", patch) for a fault review of the capped diff."""
+    Josh should judge it, ("later", why) when its gate run waits for a later wake, or ("model", patch)
+    for a fault review of the capped diff."""
     failed, broken, ran = gate_of(ch, tid)
+    diff = ""
+    if not (failed or broken or ran):                 # handed in before the gate: run it now
+        found = gate_run(ch, tid, left if left is not None else {"gates": GATE_PER_WAKE})
+        if found is None:
+            return "later", "its gate run waits for a later wake"
+        if not found.get("ran"):
+            return "josh", f"the quality gate could not run ({found.get('why') or 'no reason given'})"
+        checks = [c for c in found.get("checks") or [] if isinstance(c, dict)]
+        failed = [c.get("command") or "?" for c in checks if c.get("exit_code") not in (0, None) and not c.get("already_failing")]
+        broken = [c.get("command") or "?" for c in checks if c.get("exit_code") is None]
+        ran, diff = True, found.get("diff") or ""
     if failed:
         return "send_back", ("the quality gate failed: " + "; ".join(f"`{c}`" for c in failed[:3])
                              + ". Make it pass, then hand it in again.")
     if broken or not ran:
         return "josh", "the quality gate could not run" + (f" (`{broken[0]}` did not finish)" if broken else "")
-    patch = handin_patch(ch, tid)
+    patch = handin_patch(ch, tid) or diff
     if not patch:
         return "josh", "no hand-in patch to read"
     if len(patch) > DIFF_CAP:
@@ -1835,10 +1904,10 @@ def judge(items, budget, lim, day, month, reason="manual", model="sonnet", gener
     by_id = {(d["project"], d["id"]): d for d in dossiers}
     started = now()
     lines, josh = [], []
-    gated, diffs = {}, 0
+    gated, diffs, left = {}, 0, {"gates": GATE_PER_WAKE}
     for d in dossiers:
         if d["code"] and d["kind"] == "review":
-            how, why = code_path(d["project"], d["id"])
+            how, why = code_path(d["project"], d["id"], left)
             if how == "model" and diffs + len(why) > DIFF_WAKE_CAP:
                 how = "later"                                 # this wake's call is full: next wake
             d["review"] = how

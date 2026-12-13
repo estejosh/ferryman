@@ -120,6 +120,17 @@ fn locate(dir: &Path, order_id: &str) -> Result<Option<PathBuf>> {
     }
 }
 
+/// The hand-in folder for `order_id` in this project, wherever it was synced to, if any.
+///
+/// # Errors
+/// More than one agent handed the order in.
+pub fn find(route: &ProjectRoute, order_id: &str) -> Result<Option<PathBuf>> {
+    if !is_safe_component(order_id) {
+        bail!("{order_id:?} is not an order id");
+    }
+    Ok(locate_anywhere(route, &work_dir(route), order_id)?.map(|(_, folder)| folder))
+}
+
 /// [`locate`] over [`search_dirs`]: the folder, and the directory it was found under.
 fn locate_anywhere(
     route: &ProjectRoute,

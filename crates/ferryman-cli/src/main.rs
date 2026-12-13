@@ -4,6 +4,7 @@ mod enginepolicy;
 mod fleethome;
 mod fleetsetup;
 mod focus;
+mod gaterun;
 mod gitanchor;
 mod gpu;
 mod hive;
@@ -1856,6 +1857,25 @@ enum Channel {
         /// yes to. Each one still in a closing bucket is killed with its reason.
         #[arg(long)]
         close: Option<PathBuf>,
+    },
+    /// Run the project's quality gate on a code hand-in that has no gate result (one
+    /// handed in before workers ran the gate), as the worker would, in a scratch work copy
+    /// removed afterwards. One at a time per scratch folder. Prints JSON; writes nothing to
+    /// the channel.
+    Gate {
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        /// The order whose hand-in to gate.
+        id: String,
+        /// Where the scratch work copy and its build output go. Defaults to the temp folder.
+        #[arg(long)]
+        scratch: Option<PathBuf>,
+        /// The longest one check may run, in seconds.
+        #[arg(long, default_value_t = 900)]
+        limit_secs: u64,
+        /// The most characters of diff to print (one more is printed when it is longer).
+        #[arg(long, default_value_t = 20_000)]
+        diff_cap: usize,
     },
     /// Pause, steer or kill a running task from outside the loop.
     Interrupt {
@@ -13308,6 +13328,26 @@ fn channel(command: Channel) -> Result<()> {
                     println!("removed worktree {branch}");
                 }
             }
+        }
+
+        Channel::Gate {
+            workspace,
+            id,
+            scratch,
+            limit_secs,
+            diff_cap,
+        } => {
+            let route = here(workspace)?;
+            let id = ferryman_channel::register::resolve_order(&route, &id);
+            let scratch = scratch.unwrap_or_else(|| std::env::temp_dir().join("ferryman-gate"));
+            let found = gaterun::run(
+                &route,
+                &id,
+                &scratch,
+                std::time::Duration::from_secs(limit_secs),
+                diff_cap,
+            );
+            println!("{}", serde_json::to_string(&found)?);
         }
 
         Channel::Triage {
