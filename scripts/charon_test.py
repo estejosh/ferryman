@@ -146,6 +146,7 @@ assert f"{CH}/rv1" not in charon.left_items(), "a handed-in item leaves the list
 # Deadlines: the clock starts at the watchdog's first run, then lead, general, and the model-free end.
 request("r2", "ask: [hone] write the board summary")
 judged = []
+real_judge = charon.judge
 charon.judge = lambda items, *a, **k: judged.append((k.get("reason") or a[4], [i[2] for i in items])) or {"done": []}
 start = charon.now()
 (charon.STATE / "deadlines.json").write_text(json.dumps({"_start": (start - charon.dt.timedelta(minutes=16)).isoformat()}))
@@ -520,5 +521,121 @@ ran.clear()
 charon.triage(apply=True)
 assert any("--close" in c and c[c.index("--close") + 1].endswith("needy.ids") for c in ran), ran
 charon.subprocess.run = saved_run
+
+
+# 13 Dec (Josh): Charon reviews code hand-ins itself. Gate first with no model; a fault review of the
+# capped diff when it passed; Josh for what only he should judge; an accept never merges.
+ctmp = tempfile.TemporaryDirectory()
+charon.COMMS, charon.WORK = Path(ctmp.name) / "comms", Path(ctmp.name) / "work"
+charon.STATE = Path(ctmp.name) / "state"
+charon.STATE.mkdir(parents=True)
+charon.LEDGER, charon.NOTES = charon.STATE / "ledger.jsonl", charon.STATE / "notes.json"
+charon.mark_spent = lambda *a: None
+CC = "codey-ferryman"
+OK = {"command": "cargo fmt --all --check", "exit_code": 0, "seconds": 1, "gate": True}
+PATCH = "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-fn a() {}\n+fn a() -> u8 { 1 }\n"
+
+
+def handin(tid, checks=(OK,), patch=PATCH, order="Make a() return one"):
+    td = charon.COMMS / CC / "tasks" / tid
+    td.mkdir(parents=True, exist_ok=True)
+    (td / "order.json").write_text(json.dumps({"id": tid, "created_at": "2026-12-13T00:00:00Z", "payload": {"task": order}}))
+    ev = {"git": True, "head_before": "a", "head_after": "b", "checks": list(checks)}
+    (td / "result.crane.001.json").write_text(json.dumps({"payload": {"evidence": ev, "output": "done"}}))
+    if patch is not None:
+        (charon.WORK / "codey" / f"x-{tid}").mkdir(parents=True, exist_ok=True)
+        (charon.WORK / "codey" / f"x-{tid}" / "handin.patch").write_text(patch)
+    return ("review", CC, tid, order, 0)
+
+
+asked = []
+def fake_decide(dossiers, budget, model="sonnet", general=False):
+    asked.extend(dossiers)
+    return 0.01, [dict(v, project=CC) for v in MODEL], ""
+charon.decide = fake_decide
+MODEL = []
+
+
+def run(items, model=()):
+    MODEL[:] = model
+    calls.clear(); asked.clear(); notes_sent.clear()
+    out = real_judge(items, 0.5, {"per_day_usd": 5, "per_month_usd": 50, "warn_at": 0.8}, 0, 0)
+    return out["done"]
+
+
+bad = dict(OK, command="cargo test --workspace", exit_code=101)
+old = dict(OK, command="cargo check --workspace --all-targets", exit_code=1, already_failing=True)
+out = run([handin("g1", checks=(OK, bad))])
+rv = next(c for c in calls if c[:2] == ("channel", "review"))
+assert "--accept" not in rv and "`cargo test --workspace`" in rv[rv.index("--notes") + 1], rv
+assert asked == [] and "g1: code sent back" in out[0], (asked, out)
+out = run([handin("g1b", checks=(OK, bad))], model=[{"id": "g1b", "verdict": "accept", "note": "fine"}])
+assert "code sent back" in out[0] and not any("--accept" in c for c in calls), "a failed gate is never accepted"
+out = run([handin("g2", checks=(OK, old))], model=[{"id": "g2", "verdict": "accept", "note": "checked a()"}])
+assert "code accepted" in out[0], "a default check that already failed before is old debt, not this change's"
+
+for tid, kw, why in [("j1", {"checks": ()}, "could not run"),
+                     ("j2", {"checks": (dict(OK, exit_code=None, error="timed out"),)}, "did not finish"),
+                     ("j3", {"patch": None}, "no hand-in patch"),
+                     ("j4", {"patch": PATCH + "+" + "x" * charon.DIFF_CAP + "\n"}, "diff over"),
+                     ("j5", {"patch": PATCH.replace("src/lib.rs", "src/auth/login.rs")}, "touches src/auth/login.rs"),
+                     ("j6", {"patch": PATCH.replace("src/lib.rs", ".forgejo/workflows/ci.yml")}, "touches .forgejo"),
+                     ("j7", {"patch": PATCH.replace("src/lib.rs", "scripts/deploy.sh")}, "touches scripts/deploy.sh"),
+                     ("j8", {"patch": PATCH + '+const API_KEY: &str = "sk-abcdefghijklmnop";\n'}, "looks like a secret"),
+                     ("j9", {"order": "Delete the old cache files on boot"}, "tier 2 or 3")]:
+    out = run([handin(tid, **kw)], model=[{"id": tid, "verdict": "accept", "note": "looks fine"}])
+    assert f"{tid}: code change, to Josh" in out[0] and any(why in n for n in notes_sent), (tid, out, notes_sent)
+    assert asked == [] and not any(c[:2] == ("channel", "review") for c in calls), (tid, "Josh's, unread and unreviewed")
+    assert any(tid in n for n in notes_sent), (tid, notes_sent)
+
+out = run([handin("m1")], model=[{"id": "m1", "verdict": "accept", "note": "a() returns 1 as asked; callers unchanged"}])
+assert asked and asked[0]["diff"] == PATCH and asked[0]["code"], "the model reads the diff of gated code"
+rv = next(c for c in calls if c[:2] == ("channel", "review"))
+assert "--accept" in rv and "Merging stays with Josh." in rv[rv.index("--notes") + 1], rv
+assert not any("merge" in a for c in calls for a in c if not a.startswith("Charon:")), "an accept is never a merge"
+assert "m1: code accepted" in out[0] and any("ready for you to merge" in n for n in notes_sent), (out, notes_sent)
+out = run([handin("m2")], model=[{"id": "m2", "verdict": "send_back", "note": "src/lib.rs: a() now returns u8 but callers expect ()"}])
+rv = next(c for c in calls if c[:2] == ("channel", "review"))
+assert "--accept" not in rv and "callers expect" in rv[rv.index("--notes") + 1] and "m2: code sent back" in out[0], out
+for tid, v in [("m3", {"verdict": "leave", "note": "unsure"}), ("m4", {"verdict": "accept", "note": ""}), ("m5", None)]:
+    out = run([handin(tid)], model=[dict(v, id=tid)] if v else [])
+    assert f"{tid}: code change, to Josh" in out[0] and not any(c[:2] == ("channel", "review") for c in calls), (tid, out)
+charon.decide = lambda *a, **k: (0.5, [], "timed out")
+out = run([handin("m6")])
+assert out == [] and not any("waiting for you" in n for n in notes_sent), (out, notes_sent)
+assert not any(c[:2] == ("channel", "review") for c in calls), "a failed review call is retried next wake"
+# One wake's call carries at most DIFF_WAKE_CAP of diff; the rest waits, unjudged, for the next wake.
+charon.decide = fake_decide
+big = PATCH + "+" + "y" * (charon.DIFF_CAP - len(PATCH) - 10) + "\n"
+many = [handin(f"w{n}", patch=big) for n in range(charon.DIFF_WAKE_CAP // charon.DIFF_CAP + 2)]
+out = run(many, model=[{"id": f"w{n}", "verdict": "accept", "note": "checked"} for n in range(len(many))])
+assert 0 < len(asked) < len(many) and sum(len(d["diff"]) for d in asked) <= charon.DIFF_WAKE_CAP, len(asked)
+assert len(out) == len(asked) and not any("to Josh" in line for line in out), out
+
+# 13 Dec (Josh): raised limits can end on their own. Past "until" Charon is back on its normal limits,
+# and says so once; the items per wake come from the limits, 6 unless raised.
+charon.HOME.mkdir(parents=True, exist_ok=True)
+assert charon.limits()["per_wake_items"] == 6 and charon.wake_items(charon.limits()) == 6
+raised = {"per_wake_usd": 5, "per_day_usd": 150, "per_month_usd": 500, "per_wake_items": 30,
+          "until": (charon.now() + charon.dt.timedelta(hours=1)).isoformat().replace("+00:00", "Z")}
+(charon.HOME / "limits.json").write_text(json.dumps(raised))
+lim = charon.limits()
+assert (lim["per_wake_usd"], lim["per_day_usd"], lim["per_month_usd"], charon.wake_items(lim)) == (5, 150, 500, 30), lim
+assert "until" not in lim
+logged = []
+charon.log = logged.append
+raised["until"] = (charon.now() - charon.dt.timedelta(minutes=1)).isoformat()
+(charon.HOME / "limits.json").write_text(json.dumps(raised))
+lim = charon.limits(); charon.limits()
+assert lim["per_day_usd"] == charon.CHARTER["per_day_usd"] and charon.wake_items(lim) == 6, lim
+assert sum("back to the normal limits" in m for m in logged) == 1, logged
+raised["until"] = "Sunday night"
+(charon.HOME / "limits.json").write_text(json.dumps(raised))
+assert charon.limits()["per_day_usd"] == charon.CHARTER["per_day_usd"], "an unreadable end never keeps limits raised"
+del raised["until"]
+(charon.HOME / "limits.json").write_text(json.dumps(raised))
+assert charon.limits()["per_day_usd"] == 150, "no end: raised until Josh lowers them"
+(charon.HOME / "limits.json").unlink()
+ctmp.cleanup()
 
 print("charon_test: ok")
