@@ -221,8 +221,9 @@ class SafetyTests(unittest.TestCase):
         d = {"id": "id", "project": "x", "kind": "review", "order": "review this", "files": [], "code": True}
         josh = []
         said = charon.act({"id": "id", "project": "x", "verdict": "accept", "note": "ok"}, d, josh)
-        self.assertEqual(said, "id: code change, to Josh")
-        self.assertEqual(josh, ["id (x): ok"])
+        # Never accepted unreviewed, and never handed to Josh to fix (13 Dec): it is tried again.
+        self.assertEqual(said, "id: code review undecided; tried again tomorrow")
+        self.assertEqual(josh, [])
 
     # -- gap 3: the manual judge cannot raise the budget
 

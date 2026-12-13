@@ -190,7 +190,7 @@ request("v1", "Bench: two more loads", files=["result.ichabod-beastly-swarm.001.
 aged("v2"); aged("v1")
 ids = [(i[0], i[2]) for i in charon.waiting()]
 assert ("review", "v2") in ids and not any(t == "v1" for _, t in ids), ids
-assert charon.josh_mark(CH, "v2") == "josh:2"
+assert charon.josh_mark(CH, "v2") == f"josh:2:{charon.CODE_RULES}"
 
 # A routed order nobody holds after ROUTED_MIN alarms Josh with the cause: no engine until when.
 CAP.clear(); CAP["ichabod-beastly-swarm"] = (False, "2026-12-14 00:00 UTC")
@@ -589,19 +589,36 @@ assert "code sent back" in out[0] and not any("--accept" in c for c in calls), "
 out = run([handin("g2", checks=(OK, old))], model=[{"id": "g2", "verdict": "accept", "note": "checked a()"}])
 assert "code accepted" in out[0], "a default check that already failed before is old debt, not this change's"
 
-for tid, kw, why in [("j1", {"checks": ()}, "could not run"),
-                     ("j2", {"checks": (dict(OK, exit_code=None, error="timed out"),)}, "did not finish"),
-                     ("j3", {"patch": None}, "no hand-in patch"),
-                     ("j4", {"patch": PATCH + "+" + "x" * charon.DIFF_CAP + "\n"}, "diff over"),
-                     ("j5", {"patch": PATCH.replace("src/lib.rs", "src/auth/login.rs")}, "touches src/auth/login.rs"),
-                     ("j6", {"patch": PATCH.replace("src/lib.rs", ".forgejo/workflows/ci.yml")}, "touches .forgejo"),
-                     ("j7", {"patch": PATCH.replace("src/lib.rs", "scripts/deploy.sh")}, "touches scripts/deploy.sh"),
-                     ("j8", {"patch": PATCH + '+const API_KEY: &str = "sk-abcdefghijklmnop";\n'}, "looks like a secret"),
-                     ("j9", {"order": "Delete the old cache files on boot"}, "tier 2 or 3")]:
+# 13 Dec (Josh): "i am not a programmer, i do not want to have it handed to me for me to fix it". What
+# needs fixing goes back to the worker with what to do; Josh only gets a yes or no on a clean change.
+for tid, kw, fix in [("j2", {"checks": (dict(OK, exit_code=None, error="timed out"),)}, "did not finish in time"),
+                     ("j3", {"patch": None}, "no change here to check"),
+                     ("j4", {"patch": PATCH + "+" + "x" * charon.DIFF_CAP + "\n"}, "too big to check in one go"),
+                     ("j8", {"patch": PATCH + '+const API_KEY: &str = "sk-abcdefghijklmnop";\n'}, "password, key or token")]:
     out = run([handin(tid, **kw)], model=[{"id": tid, "verdict": "accept", "note": "looks fine"}])
-    assert f"{tid}: code change, to Josh" in out[0] and any(why in n for n in notes_sent), (tid, out, notes_sent)
-    assert asked == [] and not any(c[:2] == ("channel", "review") for c in calls), (tid, "Josh's, unread and unreviewed")
-    assert any(tid in n for n in notes_sent), (tid, notes_sent)
+    rv = next(c for c in calls if c[:2] == ("channel", "review"))
+    assert f"{tid}: code sent back" in out[0] and fix in rv[rv.index("--notes") + 1] and "--accept" not in rv, (tid, out)
+    assert asked == [] and not any("tap" in c for c in calls) and not notes_sent[:-1], (tid, "the worker fixes it, not Josh")
+out = run([handin("j1", checks=())], model=[{"id": "j1", "verdict": "accept", "note": "a() returns 1 as asked"}])
+assert asked[0]["diff"].startswith("(This project has no checks configured") and "j1: code accepted" in out[0], out
+for tid, path, area in [("j5", "src/auth/login.rs", "sign-in"), ("j6", ".forgejo/workflows/ci.yml", "how releases are built"),
+                        ("j7", "scripts/deploy.sh", "how it is deployed"), ("j10", "src/signing.rs", "signing")]:
+    out = run([handin(tid, patch=PATCH.replace("src/lib.rs", path))],
+              model=[{"id": tid, "verdict": "accept", "note": "It now answers with a number; nothing else changes."}])
+    assert asked and asked[0]["decide"] == area and f"{tid}: code checked, Josh decides ({area})" in out[0], (tid, out)
+    tap_ = next(c for c in calls if c[:3] == ("channel", "head", "tap"))
+    assert tap_[tap_.index("--id") + 1] == f"left-{tid}" and not any(c[:2] == ("channel", "review") for c in calls), tap_
+    assert any(n.startswith("Your yes or no") and area in n for n in notes_sent), notes_sent
+out = run([handin("j9", order="Delete the old cache files on boot")], model=[{"id": "j9", "verdict": "accept", "note": "ok"}])
+assert "Josh decides (work only you approve" in out[0], out
+out = run([handin("j11", patch=PATCH.replace("src/lib.rs", "src/auth/login.rs"))],
+          model=[{"id": "j11", "verdict": "send_back", "note": "login.rs: the new check lets an empty password through"}])
+assert "j11: code sent back" in out[0] and not any(c[:3] == ("channel", "head", "tap") for c in calls), "a fault goes back, not to Josh"
+# Josh's yes on the card accepts it (merging stays his); anything else sends it back.
+assert "Josh approved; accepted" in charon.left_carry(CC, "j5", "approve")
+assert "sent back" in charon.left_carry(CC, "j6", "reject")
+# A rules change looks again, once, at what the old rules gave Josh.
+assert charon.josh_mark(CC, "j5") == f"josh:1:{charon.CODE_RULES}" and charon.josh_mark(CC, "j5") != "josh:1"
 
 out = run([handin("m1")], model=[{"id": "m1", "verdict": "accept", "note": "a() returns 1 as asked; callers unchanged"}])
 assert asked and asked[0]["diff"] == PATCH and asked[0]["code"], "the model reads the diff of gated code"
@@ -614,7 +631,8 @@ rv = next(c for c in calls if c[:2] == ("channel", "review"))
 assert "--accept" not in rv and "callers expect" in rv[rv.index("--notes") + 1] and "m2: code sent back" in out[0], out
 for tid, v in [("m3", {"verdict": "leave", "note": "unsure"}), ("m4", {"verdict": "accept", "note": ""}), ("m5", None)]:
     out = run([handin(tid)], model=[dict(v, id=tid)] if v else [])
-    assert f"{tid}: code change, to Josh" in out[0] and not any(c[:2] == ("channel", "review") for c in calls), (tid, out)
+    assert f"{tid}: code review undecided; tried again tomorrow" in out[0], (tid, out)
+    assert not any(c[:2] == ("channel", "review") or c[:3] == ("channel", "head", "tap") for c in calls), (tid, calls)
 charon.decide = lambda *a, **k: (0.5, [], "timed out")
 out = run([handin("m6")])
 assert out == [] and not any("waiting for you" in n for n in notes_sent), (out, notes_sent)
@@ -635,10 +653,11 @@ out = run([handin("o2", checks=(), patch=None)], model=[{"id": "o2", "verdict": 
 assert "o2: code sent back" in out[0] and "`cargo test --workspace`" in out[0] and not asked, out
 GATE["o3"] = {"ran": False, "why": "the hand-in's commits are not on this machine and there is no hand-in patch"}
 out = run([handin("o3", checks=(), patch=None)], model=[{"id": "o3", "verdict": "accept", "note": "fine"}])
-assert "o3: code change, to Josh" in out[0] and any("commits are not on this machine" in n for n in notes_sent), notes_sent
+rv = next(c for c in calls if c[:2] == ("channel", "review"))
+assert "o3: code sent back" in out[0] and "ferry work hand-in" in rv[rv.index("--notes") + 1], out
 GATE["o4"] = "timeout"
 out = run([handin("o4", checks=(), patch=None)])
-assert "o4: code change, to Josh" in out[0] and any("did not finish" in n for n in notes_sent), notes_sent
+assert "o4: code sent back" in out[0] and "did not finish" in out[0], out
 assert not (charon.GATE_SCRATCH / "run").exists(), "a killed run's scratch is removed too"
 GATE["o5"] = GATE["o6"] = {"ran": True, "checks": [OK], "diff": PATCH}
 gate_calls.clear()
@@ -649,7 +668,7 @@ out = run([handin("o6", checks=(), patch=None)], model=[{"id": "o6", "verdict": 
 assert gate_calls == ["o5", "o6"] and "o6: code accepted" in out[0], out
 GATE["o7"] = {"ran": True, "checks": [OK], "diff": PATCH.replace("src/lib.rs", "deploy/run.sh")}
 out = run([handin("o7", checks=(), patch=None)], model=[{"id": "o7", "verdict": "accept", "note": "ok"}])
-assert "o7: code change, to Josh" in out[0] and not asked, "the gate's diff is held to the same rules"
+assert "o7: code checked, Josh decides (how it is deployed)" in out[0], ("the gate's diff is held to the same rules", out)
 charon.GATE_MIN_FREE = 2**62
 GATE["o8"] = {"ran": True, "checks": [OK], "diff": PATCH}
 gate_calls.clear()

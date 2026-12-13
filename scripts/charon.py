@@ -350,8 +350,9 @@ def result_rev(ch, tid):
 
 
 def josh_mark(ch, tid):
-    """A hand-in put to Josh is skipped until a newer revision of it is handed in, not for good."""
-    return f"josh:{result_rev(ch, tid)}"
+    """A hand-in put to Josh is skipped until a newer revision of it is handed in, not for good, or until
+    the review rules change (CODE_RULES): what the old rules gave him is looked at again, once."""
+    return f"josh:{result_rev(ch, tid)}:{CODE_RULES}"
 
 
 def waiting(access=False):
@@ -511,41 +512,101 @@ def handin_patch(ch, tid):
     return _read(found[-1], DIFF_CAP + 1) if found else ""
 
 
+# Josh, 13 Dec: "there are things that should wait on me, but i am not a programmer, i do not want to
+# have it handed to me for me to fix it". Anything that needs fixing goes back to the worker with what to
+# do. Josh only decides: a change to an area only he approves, after its checks pass and the review finds
+# no fault, as one yes/no card. A rules change re-opens what the old rules gave him (CODE_RULES).
+CODE_RULES = 2
+AREAS = ((re.compile(r"secret|token|passw|credential|(^|[/_.-])keys?([/_.-]|$)|\.env\b", re.I), "secrets and keys"),
+         (re.compile(r"sign", re.I), "signing"),
+         (re.compile(r"auth|passkey", re.I), "sign-in"),
+         (re.compile(r"(^|/)\.(github|forgejo|gitea|gitlab)/|(^|/)\.?ci[/.-]|release", re.I), "how releases are built"),
+         (re.compile(r"deploy|selfheal|(^|/)install[^/]*\.(sh|ps1)$", re.I), "how it is deployed"),
+         (re.compile(r"\.ferryman-gate\.toml$|access-policy", re.I), "the fleet's safety rules"))
+SEND = {
+    "elsewhere": ("Ferryman could not check this: the change is not where its checks run. Hand it in with "
+                  "`ferry work hand-in` (a signed patch) so it can be checked. If it changed no code, say so "
+                  "plainly in the result and hand it in again."),
+    "unchecked": "Ferryman could not run the project's checks on it ({why}). Make it checkable, then hand it in again.",
+    "slow": "The check `{cmd}` did not finish in time. Make it finish within 15 minutes, then hand it in again.",
+    "none": ("There is no change here to check. Hand it in with `ferry work hand-in`, or if it changed no code, "
+             "say so plainly in the result and hand it in again."),
+    "big": ("The change is too big to check in one go (over {cap:,} characters of diff). Split it into smaller "
+            "hand-ins, each one complete on its own."),
+    "secret": ("It adds what looks like a password, key or token to the code. Take it out: secrets go through "
+               "the channel vault (`ferry channel secret`), never into a commit. Then hand it in again."),
+}
+
+
 def code_path(ch, tid, left=None):
-    """How a code hand-in is judged: ("send_back", why) when the gate failed, ("josh", why) when only
-    Josh should judge it, ("later", why) when its gate run waits for a later wake, or ("model", patch)
-    for a fault review of the capped diff."""
+    """How a code hand-in is judged: ("send_back", what to fix, None), ("later", why, None) when its gate
+    run waits for a later wake, or ("model", patch, decide) for a fault review of the capped diff, where
+    `decide` names the area Josh decides on once the review finds no fault (None: Charon decides)."""
     failed, broken, ran = gate_of(ch, tid)
-    diff = ""
+    diff, gated = "", True
     if not (failed or broken or ran):                 # handed in before the gate: run it now
         found = gate_run(ch, tid, left if left is not None else {"gates": GATE_PER_WAKE})
         if found is None:
-            return "later", "its gate run waits for a later wake"
+            return "later", "its gate run waits for a later wake", None
+        why = str(found.get("why") or "")
+        diff = found.get("diff") or ""
         if not found.get("ran"):
-            return "josh", f"the quality gate could not run ({found.get('why') or 'no reason given'})"
-        checks = [c for c in found.get("checks") or [] if isinstance(c, dict)]
-        failed = [c.get("command") or "?" for c in checks if c.get("exit_code") not in (0, None) and not c.get("already_failing")]
-        broken = [c.get("command") or "?" for c in checks if c.get("exit_code") is None]
-        ran, diff = True, found.get("diff") or ""
+            if "no gate to run" in why:
+                gated = False                         # nothing configured to run: the review reads the diff
+            elif "not on this machine" in why or "no hand-in patch" in why:
+                return "send_back", SEND["elsewhere"], None
+            else:
+                return "send_back", SEND["unchecked"].format(why=why or "no reason given"), None
+        else:
+            checks = [c for c in found.get("checks") or [] if isinstance(c, dict)]
+            failed = [c.get("command") or "?" for c in checks if c.get("exit_code") not in (0, None) and not c.get("already_failing")]
+            broken = [c.get("command") or "?" for c in checks if c.get("exit_code") is None]
     if failed:
         return "send_back", ("the quality gate failed: " + "; ".join(f"`{c}`" for c in failed[:3])
-                             + ". Make it pass, then hand it in again.")
-    if broken or not ran:
-        return "josh", "the quality gate could not run" + (f" (`{broken[0]}` did not finish)" if broken else "")
+                             + ". Make it pass, then hand it in again."), None
+    if broken:
+        return "send_back", SEND["slow"].format(cmd=broken[0]), None
     patch = handin_patch(ch, tid) or diff
     if not patch:
-        return "josh", "no hand-in patch to read"
+        return "send_back", SEND["none"], None
     if len(patch) > DIFF_CAP:
-        return "josh", f"diff over {DIFF_CAP:,} characters"
-    touchy = [f for f in re.findall(r"^diff --git a/(\S+)", patch, re.M) if SENSITIVE_PATH.search(f)]
-    if touchy:
-        return "josh", "touches " + ", ".join(touchy[:3])
+        return "send_back", SEND["big"].format(cap=DIFF_CAP), None
     added = "\n".join(line for line in patch.splitlines() if line.startswith("+") and not line.startswith("+++"))
     if SENSITIVE_ADDED.search(added):
-        return "josh", "adds what looks like a secret"
+        return "send_back", SEND["secret"], None
+    files = re.findall(r"^diff --git a/(\S+)", patch, re.M)
+    areas = sorted({name for f in files if SENSITIVE_PATH.search(f)
+                    for name in [next((n for rx, n in AREAS if rx.search(f)), "a sensitive part of the system")]})
+    decide = ", ".join(areas) or None
     if any(w in order_text(ch, tid).lower() for w in TIER_WORDS):
-        return "josh", "tier 2 or 3 work"
-    return "model", patch
+        decide = ", ".join(filter(None, [decide, "work only you approve (money, hardware, DNS, deleting data and the like)"]))
+    if not gated:
+        patch = "(This project has no checks configured; review the diff alone.)\n" + patch
+    return "model", patch, decide
+
+
+def josh_decides(ch, tid, area, review):
+    """A checked, fault-free change to an area only Josh approves: one yes/no card in plain words. His
+    answer comes back through left_carry: approve accepts it (merging stays his), anything else sends it
+    back."""
+    text = order_text(ch, tid)
+    qid = f"left-{tid}"[:120]
+    card = (f"{plain(text)}. The work is done, its checks pass and Ferryman read it and found no fault "
+            f"({scrub(review)[:200]}). It changes {area}, which only you approve. "
+            f"Approve: it is accepted, ready to merge. Decline: it goes back to be redone.")
+    f = scratch(f"{qid}.md", card)
+    try:
+        ok, out = ferry("channel", "head", "tap", "--id", qid, "--text-file", str(f), "--order", tid,
+                        "--agent", "charon", ch=ch)
+    finally:
+        f.unlink(missing_ok=True)
+    left = left_items()
+    left[f"{ch}/{tid}"] = {"ch": ch, "tid": tid, "note": f"decide: {area}", "at": now().isoformat()}
+    (STATE / "left.json").write_text(json.dumps(left))
+    notify(f"Your yes or no: {plain(text)}. Checked, no fault found; it changes {area}.",
+           level="act", state="waiting", subject="ask")
+    return f"{tid}: code checked, Josh decides ({area})" + ("" if ok else f" (tap not filed: {out[-80:]})")
+
 
 SYSTEM = (Path(__file__).with_name("charon-prompt.md").read_text(encoding="utf-8").strip()
           if Path(__file__).with_name("charon-prompt.md").exists() else "")
@@ -658,11 +719,18 @@ def act(v, d, josh):
     if d is None:
         return f"{tid}: unknown item, ignored"
     code = d.get("code") and d.get("kind") == "review"
+    # Josh is never handed code to fix: what the review cannot settle is tried again tomorrow, and he
+    # only gets a yes or no on a clean change to an area he approves (josh_decides).
     if code and not ((d.get("review") == "model" and verdict in ("accept", "send_back"))
                      or (d.get("review") == "send_back" and verdict == "send_back")):
-        verdict = v["verdict"] = "josh"                    # gate not passed, or only Josh may judge it
+        verdict = v["verdict"] = "retry"                   # not reviewed, or no accept/send_back
     if code and verdict in ("accept", "send_back") and not note:
-        verdict = v["verdict"] = "josh"                    # a code verdict says what was checked or found
+        verdict = v["verdict"] = "retry"                   # a code verdict says what was checked or found
+    if code and verdict == "retry":
+        return f"{tid}: code review undecided; tried again tomorrow"
+    if code and verdict == "accept" and d.get("decide"):
+        v["verdict"] = "josh"                              # asked once per revision, not every wake
+        return josh_decides(ch, tid, d["decide"], note)
     if verdict == "answer" and d["kind"] == "ask" and v.get("answer"):
         ok1, o1 = ferry("channel", "claim", tid, ch=ch)
         ok2, o2 = ferry("channel", "submit", tid, "--result", v["answer"], ch=ch) if ok1 else (False, o1)
@@ -698,9 +766,6 @@ def act(v, d, josh):
         if ok:
             return f"{tid}: {'code ' if code else ''}sent back ({note})"
         return ask_josh(ch, tid, f"send-back not filed: {note}")
-    if verdict == "josh":
-        josh.append(f"{tid} ({short_ch(ch)}): {note[:80]}")
-        return f"{tid}: code change, to Josh"
     return ask_josh(ch, tid, note or "no decision")
 
 
@@ -1843,7 +1908,7 @@ def wake(reason="n8n"):
     except Exception:
         pass
     today = f"{now():%Y-%m-%d}"
-    items = [i for i in waiting() if seen.get(f"{i[1]}/{i[2]}") not in (today, josh_mark(i[1], i[2]), "josh" if result_rev(i[1], i[2]) <= 1 else None)
+    items = [i for i in waiting() if seen.get(f"{i[1]}/{i[2]}") not in (today, josh_mark(i[1], i[2]))
              and not (i[0] in REQUESTS and ended(i[1], i[2]))]
     if not items:
         return {"ran": False, "why": "nothing waiting", "day": day, "month": month, "heartbeat": True}
@@ -1907,12 +1972,14 @@ def judge(items, budget, lim, day, month, reason="manual", model="sonnet", gener
     gated, diffs, left = {}, 0, {"gates": GATE_PER_WAKE}
     for d in dossiers:
         if d["code"] and d["kind"] == "review":
-            how, why = code_path(d["project"], d["id"], left)
+            how, why, area = code_path(d["project"], d["id"], left)
             if how == "model" and diffs + len(why) > DIFF_WAKE_CAP:
                 how = "later"                                 # this wake's call is full: next wake
             d["review"] = how
             if how == "model":
                 d["diff"], diffs = why, diffs + len(why)
+                if area:
+                    d["decide"] = area                        # Josh's yes or no once it is clean
             elif how == "later":
                 continue
             else:
@@ -1952,7 +2019,7 @@ def judge(items, budget, lim, day, month, reason="manual", model="sonnet", gener
             how, why = gated[key]
             verdicts.append({"id": d["id"], "project": d["project"], "verdict": how, "note": why})
         elif d["code"] and key not in judged and not err:   # a failed call is retried next wake
-            verdicts.append({"id": d["id"], "project": d["project"], "verdict": "josh",
+            verdicts.append({"id": d["id"], "project": d["project"], "verdict": "retry",
                              "note": "no verdict from the review"})
     seen = {}                                            # items already judged and left: skip a day
     try:
