@@ -851,4 +851,53 @@ charon.EVENTS.update(last_run=charon.time.time(), first=1.0)
 assert charon.fallback_due(), "a change not yet handled"
 etmp.cleanup()
 
+
+# 13 Dec (Josh): ferry sends a wake signal when it writes a hand-in, a message or Josh's answer.
+os.environ.pop("FERRYMAN_STATE_DIR", None); os.environ.pop("XDG_STATE_HOME", None)
+assert charon.wake_dir() == Path.home() / ".local" / "state" / "ferryman" / "wake", "ferry's own rules"
+os.environ["XDG_STATE_HOME"] = "/x"; assert charon.wake_dir() == Path("/x/ferryman/wake")
+stmp = tempfile.TemporaryDirectory()
+os.environ["FERRYMAN_STATE_DIR"] = stmp.name; assert charon.wake_dir() == Path(stmp.name) / "wake"
+started = []
+charon.run_wake = lambda reason: started.append(reason) or True
+T = 2_000_000.0
+assert charon.signal_tick(T, True) is None, "a signal starts the short quiet wait"
+assert charon.signal_tick(T + 5, True) is None and charon.signal_tick(T + 14, False) is None, "a burst is one run"
+assert charon.signal_tick(T + 15, False) == "signal" and started == ["signal"]
+assert charon.signal_tick(T + 100, False) is None, "nothing heard: nothing to do"
+for k in range(8):                                  # a steady stream still runs within the cap
+    charon.signal_tick(T + 200 + 9 * k, True)
+assert started == ["signal", "signal"], started
+charon.run_wake = lambda reason: False              # a wake is running: the signal waits for it
+charon.SIGNALS.update(first=None, last=None)
+charon.signal_tick(T + 300, True)
+assert charon.signal_tick(T + 320, False) is None and charon.SIGNALS["first"] is not None
+charon.run_wake = lambda reason: started.append(reason) or True
+assert charon.signal_tick(T + 321, False) == "signal", "and fires once it can"
+
+# End to end: a real datagram to the registered port wakes the listener.
+import socket as _socket
+started.clear(); charon.SIGNALS.update(first=None, last=None)
+charon.SIGNAL_QUIET_SECS, charon.SIGNAL_MAX_WAIT_SECS = 0.3, 5
+probe = _socket.socket(_socket.AF_INET, _socket.SOCK_DGRAM); probe.bind(("127.0.0.1", 0))
+charon.WAKE_PORT = probe.getsockname()[1]; probe.close()
+threading = charon.threading
+threading.Thread(target=charon.listen_signals, daemon=True).start()
+for _ in range(100):
+    if (Path(stmp.name) / "wake" / "charon.port").exists():
+        break
+    charon.time.sleep(0.05)
+port = int((Path(stmp.name) / "wake" / "charon.port").read_text())
+assert port == charon.WAKE_PORT, "Charon registers where ferry looks"
+out = _socket.socket(_socket.AF_INET, _socket.SOCK_DGRAM)
+for _ in range(3):
+    out.sendto(b'{"kind":"result","project":"p","id":"o-1"}', ("127.0.0.1", port))
+for _ in range(60):
+    if started:
+        break
+    charon.time.sleep(0.05)
+assert started == ["signal"], ("three datagrams, one run", started)
+os.environ.pop("FERRYMAN_STATE_DIR", None); os.environ.pop("XDG_STATE_HOME", None)
+stmp.cleanup()
+
 print("charon_test: ok")

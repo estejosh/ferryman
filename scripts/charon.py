@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Charon (head.grouchly): the always-on head, metered.
 
-A small local service that wakes on events (hand-ins, messages, Josh's answers); n8n POSTs /wake every
-10 minutes as a safety net. Charon looks for waiting work with plain file
+A small local service woken by ferry's own wake signal when a hand-in, a message or Josh's answer is
+written, with a file check behind it and n8n's /wake every 10 minutes as the safety net. Charon looks for waiting work with plain file
 reads (no model). Only when something waits, and only inside its limits, it runs one Claude Code headless
 decision call (no tools) with a per-wake budget, records the real cost in its ledger, and tells Josh through ferry notify.
 
@@ -2210,6 +2210,10 @@ def run_wake(reason):
         return False
     RUNNING.set()
     EVENTS["last_run"], EVENTS["first"] = time.time(), None   # this run handles what was pending
+    try:                                       # ...so the file check does not wake again for it
+        EVENTS["mark"] = max(EVENTS["mark"], event_mark())
+    except Exception:
+        pass
 
     def go():
         result = {}
@@ -2266,6 +2270,73 @@ def fallback_due():
     waiting, or an hour has passed since the last run."""
     return bool(EVENTS["first"] or BACKLOG.is_set() or time.time() - EVENTS["last_run"] >= FALLBACK_SECS)
 
+
+
+# ---------------------------------------------------------------- the wake signal (Josh, 13 Dec)
+#
+# ferry itself says when it writes a hand-in's result, a message or Josh's answer
+# (ferryman_channel::wake): one UDP datagram to every port registered in the machine's
+# `<ferryman state>/wake/`. Charon registers `charon.port` and wakes on it after a short quiet, so a
+# burst is one run. Writes that arrive by sync from another machine send nothing here: the file check
+# above, and n8n's hourly safety net, still catch those.
+WAKE_PORT = int(os.environ.get("CHARON_WAKE_PORT", str(PORT + 1)))
+SIGNAL_QUIET_SECS = 10         # a burst of signals is one run: wake once none has come for this long
+SIGNAL_MAX_WAIT_SECS = 60      # ...but never later than this after the first
+SIGNALS = {"first": None, "last": None}
+
+
+def wake_dir():
+    """ferry's machine state folder, by ferry's own rules (licensing::machine_state_dir), + `wake/`."""
+    if os.environ.get("FERRYMAN_STATE_DIR"):
+        return Path(os.environ["FERRYMAN_STATE_DIR"]) / "wake"
+    if os.environ.get("XDG_STATE_HOME"):
+        return Path(os.environ["XDG_STATE_HOME"]) / "ferryman" / "wake"
+    return Path.home() / ".local" / "state" / "ferryman" / "wake"
+
+
+def signal_tick(t, heard):
+    """One look at the signals: note one heard, wake once they go quiet. Returns "signal" when it
+    started a run."""
+    if heard:
+        SIGNALS["last"] = t
+        SIGNALS["first"] = SIGNALS["first"] or t
+    first = SIGNALS["first"]
+    if first is None:
+        return None
+    if (t - SIGNALS["last"] >= SIGNAL_QUIET_SECS or t - first >= SIGNAL_MAX_WAIT_SECS) and run_wake("signal"):
+        SIGNALS["first"] = None
+        return "signal"
+    return None                    # still in the burst, or a wake is running: it fires after
+
+
+def listen_signals():
+    """Register and listen for ferry's wake signal, for the life of the service. If the port is
+    taken, Charon says so and carries on with its file check."""
+    import socket
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.bind(("127.0.0.1", WAKE_PORT))
+        sock.settimeout(1.0)
+        d = wake_dir()
+        d.mkdir(parents=True, exist_ok=True)
+        (d / ".charon.port.tmp").write_text(str(WAKE_PORT))
+        os.replace(d / ".charon.port.tmp", d / "charon.port")
+    except OSError as e:
+        log(f"wake signal: not listening ({e}); the file check still wakes Charon")
+        return
+    log(f"wake signal: listening on 127.0.0.1:{WAKE_PORT}")
+    while True:
+        try:
+            sock.recv(2048)
+            heard = True
+        except socket.timeout:
+            heard = False
+        except OSError:
+            heard = False
+        try:
+            signal_tick(time.time(), heard)
+        except Exception as e:
+            log(f"wake signal: {e}")
 
 
 class H(BaseHTTPRequestHandler):
@@ -2410,4 +2481,5 @@ if __name__ == "__main__":
         HOME.mkdir(parents=True, exist_ok=True)
         log(f"charon listening on 127.0.0.1:{PORT}; waking on events")
         threading.Thread(target=watch_events, daemon=True).start()
+        threading.Thread(target=listen_signals, daemon=True).start()
         ThreadingHTTPServer(("127.0.0.1", PORT), H).serve_forever()
