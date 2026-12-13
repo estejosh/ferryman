@@ -902,6 +902,20 @@ def roster():
     return out
 
 
+GONE_AFTER_H = 6              # a routable agent unseen this long in the fleet channel is not running
+
+
+def gone(alias):
+    """Whether a routable agent has not been seen in the fleet channel for GONE_AFTER_H (13 Dec: 104
+    orders sat queued for Beastly's worker, unseen for 35 hours, and Charon kept adding to them)."""
+    seen = (roster().get(alias) or {}).get("seen_at")
+    try:
+        w = dt.datetime.fromisoformat(str(seen).replace("Z", "+00:00"))
+    except ValueError:
+        return True
+    return (now() - (w if w.tzinfo else w.replace(tzinfo=dt.timezone.utc))).total_seconds() > GONE_AFTER_H * 3600
+
+
 GENERAL = ("\n\nYou are the general for these items: they were not ended in time. leave is not allowed. "
            "Each request must get answer, route, reject or tap.")
 
@@ -1233,6 +1247,9 @@ def route(ch, tid, to, task, note, approved=False):
         return dup
     if hops(tid) == 1 and ROUTABLE[alias] == order_json(ch, tid).get("assigned_to"):
         alias = other(alias)                          # it came back from this agent: try the other once
+    if gone(alias) and not gone(other(alias)):
+        note = f"{alias} has not been seen for over {GONE_AFTER_H} hours, so {other(alias)} takes it. {note}"
+        alias = other(alias)                          # never queue work behind a worker that is not running
     if alias != "SAM" and (ch == "sem-ferryman" or SAM_RE.search(f"{task} {order_text(ch, tid)}")):
         alias = "SAM"
     ident, new = ROUTABLE[alias], f"{tid}-r"[:120]
