@@ -538,6 +538,7 @@ pub fn answer(
     };
     answer.signature = signer.sign_bytes(answer_payload(&answer).as_bytes());
     crate::atomic_json(&answer_path(route, &question.id), &answer)?;
+    crate::wake::signal("answer", &route.project_id, &question.id);
     Ok(answer)
 }
 
@@ -591,6 +592,7 @@ pub fn accept_signed(route: &ProjectRoute, answer: &Answer) -> Result<Accepted> 
         )));
     }
     crate::atomic_json(&answer_path(route, &question.id), answer)?;
+    crate::wake::signal("answer", &route.project_id, &question.id);
     Ok(Accepted::Filed)
 }
 

@@ -94,6 +94,7 @@ pub mod trajectory;
 pub mod transports;
 pub mod triage;
 pub mod ttl;
+pub mod wake;
 pub mod work;
 pub mod worktree;
 
@@ -722,7 +723,9 @@ fn persist_message(path: &Path, message: &Message) -> Result<()> {
             message.id
         )
     }
-    atomic_json(path, message)
+    atomic_json(path, message)?;
+    wake::signal("message", &message.project_id, &message.id);
+    Ok(())
 }
 
 fn persist_acknowledgement(path: &Path, acknowledgement: &Acknowledgement) -> Result<()> {
@@ -1781,6 +1784,7 @@ pub fn submit_result(route: &ProjectRoute, result: &TaskResult) -> Result<PathBu
         result.agent, result.revision
     ));
     write_task_file(&path, result)?;
+    wake::signal("result", &route.project_id, &result.order_id);
     // Refused by the evidence check on its own (no commit, not an answer): scored 0 now,
     // with no reviewer, so a tool that keeps doing this is measured without waiting for one.
     if let Ok(task) = read_task(route, &result.order_id)
@@ -10604,6 +10608,33 @@ mod work_over_files_tests {
         assert!(
             issue_order(&route, &order("t-1", None, false)).is_err(),
             "two writers on one path is the one thing a synced folder cannot survive"
+        );
+    }
+
+    #[test]
+    fn a_hand_in_wakes_whoever_asked_on_this_machine() {
+        let (_t, route) = channel();
+        let ear = std::net::UdpSocket::bind(("127.0.0.1", 0)).unwrap();
+        ear.set_read_timeout(Some(std::time::Duration::from_secs(2)))
+            .unwrap();
+        wake::register("charon", ear.local_addr().unwrap().port()).unwrap();
+        issue_order(&route, &order("t-1", None, false)).unwrap();
+        let result = TaskResult {
+            order_id: "t-1".into(),
+            agent: "worker".into(),
+            revision: 1,
+            submitted_at: Utc::now(),
+            payload: json!({"output": "x"}),
+            signed_by: None,
+            signature: None,
+        };
+        submit_result(&route, &result).unwrap();
+        let mut buf = [0u8; 1024];
+        let n = ear.recv(&mut buf).expect("the hand-in sends a wake signal");
+        let got: Value = serde_json::from_slice(&buf[..n]).unwrap();
+        assert_eq!(
+            (got["kind"].as_str(), got["id"].as_str()),
+            (Some("result"), Some("t-1"))
         );
     }
 
