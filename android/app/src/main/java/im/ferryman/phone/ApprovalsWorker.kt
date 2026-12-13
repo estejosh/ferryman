@@ -29,6 +29,10 @@ class ApprovalsWorker(ctx: Context, params: WorkerParameters) : Worker(ctx, para
         } catch (e: Exception) { /* next time */ }
         val header = Vault.notifyHeader(c) ?: return Result.success()
         val nm = c.getSystemService(NotificationManager::class.java)
+        try {
+            Outbox.flush(c)
+            conciergeNew(c, nm)
+        } catch (e: Exception) { /* next time */ }
         nm.createNotificationChannel(
             NotificationChannel(CHANNEL, "Waiting for your approval", NotificationManager.IMPORTANCE_HIGH)
         )
@@ -54,7 +58,7 @@ class ApprovalsWorker(ctx: Context, params: WorkerParameters) : Worker(ctx, para
             now += key
             if (key in seen) continue
             val open = PendingIntent.getActivity(
-                c, key.hashCode(), Intent(c, MainActivity::class.java),
+                c, key.hashCode(), Intent(c, MainActivity::class.java).putExtra("tab", 1),
                 PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
             )
             val who = project.replaceFirstChar { it.uppercase() }
@@ -89,6 +93,36 @@ class ApprovalsWorker(ctx: Context, params: WorkerParameters) : Worker(ctx, para
     }
 
     /**
+     * One notification for each new concierge message (and the 07:00 brief), tap opens Chat.
+     * The lists are sealed under a key that needs a fingerprint, so this can read them only
+     * while the app's process still holds the key it opened (ChatKey, memory only, never
+     * on disk); once Android ends the process, the phone cannot read them in the background.
+     */
+    private fun conciergeNew(c: Context, nm: NotificationManager) {
+        val key = ChatKey.key ?: return
+        val prefs = c.getSharedPreferences("ferry", Context.MODE_PRIVATE)
+        val lines = Relay.fetch(key).second.filter { !it.mine }
+        val since = prefs.getString("chat_notified", null)
+        val newest = lines.maxOfOrNull { it.at } ?: return
+        prefs.edit().putString("chat_notified", newest).apply()
+        // The first look only sets the mark: an old conversation is not news.
+        if (since == null) return
+        nm.createNotificationChannel(NotificationChannel(CHAT, "Your concierge", NotificationManager.IMPORTANCE_HIGH))
+        val open = PendingIntent.getActivity(c, CHAT.hashCode(), Intent(c, MainActivity::class.java).putExtra("tab", 0), PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+        for (l in Chat.fresh(lines, since)) {
+            // The words stay in the app, behind the fingerprint.
+            val n = NotificationCompat.Builder(c, CHAT)
+                .setSmallIcon(R.drawable.ic_notify)
+                .setContentTitle(if (l.kind == "brief") "Your morning brief" else "Your concierge wrote")
+                .setContentText("Tap to read it")
+                .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+                .setContentIntent(open)
+                .setAutoCancel(true)
+            try { nm.notify(l.key.hashCode(), n.build()) } catch (e: SecurityException) { /* not allowed yet */ }
+        }
+    }
+
+    /**
      * Whether a home machine left a newer ask list on the relay than last time; if so, one
      * notification. Only times are read: the lists stay sealed until the app is opened.
      */
@@ -99,7 +133,7 @@ class ApprovalsWorker(ctx: Context, params: WorkerParameters) : Worker(ctx, para
         if (newest > prefs.getLong("relay_at", 0L)) {
             prefs.edit().putLong("relay_at", newest).apply()
             val open = PendingIntent.getActivity(
-                c, RELAY_ID, Intent(c, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+                c, RELAY_ID, Intent(c, MainActivity::class.java).putExtra("tab", 1), PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
             )
             val n = NotificationCompat.Builder(c, CHANNEL)
                 .setSmallIcon(R.drawable.ic_notify)
@@ -120,7 +154,7 @@ class ApprovalsWorker(ctx: Context, params: WorkerParameters) : Worker(ctx, para
         if (heard == 0L || System.currentTimeMillis() - heard < QUIET_AFTER) return
         val at = java.text.DateFormat.getTimeInstance(java.text.DateFormat.SHORT).format(java.util.Date(heard))
         val open = PendingIntent.getActivity(
-            c, QUIET_ID, Intent(c, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+            c, QUIET_ID, Intent(c, MainActivity::class.java).putExtra("tab", 1), PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
         val n = NotificationCompat.Builder(c, CHANNEL)
             .setSmallIcon(R.drawable.ic_notify)
@@ -136,6 +170,7 @@ class ApprovalsWorker(ctx: Context, params: WorkerParameters) : Worker(ctx, para
 
     companion object {
         const val CHANNEL = "approvals"
+        private const val CHAT = "concierge"
         private const val QUIET_ID = 7001
         private const val RELAY_ID = 7002
         private const val QUIET_AFTER = 30 * 60 * 1000L

@@ -61,6 +61,7 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Email
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Send
 import androidx.compose.material.icons.filled.Settings
@@ -168,6 +169,8 @@ private fun greeting() = when (Calendar.getInstance().get(Calendar.HOUR_OF_DAY))
 }
 
 private const val UNDO_MS = 10000L
+private const val CHAT_OPEN_MS = 30 * 60 * 1000L
+private const val MIC = 2
 private const val TAILSCALE = "com.tailscale.ipn"
 private const val SUPPORT = "support@ferryman.im"
 private const val NO_INTERNET = "Your phone has no internet. Check Wi-Fi or mobile data, then try again."
@@ -225,11 +228,34 @@ class MainActivity : AppCompatActivity() {
     private var relayMode by mutableStateOf(false)
     private var relayAsks: Map<String, Relay.Ask> = emptyMap()
     private var relayKey: ByteArray? = null
+        set(v) { field = v; ChatKey.key = v }
+
+    // Chat (the concierge): 0 = Chat, 1 = Approvals. Chat opens first.
+    private var tab by mutableIntStateOf(0)
+    private var chatHome: List<ChatLine> = emptyList()
+    private var chatLines by mutableStateOf<List<ChatLine>>(emptyList())
+    private var chatAsks: List<Relay.Ask> = emptyList()
+    private var chatNote by mutableStateOf<String?>(null)
+    private var chatAt = 0L
+    private var chatBusy = false
+    private var resumed = false
+    private var recording by mutableStateOf(false)
+    private var playingKey by mutableStateOf<String?>(null)
+    private val recorder by lazy { Recorder(this) }
+    private val player by lazy { Player(this) { playingKey = it } }
 
     override fun onResume() {
         super.onResume()
         // Re-checked each time: the person may have just turned them on in Settings.
         notifOn = NotificationManagerCompat.from(this).areNotificationsEnabled()
+        resumed = true
+    }
+
+    override fun onPause() {
+        super.onPause()
+        resumed = false
+        if (recording) chatRecord(false)
+        player.stop()
     }
     private val send = Runnable { held?.let { (batch, answer) -> held = null; deliver(batch, answer) } }
 
@@ -241,6 +267,7 @@ class MainActivity : AppCompatActivity() {
         )
         super.onCreate(savedInstanceState)
         history = loadHistory()
+        tab = intent?.getIntExtra("tab", 0) ?: 0
         ApprovalsWorker.schedule(this)
         screen = if (Vault.paired(this)) Screen.Locked else Screen.Pair
         // Ask for notifications only once the phone is set up (it means nothing before), and
@@ -255,11 +282,13 @@ class MainActivity : AppCompatActivity() {
 
     override fun onRequestPermissionsResult(code: Int, perms: Array<out String>, results: IntArray) {
         super.onRequestPermissionsResult(code, perms, results)
-        start()
+        if (code == MIC) chatNote = if (results.firstOrNull() == PackageManager.PERMISSION_GRANTED) "Microphone allowed. Hold the button to talk." else "Voice notes need the microphone. Allow it in Settings."
+        else start()
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        tab = intent.getIntExtra("tab", 0)
         if (!opened(intent)) { if (token != null) refresh() else start() }
     }
 
@@ -694,6 +723,110 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    // ---------- chat ----------
+
+    private fun chatUnlocked() = System.currentTimeMillis() - chatAt < CHAT_OPEN_MS
+
+    private fun chatUnlock() = fingerprint("Open your chat", null, null) { chatRefresh() }
+
+    /** Read the relay (lists, outbox) and show the conversation. Off the main thread. */
+    private fun chatRefresh() {
+        val key = relayKey ?: return
+        if (chatBusy || !resumed) return
+        chatBusy = true
+        Thread {
+            try {
+                Outbox.flush(this)
+                val (asks, lines) = Relay.fetch(key)
+                chatHome = lines
+                // Nothing new to buzz about for what Josh is looking at now.
+                lines.filter { !it.mine }.maxOfOrNull { it.at }?.let { getSharedPreferences("ferry", MODE_PRIVATE).edit().putString("chat_notified", it).apply() }
+                val shown = Chat.show(listOf(lines), Outbox.lines(this))
+                runOnUiThread {
+                    chatLines = shown; chatAsks = asks; chatNote = null
+                    relayAsks = relayAsks + asks.associateBy { "${it.project}/${it.id}" }
+                }
+            } catch (e: Exception) {
+                runOnUiThread { chatNote = "Can't reach the relay. Trying again." }
+            } finally {
+                chatBusy = false
+            }
+        }.start()
+    }
+
+    private fun chatSend(text: String, audio: ByteArray? = null, secs: Int = 0) {
+        Thread {
+            try {
+                val env = Chat.envelope(Chat.newId(), text, Seal.nowRfc3339(), Signer.POLL_NAME, audio, secs, audio != null) { Signer.sign(it, poll = true) }
+                Outbox.save(this, env)
+                if (Outbox.post(this, env)) Outbox.save(this, env, posted = true)
+                val shown = Chat.show(listOf(chatHome), Outbox.lines(this))
+                runOnUiThread { chatLines = shown; chatNote = null }
+            } catch (e: Exception) {
+                runOnUiThread { chatNote = "Couldn't send that. Try again." }
+            }
+        }.start()
+    }
+
+    private fun chatRecord(on: Boolean) {
+        if (on) {
+            if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), MIC); return
+            }
+            player.stop()
+            recording = recorder.start()
+            if (!recording) chatNote = "The microphone is busy. Try again."
+        } else if (recording) {
+            recording = false
+            val got = recorder.stop()
+            when {
+                got == null -> chatNote = "Hold the button while you speak."
+                Chat.voiceTooLong(got.second) || got.first.size > Chat.MAX_AUDIO_BYTES -> chatNote = Chat.TOO_LONG
+                else -> chatSend("", got.first, got.second)
+            }
+        }
+    }
+
+    private fun chatPlay(l: ChatLine) {
+        val a = l.audio ?: return
+        try { player.toggle(l.key, a) } catch (e: Exception) { chatNote = "Couldn't play that voice note." }
+    }
+
+    private fun askFor(b: ChatButton): Item? =
+        items.firstOrNull { it.project == b.project && it.id == b.question }
+            ?: chatAsks.firstOrNull { it.project == b.project && it.id == b.question }
+                ?.let { Item(it.project, it.id, it.text, "", it.options.ifEmpty { listOf("Approve", "Decline") }, it.kind) }
+
+    /** A button is an answer to an existing ask: the same path, the same fingerprint. */
+    private fun chatPress(b: ChatButton) {
+        val item = askFor(b) ?: run { chatNote = "That question isn't waiting any more."; return }
+        answer(listOf(item), b.answer)
+    }
+
+    @Composable
+    private fun HomeTabs() {
+        Scaffold(
+            containerColor = Navy, contentWindowInsets = WindowInsets(0, 0, 0, 0),
+            bottomBar = {
+                NavigationBar(containerColor = Panel) {
+                    NavigationBarItem(tab == 0, { tab = 0 }, { Icon(Icons.Filled.Email, null) }, label = { Text("Chat") })
+                    NavigationBarItem(tab == 1, { tab = 1 }, { Icon(Icons.Filled.Check, null) },
+                        label = { Text(if (items.isEmpty()) "Approvals" else "Approvals (${Groups.group(items).size})") })
+                }
+            },
+        ) { pad ->
+            Box(Modifier.fillMaxSize().padding(bottom = pad.calculateBottomPadding())) {
+                if (tab == 1) HomeScreen() else ChatScreen(
+                    chatLines, relayKey != null, chatNote, playingKey, recording,
+                    ChatActions(
+                        unlock = { chatUnlock() }, poll = { chatRefresh() }, send = { chatSend(it) }, record = { chatRecord(it) },
+                        play = { chatPlay(it) }, press = { chatPress(it) }, buttonOpen = { askFor(it) != null }, unlocked = { chatUnlocked() },
+                    ),
+                ) { held?.let { (batch, a) -> UndoBar(Groups.merged(batch), a) } }
+            }
+        }
+    }
+
     private fun update() {
         if (!packageManager.canRequestPackageInstalls()) {
             // Android asks once whether Ferry may install its own updates.
@@ -707,6 +840,7 @@ class MainActivity : AppCompatActivity() {
     private fun signOut() {
         Vault.forget(this)
         Signer.forget(this)
+        relayKey = null
         relayMode = false
         token = null
         items = emptyList()
@@ -738,7 +872,7 @@ class MainActivity : AppCompatActivity() {
                             Screen.Pair -> PairScreen()
                             Screen.Locked -> LockedScreen()
                             Screen.Allowance -> AllowanceScreen()
-                            else -> HomeScreen()
+                            else -> HomeTabs()
                         }
                     }
                 }
@@ -1668,6 +1802,7 @@ class MainActivity : AppCompatActivity() {
             object : BiometricPrompt.AuthenticationCallback() {
                 override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
                     lastFingerprint = System.currentTimeMillis()
+                    chatAt = lastFingerprint
                     if (cipher == null) then(null) else result.cryptoObject?.cipher?.let(then)
                 }
 
