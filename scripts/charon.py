@@ -298,7 +298,7 @@ def channel_work(ch):
             names = os.listdir(td / tid)
         except OSError:
             continue
-        if any(n.startswith(GONE) for n in names):
+        if any(n.startswith(GONE) for n in names) or killed(td / tid, names):
             continue
         reviewed = any(n.startswith("review") for n in names) and not resubmitted(names)
         if not reviewed:
@@ -363,6 +363,95 @@ def lead_plan(t=None):
         if not head_live and (quiet is None or int(quiet) >= LEAD_QUIET_MIN) and channel_work(ch)[0]:
             lead.add(proj)
     return sorted(lead), sorted(back)
+
+
+# ---------------------------------------------------------------- handing over idle work (Josh, 13 Dec)
+#
+# Work sent back to a worker that is gone waits for a new version that never comes (13 Dec: 66 sent-back
+# hand-ins waited on Beastly's worker, unseen for 33 hours). In the projects Charon leads, a sent-back
+# hand-in whose worker has not been seen there for REASSIGN_AFTER_H is issued again, as `<id>-h`, to a live
+# agent that takes orders, with the reason it was sent back. The original is left as it is: closing a
+# hand-in is Josh's call.
+REASSIGN_AFTER_H = 12
+REASSIGN_PER_PASS = 10        # at most this many a pass, so one live agent's line is not flooded
+
+
+def seen_hours(ch, agent, t):
+    try:
+        text = (COMMS / ch / "presence" / f"{agent}.json").read_text(encoding="utf-8-sig")
+    except OSError:
+        return None
+    w = _when(text, "seen_at")
+    return None if not w else (t - w).total_seconds() / 3600
+
+
+def hand_over_idle(t=None):
+    t = t or now()
+    lines = []
+    try:
+        handed = json.loads((STATE / "handed.json").read_text())
+    except Exception:
+        handed = {}
+    for ch in sorted(os.listdir(COMMS)) if COMMS.is_dir() else []:
+        if len(lines) >= REASSIGN_PER_PASS:
+            break
+        td_all = COMMS / ch / "tasks"
+        if not td_all.is_dir() or holder(ch) != "charon":     # only where Charon actually holds the lead
+            continue
+        takers = [a for a in ("Crane", "Ichabod", "SAM") if (a != "SAM") == (ch != "sem-ferryman")
+                  and live_agent(ch, ROUTABLE[a], t)]
+        if not takers:
+            continue
+        for tid in sorted(os.listdir(td_all)):
+            if len(lines) >= REASSIGN_PER_PASS:
+                break
+            td = td_all / tid
+            if tid.endswith("-h") or (td_all / f"{tid}-h"[:120]).is_dir() or f"{ch}/{tid}" in handed:
+                continue
+            try:
+                names = os.listdir(td)
+            except OSError:
+                continue
+            if any(n.startswith(GONE) for n in names) or killed(td, names) or resubmitted(names):
+                continue
+            results = sorted(n for n in names if n.startswith("result.") and "sync-conflict" not in n)
+            reviews = sorted((n for n in names if n.startswith("review") and "sync-conflict" not in n), key=_rev)
+            if not results or not reviews:
+                continue
+            try:
+                review = json.loads((td / reviews[-1]).read_text(encoding="utf-8-sig"))
+            except (OSError, ValueError):
+                continue
+            if review.get("accepted") is not False:
+                continue                          # only work that was sent back
+            worker = results[-1].split(".")[1]
+            if not is_worker(worker) or worker == "charon" or worker in PERSON_CHATS:
+                continue
+            idle = seen_hours(ch, worker, t)
+            if idle is not None and idle < REASSIGN_AFTER_H:
+                continue
+            to = next((a for a in takers if ROUTABLE[a] != worker), None)
+            if not to:
+                continue
+            new, why = f"{tid}-h"[:120], " ".join(str(review.get("notes") or "").split())[:900]
+            f = scratch(f"{new}.md", f"{order_text(ch, tid).strip()}\n\n"
+                                     f"From Ferryman: handed over from {worker}, not seen here for "
+                                     f"{'over ' + str(int(idle)) + ' hours' if idle else 'a long time'}. "
+                                     f"It was sent back with: {why or 'no note'}\nRedo it, then hand it in. "
+                                     f"Original order: {tid} in {ch}.\n"
+                                     "If this is outside your charter, refuse it with the reason; it comes back to Charon.\n")
+            try:
+                ok, out = ferry("channel", "order", "--id", new, "--to", ROUTABLE[to], "--task-file", str(f),
+                                "--requires-review", "--agent", "charon", ch=ch)
+            finally:
+                f.unlink(missing_ok=True)
+            if ok or "exists" in out:
+                handed[f"{ch}/{tid}"] = new
+            lines.append(f"{tid}: handed over to {to} as {new}" if ok
+                         else f"{tid}: could not hand over to {to} ({out[-100:]})")
+    if lines:
+        (STATE / "handed.json").write_text(json.dumps(handed))
+    return lines
 
 
 def heartbeat():
@@ -1233,12 +1322,79 @@ def ask_josh(ch, tid, note):
     return f"{tid}: could not decide; put to Josh" + ("" if ok else f" (tap not filed: {out[-80:]})")
 
 
-def open_item(ch, tid):
+def killed(td, names):
+    """A kill interrupt landed on this task: it is over, like a kill file (13 Dec: 576 killed hand-ins
+    were counted as waiting for review, so 22 projects looked stuck at their limit)."""
+    return any(n.startswith("interrupt") and "kill" in (td / n).read_text(errors="ignore") for n in names)
+
+
+def carry_answers():
+    """Carry out Josh's answers on hand-in cards that dropped out of left.json before he answered
+    (13 Dec: open_item read every hand-in as closed, so his approvals were never carried out). Each is
+    carried once, and only while the hand-in is still waiting and unchanged since his card was put to
+    him: a newer revision never rides on an old yes. Model-free, before anything is judged."""
+    lines = []
+    carried_path = STATE / "carried.json"
     try:
-        names = os.listdir(COMMS / ch / "tasks" / tid)
+        carried = json.loads(carried_path.read_text())
+    except Exception:
+        carried = {}
+    tracked = left_items()
+    for ch in sorted(os.listdir(COMMS)) if COMMS.is_dir() else []:
+        qd = COMMS / ch / "questions"
+        for a in qd.glob("left-*.answer.json") if qd.is_dir() else []:
+            qf = qd / (a.name[: -len(".answer.json")] + ".json")
+            try:
+                qtext = qf.read_text()
+                tid = json.loads(qtext).get("order_id") or ""
+            except (OSError, ValueError):
+                continue
+            key = f"{ch}/{tid}"
+            if not tid or key in tracked or carried.get(key) == qf.name:
+                continue
+            td = COMMS / ch / "tasks" / tid
+            try:
+                names = os.listdir(td)
+            except OSError:
+                continue
+            if not any(n.startswith("result") for n in names) or not open_item(ch, tid):
+                continue
+            asked = _when(qtext, "asked_at")
+            newest = max((_when(_read(td / n, 400000), "submitted_at") for n in names
+                          if n.startswith("result") and "sync-conflict" not in n), default=None,
+                         key=lambda w: w or dt.datetime.min.replace(tzinfo=dt.timezone.utc))
+            if not asked or (newest and newest > asked):
+                continue                       # handed in again after the card: judge it afresh
+            answer = left_answer(ch, tid)      # verified through ferry: Josh's own signed answer
+            if not answer:
+                continue
+            lines.append(left_carry(ch, tid, answer))
+            carried[key] = qf.name
+    if lines:
+        carried_path.write_text(json.dumps(carried))
+    return lines
+
+
+def judged_mark(ch, tid):
+    """The 'judged today' mark, per revision: an item handed in again the same day is judged again
+    straight away, not tomorrow (13 Dec)."""
+    return f"{now():%Y-%m-%d}@r{result_rev(ch, tid)}"
+
+
+def open_item(ch, tid):
+    """Whether a card's item still waits: a request until it is answered or ended, a hand-in until it is
+    reviewed after its newest revision or ended (13 Dec: every hand-in read as closed, so Josh's answers
+    on hand-in cards were dropped before he gave them)."""
+    td = COMMS / ch / "tasks" / tid
+    try:
+        names = os.listdir(td)
     except OSError:
         return False
-    return not any(n.startswith(("result", "review", "kill", "cancel", "retire", "superseded")) for n in names)
+    if any(n.startswith(("kill", "cancel", "retire", "superseded")) for n in names) or killed(td, names):
+        return False
+    if any(n.startswith("result") for n in names):
+        return not (any(n.startswith("review") for n in names) and not resubmitted(names))
+    return not any(n.startswith("review") for n in names)
 
 
 WORKER_PREFIXES = ("charon", "ichabod-", "beastly", "grouchly", "crane", "codex", "argus", "e2e")
@@ -1959,7 +2115,7 @@ def deadlines():
     if (HOME / "stop").exists():
         return {"ran": False, "why": "stopped"}
     with exclusive():
-        lines = access_pass() + check_taps() + reraise() + stuck_routed() + decide_asks() + talk_requests() + daily_health()
+        lines = access_pass() + check_taps() + carry_answers() + reraise() + hand_over_idle() + stuck_routed() + decide_asks() + talk_requests() + daily_health()
         steps_path = STATE / "deadlines.json"
         try:
             steps = json.loads(steps_path.read_text())
@@ -2104,6 +2260,8 @@ def wake(reason="n8n"):
     # (and the dashboard) within 30 minutes while it was running perfectly.
     bridge()
     heartbeat()
+    for line in carry_answers():               # Josh's answers first: nothing judged overrides them
+        log(line)
     # The retry limit is the last moment a paid call was charged, never more than the throttle
     # window. It is read from the spend record, not the newest ledger row: that row may be a
     # later $0 tick that restated the same wake, and the paid call must still be refused then.
@@ -2118,7 +2276,7 @@ def wake(reason="n8n"):
     except Exception:
         pass
     today = f"{now():%Y-%m-%d}"
-    items = [i for i in waiting() if seen.get(f"{i[1]}/{i[2]}") not in (today, josh_mark(i[1], i[2]))
+    items = [i for i in waiting() if seen.get(f"{i[1]}/{i[2]}") not in (judged_mark(i[1], i[2]), josh_mark(i[1], i[2]))
              and not (i[0] in REQUESTS and ended(i[1], i[2]))]
     if not items:
         return {"ran": False, "why": "nothing waiting", "day": day, "month": month, "heartbeat": True}
@@ -2155,7 +2313,7 @@ def queue_requests_free(items, seen, today):
     # ponytail: keyword routing only (home/TIER_WORDS); the model judges refusals once budget returns
     done = []
     for kind, ch, tid, *_ in items:
-        if kind not in REQUESTS or seen.get(f"{ch}/{tid}") == today:
+        if kind not in REQUESTS or seen.get(f"{ch}/{tid}") == judged_mark(ch, tid):
             continue
         text = order_text(ch, tid)
         note = "Queued by Ferryman without a review: today's judging budget is spent."
@@ -2163,7 +2321,7 @@ def queue_requests_free(items, seen, today):
             done.append(tap(ch, tid, home(text), text, note, ""))
         else:
             done.append(route(ch, tid, home(text), text, note))
-        seen[f"{ch}/{tid}"] = today
+        seen[f"{ch}/{tid}"] = judged_mark(ch, tid)
     if done:
         (STATE / "seen.json").write_text(json.dumps(seen))
         for line in done:
@@ -2240,7 +2398,7 @@ def judge(items, budget, lim, day, month, reason="manual", model="sonnet", gener
     for v in verdicts:
         lines.append(act(v, by_id.get((v.get("project"), v.get("id"))), josh))
         seen[f"{v.get('project')}/{v.get('id')}"] = (josh_mark(v.get("project"), v.get("id"))
-                                                     if v.get("verdict") == "josh" else today)
+                                                     if v.get("verdict") == "josh" else judged_mark(v.get("project"), v.get("id")))
     (STATE / "seen.json").write_text(json.dumps(seen))
     if josh:
         notify("Code changes waiting for you: " + "; ".join(josh), level="act", state="waiting",

@@ -1029,4 +1029,96 @@ assert all(c[c.index("--agent") + 1] == "charon" for c in ran), "always as charo
 charon.subprocess.run = saved_run
 ltmp.cleanup()
 
+
+# 13 Dec: open_item read every hand-in as closed, so Charon dropped its cards before Josh answered and
+# his approvals were never carried out; killed hand-ins were counted as waiting; and an item handed in
+# again the same day waited for tomorrow.
+atmp = tempfile.TemporaryDirectory()
+charon.COMMS, charon.STATE = Path(atmp.name) / "comms", Path(atmp.name) / "state"
+charon.STATE.mkdir(parents=True)
+AC = "acme-ferryman"
+def hand(tid, files, submitted="2026-12-13T10:00:00Z"):
+    td = charon.COMMS / AC / "tasks" / tid
+    td.mkdir(parents=True, exist_ok=True)
+    (td / "order.json").write_text(json.dumps({"id": tid, "created_at": "2026-12-13T09:00:00Z", "payload": {"task": "docs: tidy"}}))
+    for name, body in files.items():
+        (td / name).write_text(json.dumps(body))
+    return td
+hand("h-open", {"result.w.001.json": {"submitted_at": "2026-12-13T10:00:00Z"}})
+hand("h-done", {"result.w.001.json": {}, "review.001.json": {"accepted": True}})
+hand("h-again", {"result.w.001.json": {}, "review.001.json": {}, "result.w.002.json": {}})
+hand("h-killed", {"result.w.001.json": {}, "interrupt.josh.json": {"action": "kill"}})
+hand("req", {})
+assert charon.open_item(AC, "h-open") and charon.open_item(AC, "h-again") and charon.open_item(AC, "req")
+assert not charon.open_item(AC, "h-done") and not charon.open_item(AC, "h-killed")
+assert charon.channel_work(AC) == (True, 2), ("a killed hand-in is not waiting", charon.channel_work(AC))
+# A hand-in card stays on Charon's list until the hand-in is reviewed: re-raising never drops it.
+(charon.STATE / "left.json").write_text(json.dumps({f"{AC}/h-open": {"ch": AC, "tid": "h-open", "note": "x",
+                                                     "at": charon.now().isoformat()}}))
+charon.reraise()
+assert f"{AC}/h-open" in charon.left_items(), "a waiting hand-in keeps its card"
+(charon.STATE / "left.json").write_text("{}")
+# An answer Charon lost track of is carried out once; not when the hand-in changed after the card.
+qd = charon.COMMS / AC / "questions"; qd.mkdir()
+def card(tid, asked):
+    (qd / f"left-{tid}.json").write_text(json.dumps({"id": f"left-{tid}", "order_id": tid, "asked_at": asked}))
+    (qd / f"left-{tid}.answer.json").write_text(json.dumps({"answer": "approve", "by": "josh"}))
+    ANSWERS[f"left-{tid}"] = "approve"
+card("h-open", "2026-12-13T11:00:00Z")
+hand("h-newer", {"result.w.001.json": {"submitted_at": "2026-12-13T12:00:00Z"}}); card("h-newer", "2026-12-13T11:00:00Z")
+calls.clear()
+out = charon.carry_answers()
+acc = [c for c in calls if c[:2] == ("channel", "review") and "--accept" in c]
+assert [c[2] for c in acc] == ["h-open"] and "Josh approved; accepted" in out[0], (out, acc)
+(charon.COMMS / AC / "tasks" / "h-open" / "review.002.json").write_text(json.dumps({"accepted": True}))
+calls.clear()
+assert charon.carry_answers() == [] and not calls, "carried once, and never on a newer revision"
+# The judged mark is per revision: handed in again the same day, it is judged again.
+m1 = charon.judged_mark(AC, "h-again")
+(charon.COMMS / AC / "tasks" / "h-again" / "result.w.003.json").write_text("{}")
+assert charon.judged_mark(AC, "h-again") != m1 and m1.startswith(f"{charon.now():%Y-%m-%d}@r")
+atmp.cleanup()
+
+
+# 13 Dec (Josh): in a project Charon leads, work sent back to a worker that is gone goes to a live agent.
+htmp = tempfile.TemporaryDirectory()
+charon.COMMS, charon.STATE = Path(htmp.name) / "comms", Path(htmp.name) / "state"
+charon.STATE.mkdir(parents=True)
+T1 = charon.now()
+def pres(ch, agent, hours):
+    (charon.COMMS / ch / "presence").mkdir(parents=True, exist_ok=True)
+    (charon.COMMS / ch / "presence" / f"{agent}.json").write_text(json.dumps(
+        {"agent": agent, "paused": False, "seen_at": (T1 - charon.dt.timedelta(hours=hours)).isoformat()}))
+def led(ch):
+    (charon.COMMS / ch / "marvin").mkdir(parents=True, exist_ok=True)
+    (charon.COMMS / ch / "marvin" / "holding.charon.json").write_text(json.dumps({"agent": "charon", "touched_at": T1.isoformat()}))
+def sent_back(ch, tid, worker, accepted=False):
+    td = charon.COMMS / ch / "tasks" / tid
+    td.mkdir(parents=True)
+    (td / "order.json").write_text(json.dumps({"id": tid, "payload": {"task": f"Build {tid}"}}))
+    (td / f"result.{worker}.001.json").write_text("{}")
+    (td / "review.001.json").write_text(json.dumps({"accepted": accepted, "notes": "Charon: tests not run"}))
+L1, L2 = "led-ferryman", "notled-ferryman"
+led(L1); pres(L1, "ichabod-grouchly-swarm", 0.1); pres(L1, "ichabod-beastly-swarm", 33)
+pres(L2, "ichabod-grouchly-swarm", 0.1); pres(L2, "ichabod-beastly-swarm", 33)
+sent_back(L1, "gone1", "ichabod-beastly-swarm"); sent_back(L1, "mine", "claude-ai-josh")
+sent_back(L1, "ok1", "ichabod-beastly-swarm", accepted=True); sent_back(L2, "gone2", "ichabod-beastly-swarm")
+sent_back(L1, "busy", "beastly"); pres(L1, "beastly", 2)
+tasks_out = []
+def hpeek(*args, ch=None):
+    if args[:2] == ("channel", "order"):
+        tasks_out.append((ch, args[args.index("--id") + 1], args[args.index("--to") + 1],
+                          Path(args[args.index("--task-file") + 1]).read_text()))
+    return fake_ferry(*args, ch=ch)
+charon.ferry = hpeek
+out = charon.hand_over_idle(T1)
+assert [(c, i, to) for c, i, to, _ in tasks_out] == [(L1, "gone1-h", "ichabod-grouchly-swarm")], tasks_out
+assert "tests not run" in tasks_out[0][3] and "handed over from ichabod-beastly-swarm" in tasks_out[0][3], tasks_out[0][3]
+assert out == ["gone1: handed over to Crane as gone1-h"], out
+tasks_out.clear()
+assert charon.hand_over_idle(T1) == [] and not tasks_out, "handed over once"
+assert not (charon.COMMS / L1 / "tasks" / "gone1" / "interrupt.charon.json").exists(), "the original is left as it is"
+charon.ferry = fake_ferry
+htmp.cleanup()
+
 print("charon_test: ok")
