@@ -42,7 +42,7 @@ Charon, the always-on head on grouchly, reviews code hand-ins itself, in the ord
 2. **To Josh, unread.** The gate could not run (no gate check recorded, or one that did not finish), there is no hand-in patch, the patch is over 20,000 characters, it touches secrets, keys, tokens, signing, auth, CI or release config or deploy scripts, an added line looks like a secret, or the order names tier 2 or 3 work.
 3. **Fault review.** Anything else is read by the model with the order and the diff, for faults only: bugs, behaviour the order did not ask for, lost data or swallowed errors, security holes, code that cannot work. Not style. The verdict is accept or send back with each fault named; anything else goes to Josh.
 
-An accept never merges. Charon's accept is not the master's key, so auto-merge (which also needs `auto_merge = "low-risk"` and only takes docs, tests and dependency versions) never acts on it, and Josh is told the change is ready for him to merge. The review runs inside Charon's existing spending limits and items per wake.
+An accept never merges. Charon's accept is not the master's key, so auto-merge (which also needs `auto_merge = "low-risk"` and only takes docs, tests and dependency versions) never acts on it, and Josh is told the change is ready for him to merge. The review runs inside Charon's spending limits and its `per_wake_items`, and one wake's call carries at most 120,000 characters of diff; what does not fit waits for the next wake, unjudged.
 
 ## The review limit
 

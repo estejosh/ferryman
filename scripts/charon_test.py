@@ -604,7 +604,38 @@ charon.decide = lambda *a, **k: (0.5, [], "timed out")
 out = run([handin("m6")])
 assert out == [] and not any("waiting for you" in n for n in notes_sent), (out, notes_sent)
 assert not any(c[:2] == ("channel", "review") for c in calls), "a failed review call is retried next wake"
-assert charon.PER_WAKE_ITEMS == 6, "the per-wake item count is unchanged"
+# One wake's call carries at most DIFF_WAKE_CAP of diff; the rest waits, unjudged, for the next wake.
+charon.decide = fake_decide
+big = PATCH + "+" + "y" * (charon.DIFF_CAP - len(PATCH) - 10) + "\n"
+many = [handin(f"w{n}", patch=big) for n in range(charon.DIFF_WAKE_CAP // charon.DIFF_CAP + 2)]
+out = run(many, model=[{"id": f"w{n}", "verdict": "accept", "note": "checked"} for n in range(len(many))])
+assert 0 < len(asked) < len(many) and sum(len(d["diff"]) for d in asked) <= charon.DIFF_WAKE_CAP, len(asked)
+assert len(out) == len(asked) and not any("to Josh" in line for line in out), out
+
+# 13 Dec (Josh): raised limits can end on their own. Past "until" Charon is back on its normal limits,
+# and says so once; the items per wake come from the limits, 6 unless raised.
+charon.HOME.mkdir(parents=True, exist_ok=True)
+assert charon.limits()["per_wake_items"] == 6 and charon.wake_items(charon.limits()) == 6
+raised = {"per_wake_usd": 5, "per_day_usd": 150, "per_month_usd": 500, "per_wake_items": 30,
+          "until": (charon.now() + charon.dt.timedelta(hours=1)).isoformat().replace("+00:00", "Z")}
+(charon.HOME / "limits.json").write_text(json.dumps(raised))
+lim = charon.limits()
+assert (lim["per_wake_usd"], lim["per_day_usd"], lim["per_month_usd"], charon.wake_items(lim)) == (5, 150, 500, 30), lim
+assert "until" not in lim
+logged = []
+charon.log = logged.append
+raised["until"] = (charon.now() - charon.dt.timedelta(minutes=1)).isoformat()
+(charon.HOME / "limits.json").write_text(json.dumps(raised))
+lim = charon.limits(); charon.limits()
+assert lim["per_day_usd"] == charon.CHARTER["per_day_usd"] and charon.wake_items(lim) == 6, lim
+assert sum("back to the normal limits" in m for m in logged) == 1, logged
+raised["until"] = "Sunday night"
+(charon.HOME / "limits.json").write_text(json.dumps(raised))
+assert charon.limits()["per_day_usd"] == charon.CHARTER["per_day_usd"], "an unreadable end never keeps limits raised"
+del raised["until"]
+(charon.HOME / "limits.json").write_text(json.dumps(raised))
+assert charon.limits()["per_day_usd"] == 150, "no end: raised until Josh lowers them"
+(charon.HOME / "limits.json").unlink()
 ctmp.cleanup()
 
 print("charon_test: ok")

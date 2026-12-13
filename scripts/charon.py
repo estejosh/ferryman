@@ -96,6 +96,7 @@ CHARTER = {
     "warn_at": 0.80,
     "min_wake_interval_min": 10,
     "priced_as": "api",
+    "per_wake_items": 6,
 }
 
 
@@ -118,8 +119,22 @@ def limits():
         log(f"names.toml unreadable, using the charter limits: {e}")
     over = HOME / "limits.json"                # raised by Josh from the dashboard or Telegram
     if over.exists():
-        lim = {**lim, **json.loads(over.read_text())}
+        raised = json.loads(over.read_text())
+        until = raised.pop("until", None)
+        try:
+            ends = dt.datetime.fromisoformat(str(until).replace("Z", "+00:00")) if until else None
+            live = ends is None or now() < ends
+        except ValueError:
+            live = False                       # an end Charon cannot read never keeps limits raised
+        if live:
+            lim = {**lim, **raised}
+        elif until not in EXPIRED:
+            EXPIRED.add(until)
+            log(f"limits.json ended at {until}: back to the normal limits")
     return lim
+
+
+EXPIRED = set()                                # each raised-limits end is logged once
 
 
 def ledger():
@@ -392,7 +407,7 @@ def waiting(access=False):
 LIGHT = re.compile(r"(^|/)(docs?/|tests?/|test_|.*_test\.|.*\.md$|.*\.txt$|CHANGELOG|LICENSE|"
                    r"Cargo\.lock$|package-lock\.json$|pnpm-lock\.yaml$|yarn\.lock$|poetry\.lock$|uv\.lock$|"
                    r"requirements.*\.txt$)")
-PER_WAKE_ITEMS = 6
+PER_WAKE_ITEMS = 6            # the default; limits() may set per_wake_items
 
 # Code hand-ins (Josh, 13 Dec): Charon reviews them itself instead of sending every one to him. The
 # project's quality gate runs first, with no model: the worker ran it on the hand-in
@@ -406,6 +421,16 @@ SENSITIVE_PATH = re.compile(r"secret|token|passw|credential|passkey|sign|auth|(^
                             r"(^|/)install[^/]*\.(sh|ps1)$|\.ferryman-gate\.toml$|access-policy", re.I)
 SENSITIVE_ADDED = re.compile(r"BEGIN [A-Z ]*PRIVATE KEY|\b(api[_-]?key|secret|token|passw(or)?d)\w*\s*[:=][^'\"\n]{0,24}['\"][^'\"\s]{8,}",
                              re.I)
+
+
+DIFF_WAKE_CAP = 120_000       # characters of diff in one wake's call; the rest waits for the next wake
+
+
+def wake_items(lim):
+    try:
+        return max(1, int(lim.get("per_wake_items", PER_WAKE_ITEMS)))
+    except (TypeError, ValueError):
+        return PER_WAKE_ITEMS
 
 
 def gate_of(ch, tid):
@@ -1624,7 +1649,7 @@ def deadlines():
         rows, lim = ledger(), limits()
         day, month = spent(rows)
         for step, model, reason in ((2, "opus", "deadline:general"), (1, "sonnet", "deadline:lead")):
-            items = due[step][:PER_WAKE_ITEMS]
+            items = due[step][:wake_items(lim)]
             budget = round(min(lim["per_wake_usd"], lim["per_day_usd"] - day, lim["per_month_usd"] - month), 2)
             if not items:
                 continue
@@ -1770,7 +1795,7 @@ def wake(reason="n8n"):
         log(line)
     # asks first, then routing, then reviews; newest first within each (Josh: clear newest first)
     items.sort(key=lambda i: ({"ask": 0, "route": 1, "review": 2}[i[0]], -i[4]))
-    return judge(items[:PER_WAKE_ITEMS], budget, lim, day, month, reason)
+    return judge(items[:wake_items(lim)], budget, lim, day, month, reason)
 
 
 RESERVE_FOR_REQUESTS = 0.75   # Josh 305: reviews stop at this share of the day cap; the rest is for requests
@@ -1807,13 +1832,17 @@ def judge(items, budget, lim, day, month, reason="manual", model="sonnet", gener
     by_id = {(d["project"], d["id"]): d for d in dossiers}
     started = now()
     lines, josh = [], []
-    gated = {}
+    gated, diffs = {}, 0
     for d in dossiers:
         if d["code"] and d["kind"] == "review":
             how, why = code_path(d["project"], d["id"])
+            if how == "model" and diffs + len(why) > DIFF_WAKE_CAP:
+                how = "later"                                 # this wake's call is full: next wake
             d["review"] = how
             if how == "model":
-                d["diff"] = why
+                d["diff"], diffs = why, diffs + len(why)
+            elif how == "later":
+                continue
             else:
                 gated[(d["project"], d["id"])] = (how, why)
     paid = [d for d in dossiers if not d["code"] or d.get("review") == "model"]
@@ -1843,8 +1872,11 @@ def judge(items, budget, lim, day, month, reason="manual", model="sonnet", gener
     judged = {(v.get("project"), v.get("id")) for v in verdicts}
     for d in dossiers:            # gate failures and Josh's code: decided with no model call
         key = (d["project"], d["id"])
-        if key in gated:
+        if d.get("review") == "later" or key in gated:      # never the model's call on these
             verdicts = [v for v in verdicts if (v.get("project"), v.get("id")) != key]
+        if d.get("review") == "later":
+            continue
+        if key in gated:
             how, why = gated[key]
             verdicts.append({"id": d["id"], "project": d["project"], "verdict": how, "note": why})
         elif d["code"] and key not in judged and not err:   # a failed call is retried next wake
@@ -1992,7 +2024,7 @@ def judge_command(items, budget=None, reason="manual"):
             print(f"{tid}: not waiting (no order, claimed, or already answered)")
     else:
         chosen = sorted(waiting(), key=lambda i: ({"ask": 0, "route": 1, "review": 2}[i[0]], -i[4]))
-        chosen = chosen[:PER_WAKE_ITEMS]
+        chosen = chosen[:wake_items(lim)]
     if not chosen:
         print("nothing waiting")
         return 0
