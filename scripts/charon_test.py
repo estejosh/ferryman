@@ -539,10 +539,14 @@ def fake_run(cmd, **k):
     if cmd[:3] == ["ferry", "channel", "gate"]:
         gate_calls.append(cmd[3])
         assert Path(k["env"]["CARGO_TARGET_DIR"]).is_relative_to(charon.GATE_SCRATCH), "build output in scratch"
-        assert str(Path.home() / ".cargo" / "bin") in k["env"]["PATH"].split(":"), "cargo is on the gate's PATH"
+        path = k["env"]["PATH"].split(":")
+        assert path[-1] == str(Path.home() / ".cargo" / "bin"), "cargo is on the gate's PATH, last"
+        assert path[0] == charon.ENV["PATH"].split(":")[0], "Charon's own ferry comes first, never an old one"
         ans = GATE.get(cmd[3], {"ran": False, "why": "no gate to run"})
         if ans == "timeout":
             raise charon.subprocess.TimeoutExpired(cmd, k.get("timeout"))
+        if ans == "usage":
+            return type("P", (), {"returncode": 2, "stdout": "", "stderr": "error: unrecognized subcommand 'gate'"})()
         (charon.GATE_SCRATCH / "run" / "target" / "big").mkdir(parents=True, exist_ok=True)
         return type("P", (), {"returncode": 0, "stdout": json.dumps(ans), "stderr": ""})()
     return type("P", (), {"returncode": 0, "stdout": "", "stderr": ""})()
@@ -678,9 +682,16 @@ gate_calls.clear()
 out = run([handin("s1", checks=(), patch=None)], model=[{"id": "s1", "verdict": "accept", "note": "ok"}])
 assert out == [] and not any(c[:2] == ("channel", "review") for c in calls), ("the worker is not blamed", out)
 assert any("checker on grouchly is broken" in n for n in notes_sent), notes_sent
+# ...and the same when the checker itself fails (13 Dec: an old ferry without `gate` came first on PATH).
+GATE["s2"] = "usage"
+out = run([handin("s2", checks=(), patch=None)], model=[{"id": "s2", "verdict": "accept", "note": "ok"}])
+assert out == [] and not any(c[:2] == ("channel", "review") for c in calls), ("the worker is not blamed", out)
+GATE["s2"] = {"ran": True, "checks": [OK], "diff": PATCH}
+out = run([handin("s2", checks=(), patch=None)], model=[{"id": "s2", "verdict": "accept", "note": "ok"}])
+assert gate_calls.count("s2") == 2 and "s2: code accepted" in out[0], out
 GATE["s1"] = {"ran": True, "checks": [OK], "diff": PATCH}
 out = run([handin("s1", checks=(), patch=None)], model=[{"id": "s1", "verdict": "accept", "note": "ok"}])
-assert gate_calls == ["s1", "s1"] and "s1: code accepted" in out[0], ("not kept: checked again once fixed", out)
+assert gate_calls.count("s1") == 2 and "s1: code accepted" in out[0], ("not kept: checked again once fixed", out)
 charon.GATE_MIN_FREE = 2**62
 GATE["o8"] = {"ran": True, "checks": [OK], "diff": PATCH}
 gate_calls.clear()

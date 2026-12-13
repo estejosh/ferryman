@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-Charon's checker no longer blames a worker for its own machine (13 Dec). Its gate runs had no `~/.cargo/bin` on their PATH, so every Rust check "could not start" and the hand-in was sent back as if its check had timed out. The gate now runs with cargo on its PATH; a check that cannot start is never held against the change: the hand-in waits, nothing is kept, and the fleet is told once a day that the checker is broken. Answers kept under the old PATH are ignored.
+Charon's checker no longer blames a worker for its own machine (13 Dec). Its gate runs had no `~/.cargo/bin` on their PATH, so every Rust check "could not start" and the hand-in was sent back as if its check had timed out. The gate now runs with cargo on its PATH; a check that cannot start is never held against the change: the hand-in waits, nothing is kept, and the fleet is told once a day that the checker is broken. Answers kept under the old PATH are ignored. Cargo's folder now comes last on that PATH, after Charon's own `ferry` (an old `ferry` in `~/.cargo/bin` without `gate` had shadowed it), and a checker that gives no answer of its own, by exiting with an error or printing what Charon cannot read, is treated the same way: the hand-in waits and is never sent back for it.
 
 Python projects get a default gate (13 Dec): a repo with `pyproject.toml`, `setup.py` or `pytest.ini` runs `pytest -q`, held against a change only when it did not already fail before it, like the other default checks. Charon now finds a worker's signed hand-in patch where it actually syncs (the channel's or the project's `handins/`), not only in the old `work/` layout, so a hand-in that already carries its gate result is reviewed on its diff instead of being sent back for having none.
 

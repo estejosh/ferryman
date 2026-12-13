@@ -460,7 +460,7 @@ GATE_PER_WAKE = 1
 GATE_CHECK_SECS = 900          # one check
 GATE_TIMEOUT = 2400            # the whole run; past it the run is killed and its scratch removed
 GATE_MIN_FREE = 20 * 2**30     # bytes free on the scratch disk before a build is started
-GATE_CACHE = 2                 # raised when a kept answer can no longer be trusted (13 Dec: cargo was not on PATH)
+GATE_CACHE = 3                 # raised when kept answers can no longer be trusted (13 Dec: PATH twice)
 
 
 def gate_run(ch, tid, left):
@@ -482,29 +482,34 @@ def gate_run(ch, tid, left):
     run_dir = GATE_SCRATCH / "run"
     shutil.rmtree(run_dir, ignore_errors=True)
     (run_dir / "tmp").mkdir(parents=True)
+    # Cargo last on PATH (13 Dec): ~/.cargo/bin holds an old `ferry` that must never shadow Charon's own.
     env = {**ENV, "CARGO_TARGET_DIR": str(run_dir / "target"), "TMPDIR": str(run_dir / "tmp"),
-           "PATH": f"{Path.home() / '.cargo' / 'bin'}:{Path.home() / '.local' / 'bin'}:{ENV.get('PATH', '')}"}
+           "PATH": f"{ENV.get('PATH', '')}:{Path.home() / '.local' / 'bin'}:{Path.home() / '.cargo' / 'bin'}"}
+    broken = ""                   # set when the checker itself failed: never held against the hand-in
     try:
         p = subprocess.run(["ferry", "channel", "gate", tid, "--workspace", str(repo), "--scratch", str(run_dir),
                             "--limit-secs", str(GATE_CHECK_SECS), "--diff-cap", str(DIFF_CAP)],
                            cwd=REPO, env=env, capture_output=True, text=True, timeout=GATE_TIMEOUT, check=False)
-        found = json.loads(p.stdout or "{}") or {"ran": False, "why": (p.stderr or "no answer").strip()[-200:]}
+        found = json.loads(p.stdout or "null")
+        if p.returncode != 0 or not isinstance(found, dict) or "ran" not in found:
+            broken = "the checker gave no answer: " + " ".join((p.stderr or "").split())[:160]
     except subprocess.TimeoutExpired:
         found = {"ran": False, "why": f"the gate did not finish in {GATE_TIMEOUT // 60} minutes"}
     except ValueError:
-        found = {"ran": False, "why": "the gate's answer could not be read"}
+        broken = "the checker's answer could not be read"
     except OSError as e:
-        found = {"ran": False, "why": f"the gate could not be started: {e.strerror or e}"}
+        broken = f"the checker could not be started: {e.strerror or e}"
     finally:
         shutil.rmtree(run_dir, ignore_errors=True)
         subprocess.run(["git", "-C", str(repo), "worktree", "prune"], capture_output=True, check=False)
-    if found.get("why") == "another gate run is in progress":
+    if not broken and found.get("why") == "another gate run is in progress":
         return None
-    # A check that could not even start is this machine's fault, not the worker's: nothing is sent
-    # back or kept, the hand-in waits, and the fleet hears once a day that the checker is broken.
-    stuck = [c.get("command") for c in found.get("checks") or [] if str(c.get("error") or "").startswith("could not start")]
-    if stuck or str(found.get("why") or "").startswith("the gate could not be started"):
-        what = f"`{stuck[0]}` could not start" if stuck else str(found.get("why"))
+    # The checker failing, or a check that could not even start, is this machine's fault, not the
+    # worker's: nothing is sent back or kept, the hand-in waits, and the fleet hears it once a day.
+    stuck = [] if broken else [c.get("command") for c in found.get("checks") or []
+                               if str(c.get("error") or "").startswith("could not start")]
+    if broken or stuck:
+        what = broken or f"`{stuck[0]}` could not start"
         log(f"gate: {ch}/{tid} waits: {what} here")
         once(f"gate-broken-{now():%Y-%m-%d}", level="act", state="failed", subject="gate",
              text=f"Charon's checker on grouchly is broken: {what}. Old code hand-ins wait until it is fixed.")
