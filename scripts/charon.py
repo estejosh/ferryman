@@ -279,21 +279,121 @@ def bridge():
         log("installed ferry has head tap: private bridge binary removed")
 
 
+# ---------------------------------------------------------------- leading the unled (Josh, 13 Dec)
+#
+# 27 projects had work and nobody leading them, ever. A live worker takes the lead only when it is the
+# successor (lead::successor): the named head, or an Orchestrator; grouchly's worker is a Member in
+# all of them, so nobody could. Charon is live in every project and holds its own key in each, so it
+# leads every project with open work and no live lead, unless that project's named head is live (then
+# the head takes it, on its own pass); and it hands the lead back when the named head comes back.
+PRESENCE_LIVE_SECS = 3600      # receipts::PRESENCE_ABSENT_AFTER_SECS
+
+
+def channel_work(ch):
+    """(open work, hand-ins waiting for review) in one channel, read from its task folders."""
+    td = COMMS / ch / "tasks"
+    open_work, waiting_review = False, 0
+    for tid in os.listdir(td) if td.is_dir() else []:
+        try:
+            names = os.listdir(td / tid)
+        except OSError:
+            continue
+        if any(n.startswith(GONE) for n in names):
+            continue
+        reviewed = any(n.startswith("review") for n in names) and not resubmitted(names)
+        if not reviewed:
+            open_work = True
+            if any(n.startswith("result") for n in names):
+                waiting_review += 1
+    return open_work, waiting_review
+
+
+def live_agent(ch, agent, t):
+    """Whether `agent` was seen in this channel within the hour and is not paused (ferry's rule)."""
+    try:
+        text = (COMMS / ch / "presence" / f"{agent}.json").read_text(encoding="utf-8-sig")
+        paused = json.loads(text).get("paused")
+    except (OSError, ValueError):
+        return False
+    seen = _when(text, "seen_at")
+    return bool(seen) and not paused and (t - seen).total_seconds() < PRESENCE_LIVE_SECS
+
+
+def named_head(ch):
+    heads = sorted((COMMS / ch / "head").glob("*.json")) if (COMMS / ch / "head").is_dir() else []
+    for f in heads:
+        try:
+            return json.loads(f.read_text(encoding="utf-8-sig")).get("agent") or f.stem
+        except (OSError, ValueError):
+            continue
+    return None
+
+
+def holder(ch):
+    """The newest holder of the project's lead, or None."""
+    best, who = None, None
+    folder = COMMS / ch / "marvin"
+    for f in folder.glob("holding.*.json") if folder.is_dir() else []:
+        try:
+            h = json.loads(f.read_text())
+            touched = dt.datetime.fromisoformat(h["touched_at"])
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+        if best is None or touched > best:
+            best, who = touched, h.get("agent")
+    return who
+
+
+def lead_plan(t=None):
+    """(projects Charon leads now, projects it hands back to their named head)."""
+    t = t or now()
+    lead, back = set(LEADS), set()
+    for ch in sorted(os.listdir(COMMS)) if COMMS.is_dir() else []:
+        if not ch.endswith("-ferryman") or not (COMMS / ch / "tasks").is_dir():
+            continue
+        proj = short_ch(ch)
+        if proj in LEADS:
+            continue
+        head = named_head(ch)
+        head_live = bool(head) and head != "charon" and live_agent(ch, head, t)
+        if holder(ch) == "charon":
+            (back if head_live else lead).add(proj)
+            continue
+        quiet = lead_quiet_min(ch, t)
+        if not head_live and (quiet is None or int(quiet) >= LEAD_QUIET_MIN) and channel_work(ch)[0]:
+            lead.add(proj)
+    return sorted(lead), sorted(back)
+
+
 def heartbeat():
     """Charon's liveness: hold Marvin as 'charon' and touch it every wake, so ferry_primary
     shows Charon alive for the projects it leads. Best effort: a missed touch is fixed on the
     next wake. A refusal is logged, never swallowed silently, and written to for-ash.md: being
     'not head yet' must not look like being alive."""
     refused = []
-    for proj in LEADS:
+    try:
+        leads, back = lead_plan()
+    except Exception as e:                     # the standing leads still get their heartbeat
+        log(f"lead plan failed: {e}")
+        leads, back = list(LEADS), []
+    for proj in back:                          # its named head is live again: the lead is the head's
+        ws = ROOT / "repos" / proj
+        p = subprocess.run(["ferry", "marvin", "release", "--agent", "charon",
+                            "--note", "the named head is live again; it leads", "--workspace", str(ws)],
+                           cwd=ws if ws.is_dir() else REPO, env=ENV, capture_output=True, text=True, timeout=60)
+        log(f"lead: {proj} handed back to its named head" if p.returncode == 0
+            else f"lead: {proj} not handed back: {(p.stdout + p.stderr).strip()[-200:]}")
+    for proj in leads:
         ws = ROOT / "repos" / proj
         if not ws.is_dir():
-            refused.append(f"{proj}: no workspace at {ws}")
+            if proj in LEADS:
+                refused.append(f"{proj}: no workspace at {ws}")
             continue
         try:
             p = subprocess.run(
                 ["ferry", "marvin", "take", "--agent", "charon",
-                 "--note", "Charon heartbeat (always-on head)",
+                 "--note", "Charon heartbeat (always-on head)" if proj in LEADS
+                 else "Charon leads: work here and no live lead",
                  "--workspace", str(ws)],
                 cwd=ws, env=ENV, capture_output=True, text=True, timeout=60)
             if p.returncode != 0:
@@ -811,7 +911,25 @@ def act(v, d, josh):
         if ok:
             return f"{tid}: {'code ' if code else ''}sent back ({note})"
         return ask_josh(ch, tid, f"send-back not filed: {note}")
-    return ask_josh(ch, tid, note or "no decision")
+    return settle(ch, tid, d, note or "no decision")
+
+
+def settle(ch, tid, d, note):
+    """An item Charon's model could not decide. Josh gets only what is his (josh_only: money, public
+    posts, releases, hardware or root, legal or client, merging). Anything else a lead settles (Josh,
+    13 Dec: questions a lead could answer stop reaching him): a request goes to the agent that does
+    that work, and a hand-in goes back to its worker to say plainly what was done."""
+    text = order_text(ch, tid) or d.get("order") or ""
+    if josh_only(f"{text} {note}"):
+        return ask_josh(ch, tid, note)
+    if d.get("kind") in REQUESTS:
+        return route(ch, tid, home(f"{text} {note}"), text or note,
+                     f"Settled by Ferryman: not a decision only Josh makes. {note}")
+    ok, o = ferry("channel", "review", tid, "--notes",
+                  f"Charon: Ferryman could not tell from this hand-in whether the order is done ({scrub(note)[:300]}). "
+                  "Say plainly in the result what was done and how it was checked, then hand it in again.", ch=ch)
+    return (f"{tid}: sent back to be made clear ({note[:80]})" if ok
+            else ask_josh(ch, tid, f"send-back not filed: {note}"))
 
 
 
@@ -1221,7 +1339,9 @@ def stuck_routed():
 ASK_MIN = 10                                                  # an agent's ask waits this long for Josh, then the lead decides it
 # Words that keep an ask with Josh (tier 2 and 3, SYSTEMDIRECTIVES v26), on top of TIER_WORDS.
 JOSH_WORDS = TIER_WORDS + ("release", "public", "publish", "post to", "password", "account", "paid", "purchase",
-                           "pay ", "price", "client", "contract", "root", "ssh", "rules.md", "wipe", "erase")
+                           "pay ", "price", "client", "contract", "root", "ssh", "rules.md", "wipe", "erase",
+                           # Josh, 13 Dec: merging, and hardware, stay his too.
+                           "merge", "hardware", "firmware", "radio", "lora", "nebra")
 
 
 def josh_only(text):
@@ -1672,22 +1792,11 @@ def health(t=None):
     t = t or now()
     over, open_work = {}, set()
     for ch in sorted(os.listdir(COMMS)) if COMMS.is_dir() else []:
-        td = COMMS / ch / "tasks"
-        if not td.is_dir():
+        if not (COMMS / ch / "tasks").is_dir():
             continue
-        waiting_review = 0
-        for tid in os.listdir(td):
-            try:
-                names = os.listdir(td / tid)
-            except OSError:
-                continue
-            if any(n.startswith(GONE) for n in names):
-                continue
-            reviewed = any(n.startswith("review") for n in names) and not resubmitted(names)
-            if not reviewed:
-                open_work.add(ch)
-            if any(n.startswith("result") for n in names) and not reviewed:
-                waiting_review += 1
+        has_work, waiting_review = channel_work(ch)
+        if has_work:
+            open_work.add(ch)
         if waiting_review >= review_cap(ch):         # the worker holds new work at the limit itself
             over[short_ch(ch)] = (waiting_review, review_cap(ch))
     leaderless = sorted(short_ch(ch) for ch in open_work

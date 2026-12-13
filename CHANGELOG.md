@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+Every project with work has a lead (13 Dec). 27 projects had never had one: a live worker takes an unled project only as its successor (the named head, or an Orchestrator), and grouchly's worker is a Member in all of them. Charon, live in every project and holding its own key there, now leads each project that has open work and no live lead, unless that project's named head is live, and hands the lead back when the named head returns. Questions a lead could settle stop reaching Josh: when Charon cannot decide an item that is not his (money, public posts, releases, hardware or root, legal or client, merging), a request goes to the agent that does it and a hand-in goes back to its worker to say plainly what was done. Merging and hardware words now keep an item with Josh.
+
 How much diff Charon reads in one call follows its per-wake limit (13 Dec): up to 120,000 characters while that limit is $1.50 or more, 40,000 below it, so a call at the normal $0.50 fits its budget and ends with verdicts instead of hitting the budget stop. It switches by itself when raised limits end.
 
 Charon sends its prompt to Claude on standard input (13 Dec). With code diffs in it, the prompt had grown past Linux's 128 KB limit for one command-line argument, so every paid wake died before the call; and a call that never started was still booked at the whole per-wake budget. A call that cannot start now books nothing; one that starts and then fails still counts in full.

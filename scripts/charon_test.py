@@ -129,11 +129,20 @@ for tid, (text, note) in HONE.items():
                      {"kind": "ask", "order": text, "code": False}, [])
     assert "left" not in out and (routed(out) or "one tap" in out), out
 
-# A hand-in Charon cannot decide goes to Josh as one tap and a notice, is kept in left.json, is re-raised
-# once it is 30 minutes old, and leaves the list when the item is handed in or closed.
-request("rv1", "docs: fix a link")
-out =charon.act({"id": "rv1", "project": CH, "verdict": "leave", "note": "unsure"},
+# 13 Dec (Josh): a hand-in Charon cannot decide reaches Josh only when it is his (merging, releases,
+# money, hardware or root, legal or client); anything else goes back to its worker to be made clear.
+request("rv0", "docs: fix a link")
+calls.clear()
+out = charon.act({"id": "rv0", "project": CH, "verdict": "leave", "note": "unsure"},
                  {"kind": "review", "order": "docs: fix a link", "code": False}, [])
+rv = next(c for c in calls if c[:2] == ("channel", "review"))
+assert "sent back to be made clear" in out and f"{CH}/rv0" not in charon.left_items(), out
+assert "--accept" not in rv and "Say plainly" in rv[rv.index("--notes") + 1], rv
+# One that is his goes to him as one tap and a notice, is kept in left.json, is re-raised once it is
+# 30 minutes old, and leaves the list when the item is handed in or closed.
+request("rv1", "merge the reviewed docs branch")
+out =charon.act({"id": "rv1", "project": CH, "verdict": "leave", "note": "unsure"},
+                 {"kind": "review", "order": "merge the reviewed docs branch", "code": False}, [])
 assert "put to Josh" in out and f"{CH}/rv1" in charon.left_items(), out
 left = charon.left_items()
 left[f"{CH}/rv1"]["at"] = (charon.now() - charon.dt.timedelta(minutes=31)).isoformat()
@@ -963,5 +972,46 @@ assert real_judge([("ask", "p-ferryman", "a1", "", 0)], 5.0, lim_, 0, 0)["cost_u
 assert charon.spent(charon.ledger())[0] == 5.0, "only the call that started is on the meter"
 charon.subprocess.run = saved_run
 ptmp.cleanup()
+
+
+# 13 Dec (Josh): projects with work and no live lead get one. Charon leads them unless the named head is
+# live, and hands the lead back when it comes back.
+ltmp = tempfile.TemporaryDirectory()
+charon.COMMS, charon.ROOT = Path(ltmp.name) / "comms", Path(ltmp.name)
+T0 = charon.now()
+def proj(name, work=True, head=None, head_seen=None, holder=None):
+    ch = charon.COMMS / f"{name}-ferryman"
+    (ch / "tasks" / "o1").mkdir(parents=True)
+    (ch / "tasks" / "o1" / "order.json").write_text("{}")
+    if not work:
+        (ch / "tasks" / "o1" / "review.001.json").write_text("{}")
+    if head:
+        (ch / "head").mkdir(); (ch / "head" / f"{head}.json").write_text(json.dumps({"agent": head}))
+        if head_seen is not None:
+            (ch / "presence").mkdir()
+            (ch / "presence" / f"{head}.json").write_text(json.dumps(
+                {"agent": head, "paused": False, "seen_at": (T0 - charon.dt.timedelta(minutes=head_seen)).isoformat()}))
+    if holder:
+        (ch / "marvin").mkdir()
+        (ch / "marvin" / f"holding.{holder}.json").write_text(json.dumps({"agent": holder, "touched_at": T0.isoformat()}))
+    (charon.ROOT / "repos" / name).mkdir(parents=True)
+proj("nolead"); proj("headlive", head="ichabod-beastly-swarm", head_seen=5)
+proj("headgone", head="ichabod-beastly-swarm", head_seen=600); proj("idle", work=False)
+proj("mine", holder="charon"); proj("back", head="beastly", head_seen=1, holder="charon")
+proj("ledbyother", holder="crane")
+lead, back = charon.lead_plan(T0)
+assert {"nolead", "headgone", "mine"} <= set(lead), lead
+assert not {"headlive", "idle", "back", "ledbyother"} & set(lead), "a live head, no work, or a live lead"
+assert back == ["back"], back
+ran = []
+saved_run = charon.subprocess.run
+charon.subprocess.run = lambda cmd, **k: ran.append(cmd) or type("P", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+charon.heartbeat()
+took = {Path(c[c.index("--workspace") + 1]).name for c in ran if c[1:3] == ["marvin", "take"]}
+gave = {Path(c[c.index("--workspace") + 1]).name for c in ran if c[1:3] == ["marvin", "release"]}
+assert {"nolead", "headgone", "mine"} <= took and gave == {"back"}, (took, gave)
+assert all(c[c.index("--agent") + 1] == "charon" for c in ran), "always as charon, never as anyone else"
+charon.subprocess.run = saved_run
+ltmp.cleanup()
 
 print("charon_test: ok")
