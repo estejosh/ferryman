@@ -48,6 +48,10 @@ pub struct AskList {
     /// first. Older apps ignore it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub chat: Vec<ChatLine>,
+    /// The master-signed relay key list, so a browser (which the relay never tells) learns
+    /// which home keys to seal its messages to, and can check the master's signature.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_list: Option<KeyList>,
 }
 
 /// What the phone seals to the home machines: one signed answer.
@@ -191,6 +195,7 @@ pub fn ask_list(machine: &str, routes: &[ProjectRoute]) -> AskList {
         made_at: Utc::now(),
         asks,
         chat: Vec::new(),
+        key_list: None,
     }
 }
 
@@ -283,6 +288,7 @@ pub async fn sync_once(home: &Home, base: &str) -> Result<Report> {
         report.asks = asks.asks.len();
         let (chat, waiting) = conversation(home);
         asks.chat = chat;
+        asks.key_list = Some(home.list.clone());
         report.chat_waiting = waiting;
         let sealed = relay::seal(&serde_json::to_vec(&asks)?, &phones)?;
         let (status, _) = client
@@ -414,11 +420,12 @@ pub const CHAT_SENDERS: &[&str] = &["phone-josh-poll", "phone-josh-web"];
 /// Lines sealed to the phone.
 pub const CHAT_LINES: usize = 100;
 pub const MAX_CHAT_TEXT: usize = 8000;
-/// A voice note: at most this many bytes and seconds (one sealed blob stays under 1 MB).
-pub const MAX_VOICE_BYTES: usize = 700 * 1024;
+/// A voice note: at most this many bytes and seconds. Sealing hex-encodes the base64, so a
+/// sealed note is about 2.7 times its audio, and the relay takes 1 MB a blob.
+pub const MAX_VOICE_BYTES: usize = 360 * 1024;
 pub const MAX_VOICE_SECS: u32 = 300;
-/// Base64 audio in one sealed list at most; older lines lose theirs first.
-pub const MAX_LIST_AUDIO: usize = 600 * 1024;
+/// Base64 audio in one sealed list at most (sealed, twice that); older lines lose theirs first.
+pub const MAX_LIST_AUDIO: usize = 300 * 1024;
 /// A message older than this is refused: a captured blob cannot be filed a day later.
 const CHAT_MAX_AGE_SECS: i64 = 24 * 3600;
 /// Sync fast while a chat order this young waits for its answer.
