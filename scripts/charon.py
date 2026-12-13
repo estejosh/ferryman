@@ -431,6 +431,19 @@ SENSITIVE_ADDED = re.compile(r"BEGIN [A-Z ]*PRIVATE KEY|\b(api[_-]?key|secret|to
 
 
 DIFF_WAKE_CAP = 120_000       # characters of diff in one wake's call; the rest waits for the next wake
+DIFF_WAKE_CAP_LOW = 40_000    # ...when the per-wake limit is under DIFF_FULL_AT_USD (Josh, 13 Dec)
+DIFF_FULL_AT_USD = 1.50       # a full-size call costs about $0.85; under this limit it would hit the budget stop
+
+
+def wake_diff_cap(lim):
+    """How much diff one wake's call carries, from the limits in force: full size while the per-wake
+    limit pays for it, 40,000 characters below that, so the call fits the budget and ends with
+    verdicts. Follows the limits by itself when raised limits end."""
+    try:
+        full = float(lim.get("per_wake_usd", CHARTER["per_wake_usd"])) >= DIFF_FULL_AT_USD
+    except (TypeError, ValueError):
+        full = False
+    return DIFF_WAKE_CAP if full else DIFF_WAKE_CAP_LOW
 
 
 def wake_items(lim):
@@ -2056,7 +2069,7 @@ def judge(items, budget, lim, day, month, reason="manual", model="sonnet", gener
     for d in dossiers:
         if d["code"] and d["kind"] == "review":
             how, why, area = code_path(d["project"], d["id"], left)
-            if how == "model" and diffs + len(why) > DIFF_WAKE_CAP:
+            if how == "model" and diffs + len(why) > wake_diff_cap(lim):
                 how = "later"                                 # this wake's call is full: next wake
             d["review"] = how
             if how == "model":
