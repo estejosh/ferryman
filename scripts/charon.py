@@ -1267,6 +1267,57 @@ def decide_asks():
     return lines
 
 
+TALK_MIN = 30          # a person's chat asking an agent by message gets a real reply in this long, or Charon takes it
+TALK_DAYS = 1          # how far back messages are read
+
+
+def talk_requests():
+    """Josh, 13 Dec: "Mint is asking you for mega S4 access, for days". A claude.ai thread (Mint, the
+    Shelf Stable chat) asked Crane by talk message on 11 Dec; the only reply was the automatic lookup
+    ("'megas4' is not in the map"), and Charon never read messages. Now a message from one of Josh's
+    chats that has had no reply but an automatic answer for TALK_MIN minutes becomes an `ask:` request
+    to Charon, so it is answered, routed or put to Josh like any other request."""
+    t, lines = now().timestamp(), []
+    for ch in sorted(os.listdir(COMMS)):
+        md = COMMS / ch / "messages"
+        if not md.is_dir():
+            continue
+        msgs = []
+        for root, _, files in os.walk(md):
+            for f in files:
+                p = Path(root) / f
+                if f.endswith(".json") and t - p.stat().st_mtime < TALK_DAYS * 86400:
+                    try:
+                        msgs.append(json.loads(p.read_text(encoding="utf-8-sig")))
+                    except Exception:
+                        pass
+        for m in msgs:
+            sender, to, ref = m.get("sender"), m.get("recipient"), m.get("payload_reference") or ""
+            if sender not in PERSON_CHATS or to in PERSON_CHATS or "answer" in ref:
+                continue
+            at = dt.datetime.fromisoformat(m["created_at"][:26].rstrip("Z") + "+00:00").timestamp()
+            if t - at < TALK_MIN * 60:
+                continue
+            # A reply is plain text back to the asker after it; an automatic answer is not one.
+            if any(r.get("sender") == to and r.get("recipient") == sender and "answer" not in (r.get("payload_reference") or "")
+                   and r.get("created_at", "") > m["created_at"] for r in msgs):
+                continue
+            tid = f"talk-{m['id'][:8]}"
+            if (COMMS / ch / "tasks" / tid).exists():
+                continue
+            pl = m.get("payload") or {}
+            text = " ".join(str(pl.get("text") or pl.get("q") or "").split())
+            f = scratch(f"{tid}.md", f"ask: {sender} asked {to} by message and had no answer in {TALK_MIN} min: "
+                                     f"{text[:300]}\n\n{text}\n\nAnswer {sender} with ferry talk, or route it.\n")
+            try:
+                ok, out = ferry("channel", "order", "--id", tid, "--to", "charon", "--task-file", str(f),
+                                "--agent", "charon", "--priority", "high", ch=ch)
+            finally:
+                f.unlink(missing_ok=True)
+            lines.append(f"{tid}: {sender}'s message to {to} had no answer; now a request" if ok else f"{tid}: {out[-120:]}")
+    return lines
+
+
 def unanswered(minutes=DEADLINE_MIN * 3):
     """The watchdog's number: per project, requests open past `minutes` with no end, and routed
     orders nobody holds past ROUTED_MIN. Shown by `charon.py status` and the /status page."""
@@ -1773,7 +1824,7 @@ def deadlines():
     if (HOME / "stop").exists():
         return {"ran": False, "why": "stopped"}
     with exclusive():
-        lines = access_pass() + check_taps() + reraise() + stuck_routed() + decide_asks() + daily_health()
+        lines = access_pass() + check_taps() + reraise() + stuck_routed() + decide_asks() + talk_requests() + daily_health()
         steps_path = STATE / "deadlines.json"
         try:
             steps = json.loads(steps_path.read_text())

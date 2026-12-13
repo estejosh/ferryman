@@ -352,6 +352,29 @@ rv = next(c for c in calls if c[:2] == ("channel", "review"))
 assert "ssh ferryvps-hone" in rv[rv.index("--notes") + 1], "a send-back on ferryvps carries the way in"
 charon.ferry = fake_ferry
 
+# A person's chat that asks an agent by message and gets only an automatic answer becomes a request.
+MD = charon.COMMS / CH / "messages" / "ferryman"
+MD.mkdir(parents=True, exist_ok=True)
+old = (charon.now() - charon.dt.timedelta(hours=2)).isoformat().replace("+00:00", "Z")
+later = (charon.now() - charon.dt.timedelta(hours=1)).isoformat().replace("+00:00", "Z")
+fresh = charon.now().isoformat().replace("+00:00", "Z")
+def msg(i, frm, to, at, ref="text/plain", **pl):
+    (MD / f"{i}.json").write_text(json.dumps({"id": i, "sender": frm, "recipient": to, "created_at": at,
+                                              "payload_reference": ref, "payload": pl}))
+msg("aaaaaaaa-1", "claude-ai-josh", "ichabod-grouchly-swarm", old, text="Back up the art to MEGA S4")
+msg("aaaaaaaa-2", "ichabod-grouchly-swarm", "claude-ai-josh", later, ref="application/vnd.ferryman.answer+json", text="not in the map")
+msg("bbbbbbbb-1", "claude-ai-josh", "ichabod-grouchly-swarm", old, text="answered one")
+msg("bbbbbbbb-2", "ichabod-grouchly-swarm", "claude-ai-josh", later, text="done, here it is")
+msg("cccccccc-1", "claude-ai-josh", "ichabod-grouchly-swarm", fresh, text="too new")
+msg("dddddddd-1", "ichabod-beastly-swarm", "ichabod-grouchly-swarm", old, text="agents talking")
+calls.clear()
+out = charon.talk_requests()
+made = [c[c.index("--id") + 1] for c in calls if c[:2] == ("channel", "order")]
+assert made == ["talk-aaaaaaaa"], (made, out)
+assert ("--to", "charon") == tuple(calls[0][calls[0].index("--to"):calls[0].index("--to") + 2])
+calls.clear(); charon.talk_requests()
+assert not [c for c in calls if c[:2] == ("channel", "order")], "once per message"
+
 tmp.cleanup()
 # 12 Dec: a request is routed at most twice, the second time to the other agent; a third route is one
 # question for Josh. Tier 2 or 3 work is never routed to an agent before he approves it.
