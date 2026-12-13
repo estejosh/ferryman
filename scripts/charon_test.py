@@ -12,6 +12,7 @@ os.environ["FERRY_ROOT"] = tmp.name
 os.environ["HOME"] = tmp.name
 sys.path.insert(0, str(Path(__file__).parent))
 import charon  # noqa: E402
+REAL_DECIDE = charon.decide
 
 charon.STATE = Path(tmp.name) / "state"
 charon.LEDGER = charon.STATE / "ledger.jsonl"
@@ -899,5 +900,58 @@ for _ in range(60):
 assert started == ["signal"], ("three datagrams, one run", started)
 os.environ.pop("FERRYMAN_STATE_DIR", None); os.environ.pop("XDG_STATE_HOME", None)
 stmp.cleanup()
+
+
+# 13 Dec: with code diffs in it the prompt passed Linux's 128 KB limit for one argument, and every paid
+# wake died before the call yet booked the whole budget. The prompt now goes in on standard input; a
+# call that never starts books $0, one that starts and fails still counts in full.
+ptmp = tempfile.TemporaryDirectory()
+charon.COMMS, charon.STATE = Path(ptmp.name) / "comms", Path(ptmp.name) / "state"
+charon.STATE.mkdir(parents=True)
+charon.LEDGER, charon.NOTES = charon.STATE / "ledger.jsonl", charon.STATE / "notes.json"
+charon.mark_spent = lambda *a: None
+seen_cmd = {}
+def claude_run(cmd, **k):
+    if cmd[:4] == ["ferry", "channel", "secret", "get"]:
+        return type("P", (), {"returncode": 0, "stdout": "tok", "stderr": ""})()
+    if cmd[0] == "claude":
+        seen_cmd.update(cmd=cmd, input=k.get("input"))
+        if CLAUDE == "e2big":
+            raise OSError(7, "Argument list too long")
+        if CLAUDE == "timeout":
+            raise charon.subprocess.TimeoutExpired(cmd, 600)
+        return type("P", (), {"returncode": 0, "stderr": "", "stdout": json.dumps(
+            {"total_cost_usd": 0.07, "result": json.dumps([{"id": "x", "project": "p", "verdict": "accept", "note": "ok"}])})})()
+    return type("P", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+saved_run = charon.subprocess.run
+charon.subprocess.run = claude_run
+big = {"id": "x", "project": "p", "kind": "review", "order": "o", "code": True, "diff": "+" + "z" * 200_000}
+CLAUDE = "ok"
+cost, verdicts, err = REAL_DECIDE([big], 5.0)
+assert seen_cmd["input"] and "z" * 1000 in seen_cmd["input"], "the prompt goes in on standard input"
+assert all(len(a) < 100_000 for a in seen_cmd["cmd"]), "never as an argument"
+assert (cost, len(verdicts), err) == (0.07, 1, ""), (cost, verdicts, err)
+CLAUDE = "e2big"
+cost, verdicts, err = REAL_DECIDE([big], 5.0)
+assert cost == 0.0 and verdicts == [] and "could not be started" in err, (cost, err)
+CLAUDE = "timeout"
+try:
+    REAL_DECIDE([big], 5.0)
+    raise AssertionError("a call that started and then failed is not swallowed")
+except charon.subprocess.TimeoutExpired:
+    pass
+# Through judge(): a wake whose call never started books $0, one whose call started and failed books it all.
+(charon.COMMS / "p-ferryman" / "tasks" / "a1").mkdir(parents=True)
+(charon.COMMS / "p-ferryman" / "tasks" / "a1" / "order.json").write_text(
+    json.dumps({"id": "a1", "created_at": "2026-12-13T00:00:00Z", "payload": {"task": "ask: [p] what is it"}}))
+charon.decide = REAL_DECIDE
+lim_ = {"per_day_usd": 150, "per_month_usd": 500, "warn_at": 0.8}
+CLAUDE = "e2big"
+assert real_judge([("ask", "p-ferryman", "a1", "", 0)], 5.0, lim_, 0, 0)["cost_usd"] == 0.0
+CLAUDE = "timeout"
+assert real_judge([("ask", "p-ferryman", "a1", "", 0)], 5.0, lim_, 0, 0)["cost_usd"] == 5.0
+assert charon.spent(charon.ledger())[0] == 5.0, "only the call that started is on the meter"
+charon.subprocess.run = saved_run
+ptmp.cleanup()
 
 print("charon_test: ok")

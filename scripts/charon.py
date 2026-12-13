@@ -720,13 +720,19 @@ def decide(dossiers, budget, model="sonnet", general=False):
               + "\n\n" if past else "") + \
              "Agents you may route to:\n" + json.dumps(roster(), indent=1) + "\n\n" + \
              "Items:\n" + json.dumps(dossiers, ensure_ascii=False, indent=1)
+    # The prompt goes in on standard input, never as an argument: with code diffs in it, one argument
+    # passed Linux's 128 KB limit and every paid wake died before the call (13 Dec).
     try:
         p = subprocess.run(
-            ["claude", "-p", prompt, "--system-prompt", system_prompt() + (GENERAL if general else ""), "--tools", "",
+            ["claude", "-p", "--system-prompt", system_prompt() + (GENERAL if general else ""), "--tools", "",
              "--setting-sources", "", "--no-session-persistence",
              "--output-format", "json", "--model", model,
              "--max-turns", "2", "--max-budget-usd", f"{budget:.2f}"],
-            cwd=run_dir, env=env, capture_output=True, text=True, timeout=600, stdin=subprocess.DEVNULL)
+            input=prompt, cwd=run_dir, env=env, capture_output=True, text=True, timeout=600)
+    except OSError as e:
+        # The call never started, so nothing was spent: it books $0. One that started and then failed
+        # (a timeout, a crash) still counts in full, in judge().
+        return 0.0, [], f"claude could not be started: {e.strerror or e}"
     finally:
         token = env["CLAUDE_CODE_OAUTH_TOKEN"] = ""
     out = json.loads(p.stdout or "{}")
