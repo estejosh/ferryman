@@ -1121,4 +1121,38 @@ assert not (charon.COMMS / L1 / "tasks" / "gone1" / "interrupt.charon.json").exi
 charon.ferry = fake_ferry
 htmp.cleanup()
 
+
+# 13 Dec: never queue work behind a worker that is not running (104 orders waited on Beastly's worker,
+# unseen for 35 hours). An agent unseen for GONE_AFTER_H loses the order to the other, when that one is live.
+gtmp = tempfile.TemporaryDirectory()
+charon.COMMS = Path(gtmp.name) / "comms"
+(charon.COMMS / "ferryman-ferryman" / "presence").mkdir(parents=True)
+def seen_as(ident, hours):
+    (charon.COMMS / "ferryman-ferryman" / "presence" / f"{ident}.json").write_text(json.dumps(
+        {"agent": ident, "paused": False, "seen_at": (charon.now() - charon.dt.timedelta(hours=hours)).isoformat()}))
+seen_as("ichabod-beastly-swarm", 35); seen_as("ichabod-grouchly-swarm", 0.1)
+assert charon.gone("Ichabod") and not charon.gone("Crane")
+GT = charon.COMMS / CH / "tasks"
+def greq(tid):
+    (GT / tid).mkdir(parents=True)
+    (GT / tid / "order.json").write_text(json.dumps({"id": tid, "created_at": "2026-12-13T13:00:00Z", "payload": {"task": "ask: [hone] build the board summary"}}))
+    return tid
+saved_tasks, TASKS = TASKS, GT
+calls.clear()
+out = charon.route(CH, greq("g1"), "Ichabod", "ask: [hone] build the board summary", "Windows build")
+order = next(c for c in calls if c[:2] == ("channel", "order"))
+assert order[order.index("--to") + 1] == "ichabod-grouchly-swarm" and "routed to Crane" in out, (order, out)
+seen_as("ichabod-beastly-swarm", 0.1)
+calls.clear()
+out = charon.route(CH, greq("g2"), "Ichabod", "ask: [hone] build the board summary", "Windows build")
+order = next(c for c in calls if c[:2] == ("channel", "order"))
+assert order[order.index("--to") + 1] == "ichabod-beastly-swarm", "both live: the choice stands"
+seen_as("ichabod-beastly-swarm", 35); seen_as("ichabod-grouchly-swarm", 35)
+calls.clear()
+out = charon.route(CH, greq("g3"), "Ichabod", "ask: [hone] build the board summary", "Windows build")
+order = next(c for c in calls if c[:2] == ("channel", "order"))
+assert order[order.index("--to") + 1] == "ichabod-beastly-swarm", "both gone: nothing better to do"
+TASKS = saved_tasks
+gtmp.cleanup()
+
 print("charon_test: ok")
