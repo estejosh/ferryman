@@ -22,17 +22,18 @@ object Api {
             headers.forEach { (k, v) -> setRequestProperty(k, v) }
         }
 
-    private fun call(url: String, body: JSONObject?, headers: Map<String, String>): JSONObject =
+    private fun call(url: String, body: JSONObject?, headers: Map<String, String>, method: String? = null): JSONObject =
         try {
-            callOnce(url, body, headers)
+            callOnce(url, body, headers, method)
         } catch (e: java.net.UnknownHostException) {
             // Tailscale's name lookup on the phone drops for a moment now and then: one more try.
             Thread.sleep(1_000)
-            callOnce(url, body, headers)
+            callOnce(url, body, headers, method)
         }
 
-    private fun callOnce(url: String, body: JSONObject?, headers: Map<String, String>): JSONObject {
+    private fun callOnce(url: String, body: JSONObject?, headers: Map<String, String>, method: String? = null): JSONObject {
         val conn = open(url, headers)
+        if (method != null) conn.requestMethod = method
         if (body != null) {
             conn.requestMethod = "POST"
             conn.doOutput = true
@@ -108,6 +109,15 @@ object Api {
             JSONObject().put("signer_key", signerKey).put("poll_key", pollKey).put("encryption_key", encryptionKey),
             session(token),
         ).getJSONObject("key_list")
+
+    /** Admit a browser (phone-josh-web) to the relay key list; the master's signature is the computer's. */
+    fun addBrowser(base: String, token: String, signerKey: String, encryptionKey: String): JSONObject =
+        call("$base/api/phone/web", JSONObject().put("signer_key", signerKey).put("encryption_key", encryptionKey), session(token))
+
+    /** Take the browser off the key list again. */
+    fun removeBrowser(base: String, token: String) {
+        call("$base/api/phone/web", null, session(token), "DELETE")
+    }
 
     /** The leftover-allowance reading; null when the computer has none yet. */
     fun allowance(base: String, token: String): Allowance? = Allowance.parse(call("$base/api/allowance", null, session(token)))

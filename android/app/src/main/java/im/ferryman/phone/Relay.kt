@@ -49,28 +49,50 @@ object Relay {
         return JSONArray(String(body))
     }
 
-    /** Every open ask, from every home machine's list (the newest list wins for an ask). */
-    fun asks(xPrivate: ByteArray): List<Ask> {
+    /** The asks in one decrypted AskList (`chat` is read by [Chat.parseLines]; absent is fine). */
+    fun parseAsks(list: JSONObject): List<Ask> {
+        val arr = list.getJSONArray("asks")
+        return (0 until arr.length()).map { i ->
+            val o = arr.getJSONObject(i)
+            val opts = o.getJSONArray("options")
+            Ask(o.getString("project"), o.getString("id"), o.optString("kind"), o.getString("text"),
+                (0 until opts.length()).map { opts.getString(it) }, o.optString("asked_at"))
+        }
+    }
+
+    /** Every home machine's list, opened once per change (a list is fetched again only when its time moved). */
+    private class Got(val at: Long, val made: String, val asks: List<Ask>, val chat: List<ChatLine>)
+    private val cache = mutableMapOf<String, Got>()
+
+    /** Every open ask (the newest list wins for an ask) and the conversation, from every home machine's list. */
+    fun fetch(xPrivate: ByteArray): Pair<List<Ask>, List<ChatLine>> {
         val slots = slots()
-        val newest = mutableMapOf<String, Pair<String, Ask>>()
+        val got = mutableListOf<Got>()
+        val names = mutableSetOf<String>()
         for (n in 0 until slots.length()) {
-            val name = slots.getJSONObject(n).getString("name")
+            val slot = slots.getJSONObject(n)
+            val name = slot.getString("name")
+            names += name
+            val at = slot.optLong("at")
+            val hit = cache[name]?.takeIf { it.at == at && at != 0L }
+            if (hit != null) { got += hit; continue }
             val (code, blob) = request("GET", "/v1/asks/$name")
             if (code != 200) continue
             val list = try { JSONObject(String(Seal.open(JSONObject(String(blob)), xPrivate))) } catch (e: Exception) { continue }
-            val made = list.optString("made_at")
-            val arr = list.getJSONArray("asks")
-            for (i in 0 until arr.length()) {
-                val o = arr.getJSONObject(i)
-                val opts = o.getJSONArray("options")
-                val ask = Ask(o.getString("project"), o.getString("id"), o.optString("kind"), o.getString("text"),
-                    (0 until opts.length()).map { opts.getString(it) }, o.optString("asked_at"))
-                val key = "${ask.project}/${ask.id}"
-                if ((newest[key]?.first ?: "") <= made) newest[key] = made to ask
-            }
+            val g = try { Got(at, list.optString("made_at"), parseAsks(list), Chat.parseLines(list)) } catch (e: Exception) { continue }
+            cache[name] = g
+            got += g
         }
-        return newest.values.map { it.second }.sortedBy { it.askedAt }
+        cache.keys.retainAll(names)
+        val newest = mutableMapOf<String, Pair<String, Ask>>()
+        for (g in got) for (ask in g.asks) {
+            val key = "${ask.project}/${ask.id}"
+            if ((newest[key]?.first ?: "") <= g.made) newest[key] = g.made to ask
+        }
+        return newest.values.map { it.second }.sortedBy { it.askedAt } to Chat.show(got.map { it.chat }, emptyList())
     }
+
+    fun asks(xPrivate: ByteArray): List<Ask> = fetch(xPrivate).first
 
     /**
      * An answer to an ask, ready for [post]: signed with the answer key (needs a fingerprint
