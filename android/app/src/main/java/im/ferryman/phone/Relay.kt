@@ -74,7 +74,8 @@ object Relay {
             val name = slot.getString("name")
             names += name
             val at = slot.optLong("at")
-            cache[name]?.takeIf { it.at == at && at != 0L }?.let { got += it; continue }
+            val hit = cache[name]?.takeIf { it.at == at && at != 0L }
+            if (hit != null) { got += hit; continue }
             val (code, blob) = request("GET", "/v1/asks/$name")
             if (code != 200) continue
             val list = try { JSONObject(String(Seal.open(JSONObject(String(blob)), xPrivate))) } catch (e: Exception) { continue }
