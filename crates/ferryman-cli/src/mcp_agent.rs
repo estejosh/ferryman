@@ -972,7 +972,10 @@ pub fn caller_tag(text: &str) -> Option<String> {
 }
 
 fn valid_caller(name: &str) -> bool {
-    (1..=32).contains(&name.len()) && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.')
+    (1..=32).contains(&name.len())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.')
 }
 
 /// `text` with the caller's tag in front, unless it already has one.
@@ -3468,15 +3471,21 @@ impl AllProjects {
             all.extend(admin_tools());
         }
         for tool in &mut all {
+            let tagged = matches!(
+                tool["name"].as_str(),
+                Some("ferry_talk" | "ferry_catchup" | "ferry_ask_human" | "ferry_orders")
+            );
             if let Some(props) = tool["inputSchema"]["properties"].as_object_mut() {
                 props.insert(
                     "project".into(),
                     json!({ "type": "string", "description": "which project, from ferry_join" }),
                 );
-                props.insert(
+                if tagged {
+                    props.insert(
                     "caller".into(),
-                    json!({ "type": "string", "description": "your chat's own short name (e.g. mint), when several chats share this seat: tags what you send, shows you only what is for you" }),
+                    json!({ "type": "string", "description": "your chat's name, if chats share a seat" }),
                 );
+                }
             }
         }
         all
