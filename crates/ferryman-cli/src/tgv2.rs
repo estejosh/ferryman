@@ -48,7 +48,7 @@ use std::time::Duration;
 
 /// How long `getUpdates` waits with nothing to say. Short enough that progress edits,
 /// which are made between polls, keep up with the work.
-const LONG_POLL_SECS: u64 = 10;
+const LONG_POLL_SECS: u64 = 5;
 /// Telegram refuses messages over 4096 characters.
 const MESSAGE_CHARS: usize = 3500;
 /// A result is summarised, not pasted: the whole of it is in the channel.
@@ -81,11 +81,26 @@ pub enum Action {
         text: String,
         buttons: Vec<Row>,
     },
+    Reply {
+        chat: i64,
+        message_id: i64,
+        text: String,
+        buttons: Vec<Row>,
+    },
+    Typing {
+        chat: i64,
+    },
     /// Remove a message the bridge posted (an improvement notice, six hours after it was
     /// settled).
-    Delete { chat: i64, message_id: i64 },
+    Delete {
+        chat: i64,
+        message_id: i64,
+    },
     /// Stop a pressed button spinning, with a short toast.
-    Answer { callback_id: String, text: String },
+    Answer {
+        callback_id: String,
+        text: String,
+    },
 }
 
 /// What a sent message is for, so a later reply or edit can find it.
@@ -120,6 +135,7 @@ pub struct Config {
     /// always work.
     pub group: Option<i64>,
     pub default_project: String,
+    pub chat_project: Option<String>,
 }
 
 impl Config {
@@ -149,6 +165,9 @@ impl Config {
             approvers,
             group,
             default_project,
+            chat_project: std::env::var("FERRY_TG_CHAT_PROJECT")
+                .ok()
+                .filter(|s| !s.trim().is_empty()),
         })
     }
 }
@@ -176,6 +195,14 @@ struct Watched {
     shown: String,
     #[serde(default)]
     finished: bool,
+    #[serde(default)]
+    original_message_id: Option<i64>,
+    #[serde(default)]
+    started_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    last_typing: Option<DateTime<Utc>>,
+    #[serde(default)]
+    still_working: bool,
     /// Said "no engine can run this"; say so again when one comes back.
     #[serde(default)]
     no_engine: bool,
@@ -672,8 +699,9 @@ impl Bridge {
             &self.agent,
             text,
         );
+        let concierge = self.config.chat_project.as_deref() == Some(project.as_str());
         let engine = self.engine_up(now);
-        let no_engine = matches!(engine, Some(None));
+        let no_engine = !concierge && matches!(engine, Some(None));
         self.state.watched.push(Watched {
             project: project.clone(),
             order: id.clone(),
@@ -682,8 +710,15 @@ impl Bridge {
             shown: "sent".to_string(),
             finished: false,
             no_engine,
+            original_message_id: concierge.then_some(message_id),
+            started_at: concierge.then_some(now),
+            last_typing: concierge.then_some(now),
+            still_working: false,
         });
         bound(&mut self.state.watched);
+        if concierge {
+            return vec![Action::Typing { chat }];
+        }
         let mut actions = vec![Action::Send {
             chat,
             text: status_text(&self.name(&project, &id), &project, &by, "sent", None),
@@ -1958,8 +1993,10 @@ impl Bridge {
                 kept.push(w);
                 continue;
             };
+            let concierge = w.original_message_id.is_some()
+                && self.config.chat_project.as_deref() == Some(w.project.as_str());
             let stage = stage_of(&route, &task, now);
-            if stage != w.shown {
+            if !concierge && stage != w.shown {
                 w.shown.clone_from(&stage);
                 if let Some(message_id) = w.message_id {
                     let by = delegation::label(
@@ -1998,7 +2035,25 @@ impl Bridge {
                     .push(format!("r:{}:{}:{}", w.project, w.order, result.revision));
                 let mut buttons = Vec::new();
                 if matches!(task.state_at(now), TaskState::AwaitingReview { .. }) {
-                    buttons.push(self.review_buttons(&w.project, &w.order, true));
+                    buttons.push(self.review_buttons(&w.project, &w.order, !concierge));
+                }
+                if concierge {
+                    let parts = split_reply(&result_text(&result.payload));
+                    let count = parts.len();
+                    for (i, text) in parts.into_iter().enumerate() {
+                        actions.push(Action::Reply {
+                            chat: w.chat,
+                            message_id: w.original_message_id.unwrap(),
+                            text,
+                            buttons: if i + 1 == count {
+                                buttons.clone()
+                            } else {
+                                Vec::new()
+                            },
+                        });
+                    }
+                    kept.push(w);
+                    continue;
                 }
                 // A refuted result is never reported as done.
                 let found = ferryman_channel::evidence::classify(&task.order.payload, result);
@@ -2026,6 +2081,26 @@ impl Bridge {
                     ),
                     buttons,
                 ));
+            }
+            if concierge && !matches!(task.state_at(now), TaskState::Killed { .. }) {
+                let elapsed = now
+                    .signed_duration_since(w.started_at.unwrap_or(task.order.created_at))
+                    .num_seconds();
+                if elapsed >= 120 && !w.still_working {
+                    w.still_working = true;
+                    actions.push(Action::Reply {
+                        chat: w.chat,
+                        message_id: w.original_message_id.unwrap(),
+                        text: "Still working on that.".into(),
+                        buttons: Vec::new(),
+                    });
+                } else if elapsed < 120
+                    && w.last_typing
+                        .is_none_or(|last| now.signed_duration_since(last).num_seconds() >= 5)
+                {
+                    w.last_typing = Some(now);
+                    actions.push(Action::Typing { chat: w.chat });
+                }
             }
             if matches!(task.state_at(now), TaskState::Killed { .. }) {
                 w.finished = true;
@@ -2847,6 +2922,35 @@ fn title(task: &ferryman_channel::Task) -> String {
         })
 }
 
+fn split_reply(text: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut rest = text;
+    while !rest.is_empty() {
+        let mut units = 0;
+        let mut end = 0;
+        let mut line_end = None;
+        for (i, ch) in rest.char_indices() {
+            if units + ch.len_utf16() > 4096 {
+                break;
+            }
+            units += ch.len_utf16();
+            end = i + ch.len_utf8();
+            if ch == '\n' {
+                line_end = Some(end);
+            }
+        }
+        if end < rest.len() {
+            end = line_end.unwrap_or(end);
+        }
+        parts.push(rest[..end].to_string());
+        rest = &rest[end..];
+    }
+    if parts.is_empty() {
+        parts.push(String::new());
+    }
+    parts
+}
+
 fn result_text(payload: &Value) -> String {
     payload
         .get("output")
@@ -2960,6 +3064,25 @@ async fn perform(http: &Http, bridge: &mut Bridge, actions: Vec<Action>) {
                     }
                 })
             }
+            Action::Reply {
+                chat,
+                message_id,
+                text,
+                buttons,
+            } => {
+                let mut body = json!({ "chat_id": chat, "text": text, "reply_parameters": { "message_id": message_id } });
+                if !buttons.is_empty() {
+                    body["reply_markup"] = keyboard(&buttons);
+                }
+                http.call("sendMessage", &body).await.map(|_| ())
+            }
+            Action::Typing { chat } => http
+                .call(
+                    "sendChatAction",
+                    &json!({ "chat_id": chat, "action": "typing" }),
+                )
+                .await
+                .map(|_| ()),
             Action::Edit {
                 chat,
                 message_id,
@@ -3268,6 +3391,7 @@ mod tests {
                 approvers: vec![JOSH_TG],
                 group: Some(GROUP),
                 default_project: "ferryman".into(),
+                chat_project: None,
             },
             person(BRIDGE, 2),
             vec![bullship.clone(), ferryman.clone()],
@@ -3337,8 +3461,10 @@ mod tests {
         actions
             .iter()
             .filter_map(|action| match action {
-                Action::Send { text, .. } | Action::Edit { text, .. } => Some(text.clone()),
-                Action::Answer { .. } | Action::Delete { .. } => None,
+                Action::Send { text, .. }
+                | Action::Edit { text, .. }
+                | Action::Reply { text, .. } => Some(text.clone()),
+                Action::Answer { .. } | Action::Delete { .. } | Action::Typing { .. } => None,
             })
             .collect()
     }
@@ -3347,8 +3473,10 @@ mod tests {
         actions
             .iter()
             .flat_map(|action| match action {
-                Action::Send { buttons, .. } | Action::Edit { buttons, .. } => buttons.concat(),
-                Action::Answer { .. } | Action::Delete { .. } => Vec::new(),
+                Action::Send { buttons, .. }
+                | Action::Edit { buttons, .. }
+                | Action::Reply { buttons, .. } => buttons.concat(),
+                Action::Answer { .. } | Action::Delete { .. } | Action::Typing { .. } => Vec::new(),
             })
             .collect()
     }
@@ -3520,6 +3648,68 @@ per_month_usd = 50.0
         assert!(done[0].contains("[done]"), "{done:?}");
         assert!(done[1].contains("README tidied"), "{done:?}");
         assert!(bridge.tick(Utc::now()).is_empty(), "said once");
+    }
+
+    #[test]
+    fn concierge_types_then_sends_full_reply_without_status() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut bridge, ferryman, _) = bridge(dir.path());
+        bridge.config.chat_project = Some("ferryman".into());
+        delegate(&ferryman, &["orders"]);
+        let now = Utc::now();
+        assert_eq!(
+            bridge.handle(text(JOSH_TG, GROUP, 7, "hello"), now),
+            vec![Action::Typing { chat: GROUP }]
+        );
+        assert!(bridge.tick(now + chrono::Duration::seconds(4)).is_empty());
+        assert_eq!(
+            bridge.tick(now + chrono::Duration::seconds(5)),
+            vec![Action::Typing { chat: GROUP }]
+        );
+        let waiting = bridge.tick(now + chrono::Duration::seconds(120));
+        assert!(
+            matches!(&waiting[..], [Action::Reply { message_id: 7, text, .. }] if text == "Still working on that.")
+        );
+        assert!(bridge.tick(now + chrono::Duration::seconds(125)).is_empty());
+        let order_id = format!("tg-{}-7", GROUP.unsigned_abs());
+        let output = format!("{}\n{}", "a".repeat(4000), "😀".repeat(100));
+        let mut result = ferryman_channel::TaskResult {
+            order_id,
+            agent: "wisp".into(),
+            revision: 1,
+            submitted_at: now,
+            payload: json!({ "output": output }),
+            signed_by: None,
+            signature: None,
+        };
+        wisp().sign_result(&mut result);
+        ferryman_channel::submit_result(&ferryman, &result).unwrap();
+        let actions = bridge.tick(now + chrono::Duration::seconds(126));
+        assert_eq!(actions.len(), 2);
+        assert!(actions.iter().all(|a| matches!(a, Action::Reply { message_id: 7, buttons, text, .. } if buttons.is_empty() && text.encode_utf16().count() <= 4096)));
+        assert_eq!(texts(&actions).concat(), output);
+        assert!(bridge.tick(now + chrono::Duration::seconds(127)).is_empty());
+    }
+
+    #[test]
+    fn concierge_review_result_has_only_review_buttons() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut bridge, ferryman, _) = bridge(dir.path());
+        bridge.config.chat_project = Some("ferryman".into());
+        delegate(&ferryman, &["review"]);
+        awaiting_review(&ferryman, "t-review");
+        bridge.state.watched.push(Watched {
+            project: "ferryman".into(),
+            order: "t-review".into(),
+            chat: GROUP,
+            original_message_id: Some(8),
+            started_at: Some(Utc::now()),
+            ..Default::default()
+        });
+        let actions = bridge.tick(Utc::now());
+        assert!(
+            matches!(&actions[..], [Action::Reply { message_id: 8, text, buttons, .. }] if text == "renamed" && buttons.len() == 1 && buttons[0].len() == 2)
+        );
     }
 
     #[test]
@@ -4974,8 +5164,9 @@ FO1 sent back."]
             .map(|action| match action {
                 Action::Send { text, .. }
                 | Action::Edit { text, .. }
-                | Action::Answer { text, .. } => text.clone(),
-                Action::Delete { .. } => String::new(),
+                | Action::Answer { text, .. }
+                | Action::Reply { text, .. } => text.clone(),
+                Action::Delete { .. } | Action::Typing { .. } => String::new(),
             })
             .collect::<Vec<_>>()
             .join("\n")
