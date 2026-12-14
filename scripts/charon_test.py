@@ -695,7 +695,7 @@ handin("j12", order="ask: build a ready view in Ferryman")
     "output": "Refused: this order is work on Ferryman itself, not this project."}}))
 calls.clear()
 out = charon.left_carry(CC, "j12", "approve")
-assert "accepted" not in out and not any(c[:2] == ("channel", "review") and "--accept" in c for c in calls), out
+assert "routed to" in out and not any("Josh approved it" in c for c in calls), out
 assert charon.no_work(CC, "j12") and not charon.no_work(CC, "j5")
 # A rules change looks again, once, at what the old rules gave Josh.
 assert charon.josh_mark(CC, "j5") == f"josh:1:{charon.CODE_RULES}" and charon.josh_mark(CC, "j5") != "josh:1"
