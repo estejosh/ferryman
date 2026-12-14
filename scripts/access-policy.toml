@@ -26,3 +26,8 @@ birderlands = "ferryvps-birderlands"
 hone = "ferryvps-hone"
 idle-ish = "ferryvps-idleish"
 fructly = "ferryvps-fructly"
+
+# MEGA S4: each project's own place, "bucket:prefix", used through X:\ferry\tools\s4 (Josh, 14 Dec).
+# A project not listed gets ichabod:<project>/ when it asks. Tier 1: no new spend.
+[storage]
+shelfstable = "ichabod:shelf-stable-games/"

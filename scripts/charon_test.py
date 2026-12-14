@@ -305,6 +305,21 @@ assert {r["order"]: r["verdict"] for r in log} == {"x1": "grant", "x2": "tap", "
 assert any("AGENTMAIL_HONEHELP" in r["request"] for r in log) and all("value" not in r for r in log)
 assert charon.access_pass() == [], "each request is decided once"
 
+# Josh, 14 Dec: "Mint needs access to the mega object storage". Asked in plain words, it is an access
+# request: the asker gets its own place in S4 and the tool, not one job done once.
+assert dec("storage", "shelfstable", "shelfstable") == "grant" and dec("storage", "hone", "shelfstable") == "refuse"
+assert charon.storage_scope("shelfstable", pol) == ("ichabod", "shelf-stable-games/")
+assert charon.storage_scope("hone", pol) == ("ichabod", "hone/")
+areq("x5", "ask: Where is the MEGA S4 access key for backups from Beastly?", by="claude-ai-josh")
+areq("x6", "ask: fix the S3 bucket key parsing in the uploader")
+assert not any(i[2] in ("x5", "x6") and i[0] == "access" for i in charon.waiting()), "never to the model"
+assert any(i[2] == "x6" and i[0] == "ask" for i in charon.waiting()), "ordinary work about keys stays work"
+calls.clear()
+out = charon.access_pass()
+assert any(l.startswith("x5: access grant") for l in out) and not any(l.startswith("x6") for l in out), out
+grant = next(c for c in calls if c[:2] == ("channel", "order") and c[c.index("--id") + 1] == "x5-r")
+assert "ichabod-beastly-swarm" in grant
+
 # Josh, 11 Dec: SAM's work runs on SAM's own AI, never on Josh's engines.
 request("s1", "ask: [sam] redeploy the dashboard assistant")
 calls.clear()

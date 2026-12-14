@@ -581,7 +581,7 @@ def waiting(access=False):
             if handed_in:
                 if t.timestamp() - last > 1800:
                     items.append(("review", ch, tid, title, last))
-            elif low.startswith("access:"):
+            elif low.startswith("access:") or PLAIN_STORAGE.search(low):
                 if access:
                     items.append(("access", ch, tid, title, last))
             elif low.startswith(("ask:", "vps:", "refused:")) or "for charon" in low:
@@ -2031,7 +2031,11 @@ def daily_health():
 
 ACCESS_POLICY = Path(__file__).with_name("access-policy.toml")
 ACCESS_LOG = ROOT / "fleet" / "access.grouchly.jsonl"
-ACCESS_RE = re.compile(r"^access:\s*(secret|ferryvps)\b[\s:]*([\w.-]+)", re.I)
+ACCESS_RE = re.compile(r"^access:\s*(secret|ferryvps|storage)\b[\s:]*([\w.-]*)", re.I)
+# Josh, 14 Dec: "Mint needs access to the mega object storage". Mint asked in plain words, so its ask was
+# done once (the upload) and it still had no access. A request in plain words for storage access is an
+# access request: the asker gets the capability, not one job done for it.
+PLAIN_STORAGE = re.compile(r"\baccess\b.{0,60}\b(mega|s4|object storage)\b|\b(mega|s4|object storage)\b.{0,60}\baccess\b", re.I | re.S)
 ENV_FILE = r"X:\ferry\secrets\.env"
 
 
@@ -2047,6 +2051,11 @@ def access_decide(kind, what, project, pol):
         owner = next((p for p, keys in pol["owned"].items() if what in keys), None)
         return "tap", (f"{what} belongs to {owner}, not {project}" if owner
                        else f"{what} is not on the routine list (paid, write or fleet-wide)")
+    if kind == "storage":
+        if what != project:
+            return "refuse", f"{project} asked for {what}'s storage; each project gets only its own"
+        bucket, prefix = storage_scope(project, pol)
+        return "grant", f"{project} gets its own place in MEGA S4 ({bucket}/{prefix}), no new spend"
     if what.lower() in ("root", "ops", "steward"):
         return "refuse", ("nobody gets root on ferryvps; file a `vps:` order saying what to change and "
                           "Ferryman files it with the steward")
@@ -2057,7 +2066,20 @@ def access_decide(kind, what, project, pol):
     return "tap", f"{project} has no deploy user on ferryvps yet; making one is root work through the steward"
 
 
+def storage_scope(project, pol):
+    return tuple(pol.get("storage", {}).get(project, f"ichabod:{project}/").split(":", 1))
+
+
 def access_task(kind, what, project, agent, pol, request):
+    if kind == "storage":
+        bucket, prefix = storage_scope(project, pol)
+        return (f"Give {project} its own MEGA S4 access (granted by Ferryman), the way Shelf Stable has it:\n"
+                f"1. In X:\\ferry\\tools\\s4\\s4.py add \"{project}\": (\"{bucket}\", \"{prefix}\") to SCOPES if missing.\n"
+                f"2. In {project}'s folder put tools\\s4.cmd (copy X:\\ferry\\creative\\shelfstable\\tools\\s4.cmd, "
+                f"change shelfstable to {project}) and _project\\memory\\mega-s4.md saying how to use it.\n"
+                "3. From that folder: tools\\s4 put a small test file, ls, get it back, rm it.\n"
+                f"4. Tell {agent} with ferry talk how to use it. Never print, copy or message the key.\n\n"
+                f"The request:\n{request}")
     if kind == "secret":
         return (f"Seal the secret {what} into this project's vault for {agent} (access granted by Ferryman).\n"
                 f"Run here: ferry channel secret set {what} --from-env --env-file {ENV_FILE} --to {agent}\n"
@@ -2102,13 +2124,13 @@ def access_pass():
             continue
         project = ch[:-9] if ch.endswith("-ferryman") else ch
         agent = (order_json(ch, tid) or {}).get("issued_by") or "?"
-        m = ACCESS_RE.match(title)
+        m = ACCESS_RE.match(title) or (PLAIN_STORAGE.search(title) and ACCESS_RE.match("access: storage"))
         if not m or not re.fullmatch(r"[\w.@-]+", agent):
             verdict, why = "refuse", "could not read it"
             line = close(ch, tid, "Refused by Ferryman: could not read the request. To fix: title it "
                          "`access: secret NAME` or `access: ferryvps <your project>`, with why in the body.", "refused")
         else:
-            kind, what = m.group(1).lower(), m.group(2)
+            kind, what = m.group(1).lower(), m.group(2) or project
             verdict, why = access_decide(kind, what, project, pol)
             task = access_task(kind, what, project, agent, pol, order_text(ch, tid) or title)
             if verdict == "grant":
