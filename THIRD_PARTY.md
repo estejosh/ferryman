@@ -45,6 +45,18 @@ live sync engines on one folder cause conflict loops. Start the container with
 - **How it is used:** unmodified, as PID 1, to reap child processes. Ferryman
   supervises Syncthing as a child, so zombie reaping matters.
 
+## SortableJS
+
+- **Project:** SortableJS — drag and drop for lists
+- **Version:** 1.15.7
+- **Source:** https://github.com/SortableJS/Sortable
+- **Licence:** MIT
+- **Licence text:** `crates/ferryman-server/src/vendor/sortable-LICENSE.txt`; the minified
+  file keeps its own licence header.
+- **How it is used:** the unmodified minified release (`npm pack sortablejs@1.15.7`) is
+  compiled into the dashboard binary and served inside the dashboard page, where it
+  moves cards on the Board page.
+
 ---
 
 ## Verifying for yourself
