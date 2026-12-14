@@ -415,6 +415,8 @@ pub const CHAT_PROJECT: &str = "concierge";
 pub const CHAT_AGENT: &str = "concierge";
 /// The concierge's conversation, one JSON [`ChatLine`] a line, in `<fleet>/concierge/`.
 pub const CHAT_FILE: &str = "conversation.jsonl";
+/// The concierge's unprompted lines (notices, brief, check-ins), beside [`CHAT_FILE`].
+pub const CHAT_OUTBOX: &str = "outbox.jsonl";
 /// The relay keys that may chat: the phone's poll key and an admitted browser.
 pub const CHAT_SENDERS: &[&str] = &["phone-josh-poll", "phone-josh-web"];
 /// Lines sealed to the phone.
@@ -785,6 +787,50 @@ pub fn conversation(home: &Home) -> (Vec<ChatLine>, bool) {
                     .and_then(|s| u32::try_from(s).ok()),
                 ..ChatLine::default()
             });
+        }
+        // The concierge's answer as it was submitted on the order, so a reply reaches the
+        // phone from the channel alone - the brain's own file is a convenience, not the path.
+        if let Some(result) = task.results.last() {
+            let text = ["text", "summary", "output", "note"]
+                .iter()
+                .find_map(|key| result.payload.get(*key).and_then(serde_json::Value::as_str))
+                .unwrap_or_default()
+                .to_string();
+            if !text.trim().is_empty()
+                && !lines
+                    .iter()
+                    .any(|l| l.who == "concierge" && l.order.as_deref() == Some(id.as_str()))
+            {
+                lines.push(ChatLine {
+                    who: "concierge".into(),
+                    text,
+                    at: result.submitted_at.to_rfc3339(),
+                    order: Some(id.clone()),
+                    state: "answered".into(),
+                    kind: "chat".into(),
+                    ..ChatLine::default()
+                });
+            }
+        }
+    }
+    // The concierge's unprompted lines (notice, brief, check-in) also land in its outbox;
+    // take them too, so a brief shows even if the conversation file was trimmed.
+    if let Some(outbox) = home
+        .chat_file
+        .as_ref()
+        .map(|path| path.with_file_name(CHAT_OUTBOX))
+        .and_then(|path| std::fs::read_to_string(path).ok())
+    {
+        for line in outbox
+            .lines()
+            .filter_map(|line| serde_json::from_str::<ChatLine>(line).ok())
+        {
+            if !lines
+                .iter()
+                .any(|l| l.who == line.who && l.at == line.at && l.text == line.text)
+            {
+                lines.push(line);
+            }
         }
     }
     // Stable by time; a line whose time does not parse keeps its place among the oldest.
@@ -1378,22 +1424,21 @@ mod tests {
         assert_eq!((again.chats, again.refused.len()), (0, 0));
         assert!(again.chat_waiting, "an unanswered chat keeps the sync fast");
 
-        // The concierge's reply, written to its conversation file, comes back sealed.
-        std::fs::write(
-            &chat_file,
-            format!(
-                "{}\n",
-                serde_json::to_string(&ChatLine {
-                    who: "concierge".into(),
-                    text: "Hone is quiet: two orders open, nothing waits on you.".into(),
-                    at: (Utc::now() + chrono::Duration::seconds(1)).to_rfc3339(),
-                    order: Some(order_id.clone()),
-                    state: "answered".into(),
-                    kind: "chat".into(),
-                    ..ChatLine::default()
-                })
-                .unwrap()
-            ),
+        // The concierge's reply, submitted as a result on the order itself (not a line
+        // hand-written into its file), comes back sealed.
+        ferryman_channel::submit_result(
+            &route,
+            &ferryman_channel::TaskResult {
+                order_id: order_id.clone(),
+                agent: CHAT_AGENT.into(),
+                revision: 1,
+                submitted_at: Utc::now() + chrono::Duration::seconds(1),
+                payload: serde_json::json!({
+                    "text": "Hone is quiet: two orders open, nothing waits on you.",
+                }),
+                signed_by: None,
+                signature: None,
+            },
         )
         .unwrap();
         sync_once(&home, &base).await.unwrap();
