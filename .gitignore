@@ -46,3 +46,7 @@ BEASTLYWSL_PROMPT.md
 # An NVIDIA installer drops this in whatever directory it was run from. It has
 # nothing to do with Ferryman and was one `git add -A` away from being committed.
 NVIDIA Corporation/
+
+# Python bytecode left behind by running scripts/charon_test.py
+__pycache__/
+*.pyc
