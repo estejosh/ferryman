@@ -272,7 +272,7 @@ assert seen[-1][1:] == ["channel", "head", "--agent", "charon", "decide", "--id"
 
 # Shared access (Josh, 11 Dec): decided from the policy with no model, logged, granted by Ichabod.
 pol = {"never": ["*PASS", "*SIGNING*"], "shared": ["GEMINI_API_KEY"], "owned": {"hone": ["AGENTMAIL_HONEHELP"]},
-       "ferryvps": {"hone": "ferryvps-hone"}}
+       "ferryvps": {"hone": "ferryvps-hone"}, "storage": {"shelfstable": "ichabod:shelf-stable-games/"}}
 dec = lambda k, w, p: charon.access_decide(k, w, p, pol)[0]
 assert dec("secret", "GEMINI_API_KEY", "quantly") == "grant"
 assert dec("secret", "AGENTMAIL_HONEHELP", "hone") == "grant"
