@@ -1524,6 +1524,108 @@ mod tests {
         assert!(check_chat(&list, &long).is_err());
     }
 
+    /// The same message, filed by two home machines against the shared channel before they
+    /// sync with each other (both saw the phone's post and both try to file it): one order,
+    /// one action. The second machine's attempt must not overwrite the first's or double it.
+    #[test]
+    fn the_same_chat_from_two_machines_files_one_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let josh = AgentIdentity::from_seed("josh", [1; 32]);
+        let beastly = AgentIdentity::from_seed("beastly", [2; 32]);
+        let beastly_enc = EncryptionIdentity::from_seed("beastly", [3; 32]);
+        let grouchly = AgentIdentity::from_seed("grouchly", [6; 32]);
+        let grouchly_enc = EncryptionIdentity::from_seed("grouchly", [7; 32]);
+        let poll = p256::ecdsa::SigningKey::from_slice(&[4; 32]).unwrap();
+        let poll_public = hex::encode(poll.verifying_key().to_encoded_point(true).as_bytes());
+
+        let communications = dir.path().join("concierge-ferryman");
+        std::fs::create_dir_all(&communications).unwrap();
+        let mut route = ProjectRoute {
+            project_id: CHAT_PROJECT.into(),
+            workspace: dir.path().join("concierge"),
+            attachment: dir.path().join("attachment"),
+            communications,
+            shared_remote: String::new(),
+            git_remote: String::new(),
+            git_visibility: String::new(),
+            agents: Vec::new(),
+        };
+        member(&mut route, "josh", "operator", josh.public_key_hex());
+        member(&mut route, "beastly", "operator", beastly.public_key_hex());
+        member(&mut route, "grouchly", "operator", grouchly.public_key_hex());
+        ferryman_channel::master::initialize_master(&route, &josh, "josh").unwrap();
+
+        let list = sign_key_list(
+            &josh,
+            vec![
+                RelayKey {
+                    name: "beastly".into(),
+                    public_key: beastly.public_key_hex(),
+                    role: ROLE_HOME.into(),
+                    encryption_key: Some(beastly_enc.public_key_hex()),
+                },
+                RelayKey {
+                    name: "grouchly".into(),
+                    public_key: grouchly.public_key_hex(),
+                    role: ROLE_HOME.into(),
+                    encryption_key: Some(grouchly_enc.public_key_hex()),
+                },
+                RelayKey {
+                    name: "phone-josh-poll".into(),
+                    public_key: poll_public,
+                    role: ROLE_PHONE.into(),
+                    encryption_key: None,
+                },
+            ],
+        );
+
+        // Two homes, same channel on disk, each with its own machine key.
+        let home_beastly = Home {
+            identity: beastly,
+            encryption: beastly_enc,
+            list: list.clone(),
+            routes: vec![route.clone()],
+            seen_file: dir.path().join("seen-beastly.json"),
+            chat_file: None,
+        };
+        let home_grouchly = Home {
+            identity: grouchly,
+            encryption: grouchly_enc,
+            list: list.clone(),
+            routes: vec![route.clone()],
+            seen_file: dir.path().join("seen-grouchly.json"),
+            chat_file: None,
+        };
+
+        let message = signed_chat(&poll, "same message, both machines saw it", None);
+        let order_id = format!("app-{}", message.id);
+
+        // Beastly's relay sync sees it first and files it.
+        assert_eq!(file_chat(&home_beastly, &message).unwrap(), ChatFiled::Filed);
+        // Grouchly saw the same post before the two machines synced with each other, and
+        // tries to file the identical message: it must not duplicate or overwrite the order.
+        assert_eq!(file_chat(&home_grouchly, &message).unwrap(), ChatFiled::Already);
+
+        // One order, signed by whichever machine actually won (beastly), not grouchly.
+        let tasks: Vec<_> = ferryman_channel::list_tasks(&route)
+            .unwrap()
+            .into_iter()
+            .filter(|t| t.order.id == order_id)
+            .collect();
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].order.signed_by.as_deref(), Some("beastly"));
+        assert_eq!(tasks[0].order.payload["chat_id"], message.id);
+
+        // Filing the same message a third time (e.g. beastly's own retry) is also a no-op.
+        assert_eq!(file_chat(&home_beastly, &message).unwrap(), ChatFiled::Already);
+        let tasks_again: Vec<_> = ferryman_channel::list_tasks(&route)
+            .unwrap()
+            .into_iter()
+            .filter(|t| t.order.id == order_id)
+            .collect();
+        assert_eq!(tasks_again.len(), 1);
+    }
+
     #[tokio::test]
     async fn before_any_phone_the_home_list_puts_the_app_on_the_relay() {
         let dir = tempfile::tempdir().unwrap();
