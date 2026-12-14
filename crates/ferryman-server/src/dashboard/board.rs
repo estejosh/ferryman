@@ -159,6 +159,7 @@ fn shown(card: &Value) -> Value {
         "project",
         "project_short",
         "color",
+        "kind",
         "topic",
         "title",
         "walled",
