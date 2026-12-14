@@ -1129,6 +1129,21 @@ def scrub(text):
     return " ".join(text.split()).strip(" .,:;-")
 
 
+def no_work(ch, tid):
+    """Whether the newest hand-in is a refusal or changed nothing (14 Dec: Crane refused the Beads
+    order, no commit, and Charon accepted it as done)."""
+    td = COMMS / ch / "tasks" / tid
+    try:
+        res = sorted(n for n in os.listdir(td) if n.startswith("result.") and "sync-conflict" not in n)
+        p = json.loads((td / res[-1]).read_text(encoding="utf-8-sig")).get("payload") or {}
+    except Exception:
+        return False
+    ev = p.get("evidence") or {}
+    said = str(p.get("output") or p.get("text") or p.get("summary") or "").lstrip()
+    return (said.lower().startswith(("refused", "refusing", "i refuse", "cannot do", "can't do"))
+            or (ev.get("git") and ev.get("head_before") and ev.get("head_before") == ev.get("head_after")))
+
+
 def result_text(ch, tid):
     """The newest result's words, for a requester to read."""
     td = COMMS / ch / "tasks" / tid
@@ -1558,6 +1573,8 @@ def decide_asks():
             opts = [o.lower() for o in q.get("options") or []]
             if q.get("kind") != "ask" or "approve" not in opts or age < ASK_MIN or josh_only(q.get("text")):
                 continue
+            if q.get("asked_by") == "charon":
+                continue        # Charon's own could-not-decide cards are for Josh: never answered by Charon (14 Dec)
             key = f"{ch}/{q['id']}"
             last = tried.get(key)
             if last and (t - dt.datetime.fromisoformat(last)).total_seconds() < 3600:
@@ -1677,7 +1694,7 @@ def left_carry(ch, tid, answer):
     a hand-in is sent back, anything else is closed undone."""
     has_result = any(n.startswith("result.") for n in os.listdir(COMMS / ch / "tasks" / tid))
     if answer == "approve":
-        if has_result:
+        if has_result and not no_work(ch, tid):
             ok, _ = ferry("channel", "review", tid, "--accept", "--notes", "Josh approved it", ch=ch)
             if ok:
                 tell_requester(ch, tid)

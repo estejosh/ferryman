@@ -253,6 +253,8 @@ ask("a3", "Where is the thing?", at=charon.now().isoformat())
 ask("a4", "Change the engine policy", kind="policy-change")
 ask("a5", "Which bucket for the art backup?")
 REFUSE.add("a5")
+ask("a6", "Ferryman could not settle this on its own. Approve: Ichabod carries it out.")
+o6 = json.loads((QD / "a6.json").read_text()); o6["asked_by"] = "charon"; (QD / "a6.json").write_text(json.dumps(o6))
 notes_sent.clear()
 out = charon.decide_asks()
 assert decided == [("shelf-stable-ferryman", "a1")], decided
@@ -685,6 +687,16 @@ assert "j11: code sent back" in out[0] and not any(c[:3] == ("channel", "head", 
 # Josh's yes on the card accepts it (merging stays his); anything else sends it back.
 assert "Josh approved; accepted" in charon.left_carry(CC, "j5", "approve")
 assert "sent back" in charon.left_carry(CC, "j6", "reject")
+# 14 Dec: a refusal, or a hand-in that changed nothing, is never accepted as done on an approve: it goes on
+# to an agent (Crane refused the Beads order and Charon told Fructly "Done").
+handin("j12", order="ask: build a ready view in Ferryman")
+(charon.COMMS / CC / "tasks" / "j12" / "result.crane.001.json").write_text(json.dumps({"payload": {
+    "evidence": {"git": True, "head_before": "a", "head_after": "a", "status": "not-applicable"},
+    "output": "Refused: this order is work on Ferryman itself, not this project."}}))
+calls.clear()
+out = charon.left_carry(CC, "j12", "approve")
+assert "accepted" not in out and not any(c[:2] == ("channel", "review") and "--accept" in c for c in calls), out
+assert charon.no_work(CC, "j12") and not charon.no_work(CC, "j5")
 # A rules change looks again, once, at what the old rules gave Josh.
 assert charon.josh_mark(CC, "j5") == f"josh:1:{charon.CODE_RULES}" and charon.josh_mark(CC, "j5") != "josh:1"
 
