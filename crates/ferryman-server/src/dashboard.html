@@ -307,6 +307,44 @@ textarea.notes:focus{border-color:var(--accent-dim)}
   .head{flex-wrap:wrap}
   .drawer{width:100vw!important;max-width:100vw}
 }
+/* ---------- Board (Everything board; drag by SortableJS) ---------- */
+#kb-board{min-width:0}
+.kb-bar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:10px}
+.kb-bar input{font-size:16px;min-height:40px;width:min(260px,100%)}
+.kb-bar .btn{min-height:40px}
+.kb-topics{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:12px}
+.kb-topics button{font:inherit;font-size:13px;min-height:36px;padding:0 12px;border-radius:999px;border:1px solid var(--line);background:var(--panel);color:var(--dim);cursor:pointer}
+.kb-topics button[aria-pressed=true]{background:var(--accent);border-color:var(--accent);color:#fff}
+.kb-lanes{display:grid;grid-auto-flow:column;grid-auto-columns:minmax(260px,1fr);gap:12px;overflow-x:auto;padding-bottom:12px;scroll-snap-type:x mandatory;align-items:start;max-width:100%}
+.kb-col{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:10px;scroll-snap-align:start;display:flex;flex-direction:column;gap:6px;max-height:calc(100vh - 230px);min-height:180px}
+.kb-col h2{font-size:16px;margin:2px 4px;display:flex;justify-content:space-between;gap:8px}
+.kb-col h2 span{color:var(--faint);font-weight:500;font-size:13px}
+.kb-col.wait h2{color:var(--bad)}
+.kb-hint{color:var(--faint);font-size:12px;margin:0 4px 4px}
+.kb-list{display:flex;flex-direction:column;gap:8px;overflow-y:auto;padding:2px;min-height:60px;flex:1}
+.kb-card{background:var(--panel-2);border:1px solid var(--line);border-radius:10px;padding:9px 10px;cursor:grab;touch-action:manipulation}
+.kb-card:focus-visible,.kb-more:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.kb-card.ghost{opacity:.35}
+.kb-card.law{background:repeating-linear-gradient(135deg,var(--panel-2) 0 10px,var(--panel) 10px 20px)}
+.kb-top{display:flex;justify-content:space-between;gap:6px;font-size:12px;color:var(--dim)}
+.kb-pj{font-weight:600;color:var(--accent);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.kb-ai{flex:none}
+.kb-ti{font-weight:500;margin:3px 0 6px;overflow-wrap:anywhere}
+.kb-meter{height:6px;border-radius:3px;background:var(--line);overflow:hidden}.kb-meter i{display:block;height:100%;background:var(--good)}
+.kb-foot{display:flex;flex-wrap:wrap;gap:4px 10px;font-size:12px;color:var(--dim);margin-top:5px}
+.kb-late{color:var(--bad);font-weight:600}.kb-flag{color:var(--accent);font-weight:600}
+.kb-more{font:inherit;font-size:13px;min-height:40px;border:1px dashed var(--line-2);background:none;color:var(--dim);border-radius:10px;cursor:pointer}
+.kb-msg{font-size:13px;color:var(--dim);min-height:18px}
+#kb-dlg{border:0;border-radius:14px;padding:0;width:min(640px,94vw);max-height:88vh;background:var(--panel);color:var(--text)}
+#kb-dlg::backdrop{background:#000a}
+#kb-dlg .kb-dh{background:var(--panel-2);padding:14px 16px;border-bottom:1px solid var(--line)}
+#kb-dlg h3{font-size:20px;margin:2px 0 0;overflow-wrap:anywhere}
+#kb-dlg .kb-db{padding:10px 16px 16px;overflow-y:auto}
+#kb-dlg ul{list-style:none;padding:0;margin:0}#kb-dlg li{display:flex;gap:8px;padding:5px 0;border-bottom:1px solid var(--line);font-size:14px}
+#kb-dlg li b{flex:none;width:18px;color:var(--good)}#kb-dlg li.o b{color:var(--faint)}
+#kb-dlg h4{margin:14px 0 4px;font-size:14px}
+#kb-close{float:right;min-width:44px;min-height:44px;font-size:20px;background:none;border:0;color:var(--text);cursor:pointer}
+@media (max-width:640px){.kb-lanes{grid-auto-columns:minmax(250px,86vw)}}
 </style>
 </head>
 <body>
@@ -419,6 +457,7 @@ textarea.notes:focus{border-color:var(--accent-dim)}
   <nav class="side">
     <div class="nav" id="nav-main">
       <button data-page="home" aria-current="page">Home</button>
+      <button data-page="board">Board</button>
       <button data-page="apps">Apps</button>
       <button data-page="allowance">Leftover allowance</button>
       <button data-page="gpu">GPU</button>
@@ -460,6 +499,7 @@ textarea.notes:focus{border-color:var(--accent-dim)}
   <div class="foot" id="drawer-foot"></div>
 </aside>
 
+<script>/*__SORTABLE__*/</script>
 <script>
 "use strict";
 
@@ -2716,6 +2756,156 @@ function wireGpu() {
   }));
 }
 
+/* ---------- Board: every project's milestones, in Josh's order ---------- */
+// Josh's order is saved on the computer (PUT /api/board/order), so the PC, the phone and
+// Telegram all show the same board, and Ferryman reads it as his priority.
+const KB = { data: null, byId: {}, order: {}, shownIds: {}, hist: [], topic: "All", q: "", openProj: {}, msg: "" };
+const KB_HINT = { "Waiting on you": "Needs your answer or a tap", "Doing": "Being worked on now",
+  "Next": "Up next in each project", "Ideas": "Later milestones", "Done": "Finished" };
+function kbTake(d) {
+  KB.data = d; KB.byId = {}; KB.order = {};
+  (d.columns || []).forEach((c) => { KB.order[c] = []; });
+  (d.cards || []).forEach((x) => { KB.byId[x.id] = x; (KB.order[x.column] ||= []).push(x.id); });
+}
+function kbMatch(x) {
+  return (KB.topic === "All" || x.topic === KB.topic) && (!KB.q || `${x.project} ${x.title}`.toLowerCase().includes(KB.q));
+}
+function kbCard(x) {
+  if (x.walled) return `<div class="kb-card law" tabindex="0" data-kb-id="${esc(x.id)}"><div class="kb-top"><span class="kb-pj">${esc(x.topic || "Law")}</span><span class="kb-ai" title="Where the AI would put it in this column">AI #${esc(x.suggested_rank)}</span></div><div class="kb-ti">${esc(x.title)}</div><div class="kb-foot">Law: name only, client work stays private</div></div>`;
+  let due = "";
+  if (x.target) {
+    const [a, b, c] = x.target.split("-").map(Number), t = new Date(); t.setHours(0, 0, 0, 0);
+    const d = Math.round((new Date(a, b - 1, c) - t) / 864e5);
+    due = d < 0 && d > -60 ? `<span class="kb-late">${-d} day${d === -1 ? "" : "s"} late</span>` : d >= 0 ? `<span>due ${esc(x.target.slice(5))}</span>` : "";
+  }
+  const pct = x.pct == null ? "<span>no steps listed</span>" : `<span>${x.pct}% done · ${x.done} of ${x.total} steps</span>`;
+  return `<div class="kb-card" tabindex="0" data-kb-id="${esc(x.id)}"><div class="kb-top"><span class="kb-pj">${esc(x.project)}</span><span class="kb-ai" title="Where the AI would put it in this column">AI #${esc(x.suggested_rank)}</span></div><div class="kb-ti">${esc(x.title)}</div>${x.pct == null ? "" : `<div class="kb-meter"><i style="width:${Number(x.pct)}%"></i></div>`}<div class="kb-foot">${pct}${due}${x.flagship ? '<span class="kb-flag">Flagship</span>' : ""}${x.waiting && x.waiting.length ? `<span class="kb-late">${x.waiting.length} for you</span>` : ""}</div></div>`;
+}
+// Ideas shows each project's next two milestones; the rest fold under "Show all for <project>".
+function kbColumn(c) {
+  const ids = (KB.order[c] || []).filter((id) => kbMatch(KB.byId[id]));
+  const seen = {}, shown = [], extra = {};
+  ids.forEach((id) => {
+    const p = KB.byId[id].project;
+    seen[p] = (seen[p] || 0) + 1;
+    if (c !== "Ideas" || KB.q || KB.openProj[p] || seen[p] <= 2) shown.push(id);
+    else extra[p] = (extra[p] || 0) + 1;
+  });
+  KB.shownIds[c] = shown;
+  let html = "";
+  const last = {};
+  shown.forEach((id, i) => { last[KB.byId[id].project] = i; });
+  shown.forEach((id, i) => {
+    const p = KB.byId[id].project;
+    html += kbCard(KB.byId[id]);
+    if (extra[p] && last[p] === i) html += `<button class="kb-more" type="button" data-kb-proj="${esc(p)}">Show all for ${esc(p)} (${extra[p]} more)</button>`;
+  });
+  return `<section class="kb-col${c === "Waiting on you" ? " wait" : ""}" aria-label="${esc(c)}"><h2>${esc(c)}<span>${ids.length}</span></h2><p class="kb-hint">${esc(KB_HINT[c] || "")}</p><div class="kb-list" data-kb-col="${esc(c)}">${html}</div></section>`;
+}
+function kbBoardHtml() {
+  return (KB.data.columns || []).map(kbColumn).join("");
+}
+pages.board = async () => {
+  kbTake(await api("/api/board"));
+  const d = KB.data, n = d.cards.length;
+  const w = (KB.order["Waiting on you"] || []).length;
+  const topics = ["All", ...new Set(d.cards.map((x) => x.topic).filter(Boolean))];
+  const sub = n ? `${n} milestones from ${new Set(d.cards.map((x) => x.project)).size} projects, read from each roadmap${d.generated ? ` on ${esc(String(d.generated).slice(0, 10))}` : ""}. ${w} waiting on you. Drag a card higher to make it matter more: Ferryman works in your order. Tap a card to see its steps.` : esc(d.missing || "No milestones yet.");
+  return `<div class="head"><div><h1>Board</h1><p>${sub}</p></div></div>
+    <div id="kb-board">
+      <div class="kb-bar"><input id="kb-q" type="search" placeholder="Search projects or milestones" aria-label="Search the board" value="${esc(KB.q)}">
+        <button class="btn" id="kb-ai" type="button" title="Sorts every column by the AI's suggestion. Undo puts yours back.">Put each column in AI order</button>
+        <button class="btn" id="kb-undo" type="button" ${KB.hist.length ? "" : "disabled"}>Undo</button></div>
+      <div class="kb-msg" id="kb-msg" role="status">${esc(KB.msg)}</div>
+      <div class="kb-topics" role="group" aria-label="Topics">${topics.map((t) => `<button type="button" aria-pressed="${t === KB.topic}" data-kb-topic="${esc(t)}">${esc(t)}</button>`).join("")}</div>
+      <div class="kb-lanes" id="kb-lanes" aria-label="Board">${n ? kbBoardHtml() : ""}</div>
+    </div>
+    <dialog id="kb-dlg"><div class="kb-dh"><button id="kb-close" type="button" aria-label="Close">×</button><div id="kb-dp"></div><h3 id="kb-dt"></h3></div><div class="kb-db" id="kb-db"></div></dialog>`;
+};
+function kbRedraw() {
+  const lanes = $("#kb-lanes");
+  if (!lanes) return;
+  const x = lanes.scrollLeft;
+  lanes.innerHTML = kbBoardHtml();
+  lanes.scrollLeft = x;
+  $("#kb-undo").disabled = !KB.hist.length;
+  $("#kb-msg").textContent = KB.msg;
+  $$("#kb-lanes .kb-list").forEach((el) => Sortable.create(el, {
+    group: "kb", animation: 150, ghostClass: "ghost", draggable: ".kb-card",
+    delay: 200, delayOnTouchOnly: true, onEnd: kbDropped }));
+}
+// Cards hidden by a filter or a fold keep their places; only the cards on screen moved.
+function kbDropped() {
+  KB.hist.push(JSON.stringify(KB.order));
+  const now = {};
+  $$("#kb-lanes .kb-list").forEach((l) => { now[l.dataset.kbCol] = [...l.querySelectorAll(".kb-card")].map((e) => e.dataset.kbId); });
+  const next = {};
+  Object.keys(KB.order).forEach((c) => {
+    const was = new Set(KB.shownIds[c] || []), queue = (now[c] || []).slice(), out = [];
+    KB.order[c].forEach((id) => { if (!was.has(id)) out.push(id); else if (queue.length) out.push(queue.shift()); });
+    next[c] = out.concat(queue);
+  });
+  KB.order = next;
+  kbSave();
+}
+async function kbSave() {
+  KB.msg = "Saving your order...";
+  kbRedraw();
+  try {
+    kbTake(await api("/api/board/order", { method: "PUT", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ columns: KB.order }) }));
+    KB.msg = "Saved. Ferryman now works in this order.";
+  } catch (err) {
+    KB.msg = `Not saved: ${String(err.message || err).slice(0, 120)}. Your change shows here only; try again.`;
+  }
+  kbRedraw();
+}
+function kbShow(id) {
+  const x = KB.byId[id];
+  if (!x) return;
+  $("#kb-dp").textContent = x.walled ? (x.topic || "Law") : `${x.project} · ${x.topic || ""}${x.flagship ? " · Flagship" : ""}`;
+  $("#kb-dt").textContent = x.title;
+  $("#kb-db").innerHTML = x.walled ? "<p>Law projects show only their name here. Client work stays private.</p>"
+    : `<p><b>${x.pct == null ? "No steps listed yet" : `${x.pct}% done (${x.done} of ${x.total} steps)`}</b>${x.target ? ` · target ${esc(x.target)}` : ""}</p>
+      <p>You have it at #${esc(x.rank)} in ${esc(x.column)}. The AI would put it at #${esc(x.suggested_rank)} in ${esc(x.ai_column)}: ${esc(x.why || "")}.</p>
+      ${x.waiting && x.waiting.length ? `<h4>Waiting on you</h4><ul>${x.waiting.map((s) => `<li><b>!</b><span>${esc(s)}</span></li>`).join("")}</ul>` : ""}
+      <h4>Steps</h4><ul>${(x.steps || []).map((s) => `<li class="${s.done ? "" : "o"}"><b>${s.done ? "✓" : "○"}</b><span>${esc(s.t)}</span></li>`).join("") || "<li>No steps written yet.</li>"}</ul>
+      ${x.goal ? `<h4>Project goal</h4><p>${esc(x.goal)}</p>` : ""}`;
+  $("#kb-dlg").showModal();
+}
+function wireBoard() {
+  const lanes = $("#kb-lanes");
+  if (!lanes) return;
+  kbRedraw();
+  lanes.addEventListener("click", (e) => {
+    const more = e.target.closest("[data-kb-proj]");
+    if (more) { KB.openProj[more.dataset.kbProj] = 1; kbRedraw(); return; }
+    const c = e.target.closest(".kb-card");
+    if (c) kbShow(c.dataset.kbId);
+  });
+  lanes.addEventListener("keydown", (e) => {
+    const c = e.key === "Enter" && e.target.closest(".kb-card");
+    if (c) kbShow(c.dataset.kbId);
+  });
+  $("#kb-close").addEventListener("click", () => $("#kb-dlg").close());
+  $("#kb-q").addEventListener("input", (e) => { KB.q = e.target.value.trim().toLowerCase(); kbRedraw(); });
+  $$("[data-kb-topic]").forEach((b) => b.addEventListener("click", () => {
+    KB.topic = b.dataset.kbTopic;
+    $$("[data-kb-topic]").forEach((o) => o.setAttribute("aria-pressed", String(o === b)));
+    kbRedraw();
+  }));
+  $("#kb-ai").addEventListener("click", () => {
+    KB.hist.push(JSON.stringify(KB.order));
+    Object.keys(KB.order).forEach((c) => KB.order[c].sort((a, b) => KB.byId[a].suggested_rank - KB.byId[b].suggested_rank));
+    kbSave();
+  });
+  $("#kb-undo").addEventListener("click", () => {
+    if (!KB.hist.length) return;
+    KB.order = JSON.parse(KB.hist.pop());
+    kbSave();
+  });
+}
+
 function wireAllowance() {
   $$("[data-allowance]").forEach((b) => b.addEventListener("click", async () => {
     const msg = $("#allowance-msg");
@@ -4071,6 +4261,7 @@ async function render() {
   wireApprovals();
   wireApps();
   wireAllowance();
+  wireBoard();
   wireGpu();
   wireLicence();
   wireCustody();
@@ -4233,6 +4424,8 @@ function pageIsBusy() {
   const sel = window.getSelection && window.getSelection();
   if (sel && !sel.isCollapsed && main.contains(sel.anchorNode)) return true;
   if (main.querySelector("#tm-editor:not([hidden]), #tm-code:not([hidden])")) return true;
+  // The board keeps its own state (folds, scroll, a drag in progress); it redraws itself.
+  if (main.querySelector("#kb-board")) return true;
   // A half-written order, or files picked and not yet sent, is not to be redrawn away.
   const task = $("#order-task"), picked = $("#order-files");
   if (task && task.value.trim()) return true;

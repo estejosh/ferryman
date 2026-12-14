@@ -28,10 +28,13 @@ use crate::operators::OperatorStore;
 
 mod allowance;
 mod apps;
+mod board;
 mod licence;
 mod setup;
 
 const DASHBOARD_HTML: &str = include_str!("dashboard.html");
+/// SortableJS 1.15.7 (MIT, THIRD_PARTY.md): drag and drop on the Board page.
+const SORTABLE_JS: &str = include_str!("vendor/sortable-1.15.7.min.js");
 
 /// Everything the dashboard handlers need. In read-only mode no operator can
 /// sign in and the write endpoint is disabled; otherwise each operator
@@ -470,6 +473,9 @@ pub fn router(state: DashboardState) -> Router {
         .route("/api/ledger", get(ledger))
         .route("/api/learnings", get(learnings))
         .route("/api/roadmaps", get(roadmaps))
+        .route("/api/board", get(board::board_get))
+        .route("/api/board/order", put(board::board_order_put))
+        .route("/api/board/priorities", get(board::board_priorities))
         .route("/api/apps", get(apps::apps_get))
         .route("/api/apps/add", post(apps::apps_add))
         .route("/api/apps/remove", post(apps::apps_remove))
@@ -7205,7 +7211,8 @@ async fn index(State(state): State<DashboardState>) -> Html<String> {
             } else {
                 "false"
             },
-        );
+        )
+        .replace("/*__SORTABLE__*/", SORTABLE_JS);
     Html(html)
 }
 

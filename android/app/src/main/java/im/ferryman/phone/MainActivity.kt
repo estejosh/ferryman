@@ -136,6 +136,7 @@ sealed interface Screen {
     data object Locked : Screen
     data object Home : Screen
     data object Dashboard : Screen
+    data object Board : Screen
     data object Allowance : Screen
 }
 
@@ -728,8 +729,9 @@ class MainActivity : AppCompatActivity() {
     @Composable
     private fun App() {
         Surface(Modifier.fillMaxSize(), color = Navy) {
-            if (screen == Screen.Dashboard) {
-                DashboardScreen()
+            if (screen == Screen.Dashboard || screen == Screen.Board) {
+                // The board is the dashboard's own page, so drags save to the same order as the PC.
+                key(screen) { DashboardScreen(if (screen == Screen.Board) "#board" else "") }
             } else {
                 // A column of readable width on a tablet or an unfolded phone, not lines a foot long.
                 Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
@@ -1205,6 +1207,7 @@ class MainActivity : AppCompatActivity() {
                                 Box {
                                     IconButton(onClick = { menu = true }) { Icon(Icons.Filled.MoreVert, "Menu", tint = Color.White) }
                                     DropdownMenu(menu, { menu = false }) {
+                                        DropdownMenuItem({ Text("Your board: what matters most") }, { menu = false; screen = Screen.Board })
                                         DropdownMenuItem({ Text("See how your projects are doing") }, { menu = false; screen = Screen.Dashboard })
                                         DropdownMenuItem({ Text("Leftover AI allowance") }, { menu = false; screen = Screen.Allowance })
                                         // X25519 needs Android 12; older phones keep the computer-only path.
@@ -1242,6 +1245,13 @@ class MainActivity : AppCompatActivity() {
                                 "it shares a secret, spends money, deletes something or reaches outside.",
                             fontSize = 15.sp, color = Body, lineHeight = 21.sp, modifier = side.padding(horizontal = 4.dp),
                         )
+                    }
+                    // Josh's board: drag milestones into the order he wants; Ferryman works in that order.
+                    item {
+                        Button(
+                            onClick = { screen = Screen.Board }, modifier = side.fillMaxWidth().height(52.dp),
+                            shape = RoundedCornerShape(16.dp),
+                        ) { Text("Your board: what matters most", fontSize = 16.sp) }
                     }
                     // How the projects are doing lives on the full dashboard; make it findable.
                     item {
@@ -1481,7 +1491,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     @Composable
-    private fun DashboardScreen() {
+    private fun DashboardScreen(page: String = "") {
         BackHandler { screen = Screen.Home }
         var loading by remember { mutableStateOf(true) }
         var failed by remember { mutableStateOf(false) }
@@ -1570,7 +1580,7 @@ class MainActivity : AppCompatActivity() {
                                 )
                             }
                         }
-                        loadUrl(Vault.base(ctx))
+                        loadUrl(Vault.base(ctx) + page)
                         web = this
                     }
                 },
