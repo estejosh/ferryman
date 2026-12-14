@@ -157,6 +157,8 @@ fn shown(card: &Value) -> Value {
     let keep = [
         "id",
         "project",
+        "project_short",
+        "color",
         "topic",
         "title",
         "walled",
