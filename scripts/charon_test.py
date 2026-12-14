@@ -414,6 +414,8 @@ out = charon.talk_requests()
 made = [c[c.index("--id") + 1] for c in calls if c[:2] == ("channel", "order")]
 assert made == ["talk-aaaaaaaa"], (made, out)
 assert ("--to", "charon") == tuple(calls[0][calls[0].index("--to"):calls[0].index("--to") + 2])
+# Chats sharing one seat are told apart by their [name]; a reply carries it back (Josh, 14 Dec).
+assert charon.caller_tag("ask: [Mint] where is the S4 key?") == "[mint] " and charon.caller_tag("ask: no tag") == ""
 calls.clear(); charon.talk_requests()
 assert not [c for c in calls if c[:2] == ("channel", "order")], "once per message"
 

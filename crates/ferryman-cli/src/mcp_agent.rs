@@ -957,6 +957,32 @@ pub struct Agent {
     pub admin: bool,
     /// The guide has been sent with a `ferry_join` already.
     pub guided: std::sync::atomic::AtomicBool,
+    /// Which of the chats sharing this seat is calling (`caller`, e.g. "mint"). Josh, 14 Dec:
+    /// "each project even if same name, should have a way to differentiate itself so requests
+    /// do not get ignored". Items tagged for another caller are not shown to this one.
+    pub caller: Option<String>,
+}
+
+/// The `[name]` a text starts with, lowercased, when it is a caller tag.
+#[must_use]
+pub fn caller_tag(text: &str) -> Option<String> {
+    let rest = text.trim_start().strip_prefix('[')?;
+    let tag = &rest[..rest.find(']')?];
+    valid_caller(tag).then(|| tag.to_ascii_lowercase())
+}
+
+fn valid_caller(name: &str) -> bool {
+    (1..=32).contains(&name.len()) && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+}
+
+/// `text` with the caller's tag in front, unless it already has one.
+#[must_use]
+pub fn tag_for(caller: &str, text: &str) -> String {
+    if caller_tag(text).is_some() {
+        text.to_string()
+    } else {
+        format!("[{caller}] {text}")
+    }
 }
 
 impl Agent {
@@ -976,6 +1002,7 @@ impl Agent {
             me,
             admin,
             guided: std::sync::atomic::AtomicBool::new(false),
+            caller: None,
         })
     }
 
@@ -1075,6 +1102,15 @@ impl Agent {
                     self.me
                 ),
             )),
+        }
+    }
+
+    /// Whether a message is for the chat calling: untagged ones are for every chat on the
+    /// seat, a tagged one only for its caller. With no caller named, everything shows.
+    fn for_caller(&self, m: &Message) -> bool {
+        match (&self.caller, caller_tag(&message_text(m))) {
+            (Some(me), Some(tag)) => *me == tag,
+            _ => true,
         }
     }
 
@@ -1623,6 +1659,7 @@ impl Agent {
                 m.created_at > since
                     && !is_me(&m.sender, &self.me)
                     && ferryman_channel::addressed_to(&m.recipient, &self.me)
+                    && self.for_caller(m)
             })
             .map(|m| json!({ "from": m.sender, "text": short(&message_text(m), 160) }))
             .collect();
@@ -2641,7 +2678,7 @@ impl Agent {
         let now = Utc::now();
         let mut mine: Vec<Message> = ferryman_channel::list_messages(route)?
             .into_iter()
-            .filter(|m| !m.sender.eq_ignore_ascii_case(&self.me))
+            .filter(|m| !m.sender.eq_ignore_ascii_case(&self.me) && self.for_caller(m))
             .filter(|m| {
                 let direct = m.recipient.eq_ignore_ascii_case(&self.me);
                 let broadcast = m.recipient == "all";
@@ -3436,6 +3473,10 @@ impl AllProjects {
                     "project".into(),
                     json!({ "type": "string", "description": "which project, from ferry_join" }),
                 );
+                props.insert(
+                    "caller".into(),
+                    json!({ "type": "string", "description": "your chat's own short name (e.g. mint), when several chats share this seat: tags what you send, shows you only what is for you" }),
+                );
             }
         }
         all
@@ -3455,6 +3496,31 @@ impl AllProjects {
             .as_object_mut()
             .and_then(|map| map.remove("project"))
             .and_then(|v| v.as_str().map(String::from));
+        let caller = args
+            .as_object_mut()
+            .and_then(|map| map.remove("caller"))
+            .and_then(|v| v.as_str().map(|c| c.trim().to_ascii_lowercase()))
+            .filter(|c| !c.is_empty());
+        if let Some(c) = &caller {
+            if !valid_caller(c) {
+                return Err(bad(
+                    "caller is a short name: letters, digits and dashes, at most 32",
+                ));
+            }
+            // What this chat writes carries its name, so answers can find their way back.
+            let field = match name {
+                "ferry_talk" => "text",
+                "ferry_ask_human" | "ferry_orders" => "title",
+                _ => "",
+            };
+            if let Some(text) = args
+                .get(field)
+                .and_then(Value::as_str)
+                .map(|t| tag_for(c, t))
+            {
+                args[field] = json!(text);
+            }
+        }
         let open = self.open();
         if name == "ferry_join" && project.is_none() {
             return self.join_all(&open, arg_str(&args, "since"), &args);
@@ -3472,7 +3538,8 @@ impl AllProjects {
             return self.join_request(id, &args);
         }
         let (route, _) = self.pick(&open, project.as_deref())?;
-        let agent = Agent::new(route, &self.me, self.admin)?;
+        let mut agent = Agent::new(route, &self.me, self.admin)?;
+        agent.caller = caller;
         // The guide goes out once per connection, not once per project.
         if self.guided.load(std::sync::atomic::Ordering::Relaxed) {
             agent

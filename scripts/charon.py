@@ -1114,6 +1114,14 @@ PERSON_CHATS = ("claude-ai-josh", "hone-chat")   # chat seats that speak for Jos
 DUP_DAYS, DUP_RATIO = 14, 0.9                    # how far back, and how alike, a repeat request is
 
 
+def caller_tag(text):
+    """The `[name]` of the chat that asked (Josh, 14 Dec: chats sharing one seat are told apart by it),
+    as "[name] " to put in front of a reply, or "" when the request had none."""
+    first = re.sub(r"^\s*#*\s*(ask|route)\s*:\s*", "", (text or "").strip(), flags=re.I)
+    m = re.match(r"\[([A-Za-z0-9-]{1,32})\]", first)
+    return f"[{m.group(1).lower()}] " if m else ""
+
+
 def plain(text):
     """A request's first line in words Josh reads (rule 317): no ids, paths, or [project] tags."""
     first = (text or "").strip().splitlines()[0] if (text or "").strip() else ""
@@ -1222,7 +1230,7 @@ def tell_requester(ch, tid):
         return
     said = result_text(ch, tid)
     ferry("channel", "send", "--from", "charon", "--to", who, "--body",
-          f"Done: {plain(order_text(ch, orig))} (your request {orig}). {said[:900]}", ch=ch)
+          caller_tag(order_text(ch, orig)) + f"Done: {plain(order_text(ch, orig))} (your request {orig}). {said[:900]}", ch=ch)
 
 
 def hops(tid):
@@ -1644,7 +1652,9 @@ def talk_requests():
             pl = m.get("payload") or {}
             text = " ".join(str(pl.get("text") or pl.get("q") or "").split())
             f = scratch(f"{tid}.md", f"ask: {sender} asked {to} by message and had no answer in {TALK_MIN} min: "
-                                     f"{text[:300]}\n\n{text}\n\nAnswer {sender} with ferry talk, or route it.\n")
+                                     f"{text[:300]}\n\n{text}\n\nAnswer {sender} with ferry talk, or route it"
+                                     + (f", starting the reply with {caller_tag(text).strip()} so it reaches the chat that asked"
+                                        if caller_tag(text) else "") + ".\n")
             try:
                 ok, out = ferry("channel", "order", "--id", tid, "--to", "charon", "--task-file", str(f),
                                 "--agent", "charon", "--priority", "high", ch=ch)
