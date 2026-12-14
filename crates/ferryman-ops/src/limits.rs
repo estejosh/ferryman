@@ -46,6 +46,10 @@ pub struct Limits {
     pub reserve: Option<f64>,
     /// `usage_file`: subscription windows, as the allowance reader writes them.
     pub usage_file: Option<PathBuf>,
+    /// `board_file`: the owner's ranking of projects (`{"projects": [{"project", "rank"}],
+    /// "saved_at"}`, rank 1 first), which orders routine work between projects. See
+    /// [`board_ranks`].
+    pub board_file: Option<PathBuf>,
     /// `engine.<name>.reserve`.
     pub reserves: HashMap<String, f64>,
     /// `engine.<name>.allowance`: one id, or a JSON array of ids, in the usage file.
@@ -70,6 +74,7 @@ impl Limits {
         let mut limits = Self {
             reserve: get("reserve").map(|v| share(v, "reserve")).transpose()?,
             usage_file: get("usage_file").map(PathBuf::from),
+            board_file: get("board_file").map(PathBuf::from),
             ..Self::default()
         };
         for spec in engines {
@@ -329,6 +334,51 @@ pub fn describe(
     lines
 }
 
+/// A board saved longer ago than this is not followed: the order is the old one again.
+pub const BOARD_STALE_DAYS: i64 = 30;
+
+/// Each project's rank on the owner's board (1 matters most), from `board_file`.
+///
+/// Josh, 14 Dec (q330): the order he drags his board into steers which routine work gets
+/// engines and limits first. Empty, so the order is what it was without a board, when no
+/// file is set, it cannot be read, or it was saved more than [`BOARD_STALE_DAYS`] ago; the
+/// reason is logged, and work never waits for a board.
+#[must_use]
+pub fn board_ranks(limits: &Limits, now: DateTime<Utc>) -> HashMap<String, usize> {
+    let Some(path) = &limits.board_file else {
+        return HashMap::new();
+    };
+    let parsed = std::fs::read_to_string(path).ok().and_then(|text| {
+        serde_json::from_str::<serde_json::Value>(text.trim_start_matches('\u{feff}')).ok()
+    });
+    let Some(value) = parsed else {
+        tracing::debug!(
+            "board order not read from {}: work keeps its usual order",
+            path.display()
+        );
+        return HashMap::new();
+    };
+    let saved = value["saved_at"]
+        .as_str()
+        .and_then(|at| at.parse::<DateTime<Utc>>().ok());
+    if saved.is_some_and(|at| now - at > Duration::days(BOARD_STALE_DAYS)) {
+        tracing::info!(
+            "board order in {} is over {BOARD_STALE_DAYS} days old: not followed",
+            path.display()
+        );
+        return HashMap::new();
+    }
+    value["projects"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|p| {
+            let rank = usize::try_from(p["rank"].as_u64()?).ok()?;
+            Some((p["project"].as_str()?.to_string(), rank))
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -433,6 +483,30 @@ mod tests {
         }
         let (reserved, paced) = held(&[s], &limits, &ledger, now, true);
         assert!(reserved.is_empty() && paced.is_empty());
+    }
+
+    #[test]
+    fn the_board_ranks_projects_unless_it_is_missing_or_stale() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("board.json");
+        let limits = Limits {
+            board_file: Some(file.clone()),
+            ..Limits::default()
+        };
+        let now: DateTime<Utc> = "2026-12-14T19:00:00Z".parse().unwrap();
+        assert!(
+            board_ranks(&limits, now).is_empty(),
+            "no file: the usual order"
+        );
+        std::fs::write(&file, r#"{"saved_at":"2026-12-14T12:00:00Z","projects":[{"project":"otica","rank":1},{"project":"hone","rank":2}]}"#).unwrap();
+        let ranks = board_ranks(&limits, now);
+        assert_eq!((ranks["otica"], ranks["hone"]), (1, 2));
+        assert!(
+            board_ranks(&limits, now + Duration::days(31)).is_empty(),
+            "stale"
+        );
+        std::fs::write(&file, "not json").unwrap();
+        assert!(board_ranks(&limits, now).is_empty(), "unreadable");
     }
 
     #[test]
