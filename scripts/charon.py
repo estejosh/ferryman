@@ -1118,7 +1118,7 @@ def caller_tag(text):
     """The `[name]` of the chat that asked (Josh, 14 Dec: chats sharing one seat are told apart by it),
     as "[name] " to put in front of a reply, or "" when the request had none."""
     first = re.sub(r"^\s*#*\s*(ask|route)\s*:\s*", "", (text or "").strip(), flags=re.I)
-    m = re.match(r"\[([A-Za-z0-9-]{1,32})\]", first)
+    m = re.match(r"\[([A-Za-z0-9.-]{1,32})\]", first)
     return f"[{m.group(1).lower()}] " if m else ""
 
 

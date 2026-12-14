@@ -972,7 +972,7 @@ pub fn caller_tag(text: &str) -> Option<String> {
 }
 
 fn valid_caller(name: &str) -> bool {
-    (1..=32).contains(&name.len()) && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+    (1..=32).contains(&name.len()) && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.')
 }
 
 /// `text` with the caller's tag in front, unless it already has one.
@@ -3504,7 +3504,7 @@ impl AllProjects {
         if let Some(c) = &caller {
             if !valid_caller(c) {
                 return Err(bad(
-                    "caller is a short name: letters, digits and dashes, at most 32",
+                    "caller is a short name: letters, digits, dots and dashes, at most 32",
                 ));
             }
             // What this chat writes carries its name, so answers can find their way back.
