@@ -1559,6 +1559,15 @@ charon.gone = lambda alias: alias == "Ichabod"
 assert "not started, Ichabod has not run" in charon.talk_status(FR, "claude-ai-josh", f"is {O}42 not started?")[0]
 charon.gone = REAL_GONE
 
+# An order already waiting with the wrong machine moves once; one that is held or paused stays.
+charon.gone = lambda alias: False
+for tid, extra in (("mp1-r", ()), ("mp2-r", ("claim.ichabod-grouchly-swarm.json",)), ("mp3-r", ("interrupt.charon.json",))):
+    filed(FR, tid, "host the API on ferryvps", to="ichabod-grouchly-swarm", by="charon")
+    for f in extra:
+        (charon.COMMS / FR / "tasks" / tid / f).write_text("{}")
+calls.clear()
+out = [x for x in charon.misplaced() if x.startswith("mp")]
+assert out == ["mp1-r: moved to Ichabod as mp1-r-m"] and any("kill" in c and "mp1-r" in c for c in calls), out
 # A signed-out AI has no clock: "back at 13:37" was only the end of a cool-off (15 Dec).
 _run, _so, _eng = charon.subprocess.run, charon.signed_out, {"r": "cooling off: is logged out: Failed to authenticate"}
 charon.subprocess.run = lambda *a, **k: type("P", (), {"stdout": json.dumps([{"agent": "ichabod-beastly-swarm",

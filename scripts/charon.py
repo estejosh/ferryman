@@ -459,6 +459,45 @@ def hand_over_idle(t=None):
     return lines
 
 
+def misplaced():
+    """Move Charon's own queued orders away from an agent whose machine cannot do them. 15 Dec: 21 of 183
+    waited with the wrong one, from before Charon knew what each machine can reach; and a login that breaks
+    later leaves the same. An order someone holds, or that was paused, is left alone; each moves once."""
+    lines = []
+    for ch in sorted(os.listdir(COMMS)) if COMMS.is_dir() else []:
+        td_all = COMMS / ch / "tasks"
+        if not td_all.is_dir() or ch == "sem-ferryman":
+            continue
+        for tid in sorted(os.listdir(td_all)):
+            o = order_json(ch, tid)
+            at = next((a for a in MACHINE if ROUTABLE[a] == o.get("assigned_to")), None)
+            if not at or o.get("issued_by") != "charon" or tid.endswith("-m") or len(lines) >= REASSIGN_PER_PASS:
+                continue
+            names = os.listdir(td_all / tid)
+            if held(names) or killed(td_all / tid, names) or any(
+                    n.startswith(("result", "review", "interrupt", *DONE_MARKS)) for n in names):
+                continue
+            text = VPS_HOWTO.sub("", re.sub(r"^\W*(ask|vps)\s*:\s*", "", order_text(ch, tid) or "", flags=re.I))
+            if SAM_RE.search(text) or not needs(ch, text)[0]:
+                continue
+            ok, _ = able(ch, text)
+            if not ok or at in ok:
+                continue
+            new = f"{tid}-m"[:120]
+            f = scratch(f"{new}.md", f"{vps_howto(ch, text)}{text.strip()}\n\nFrom Ferryman: moved from {at}, whose machine cannot "
+                                     f"reach what this needs. Original order: {tid} in {ch}.\n")
+            try:
+                sent, out = ferry("channel", "order", "--id", new, "--to", ROUTABLE[ok[0]], "--task-file", str(f),
+                                  "--requires-review", "--agent", "charon", ch=ch)
+            finally:
+                f.unlink(missing_ok=True)
+            if sent or "exists" in out:
+                sent, out = ferry("channel", "interrupt", "--agent", "charon", "--order", tid, "--action", "kill",
+                                  "--note", f"moved to {ok[0]} as {new}: this machine cannot reach what it needs", ch=ch)
+            lines.append(f"{tid}: moved to {ok[0]} as {new}" if sent else f"{tid}: could not move to {ok[0]} ({out[-100:]})")
+    return lines
+
+
 def heartbeat():
     """Charon's liveness: hold Marvin as 'charon' and touch it every wake, so ferry_primary
     shows Charon alive for the projects it leads. Best effort: a missed touch is fixed on the
@@ -3387,7 +3426,7 @@ def deadlines():
         return {"ran": False, "why": "stopped"}
     with exclusive():
         try_machine()
-        lines = start_parked() + access_pass() + check_taps() + carry_answers() + reraise() + hand_over_idle() + split_big() + stuck_routed() + stuck_requests() + decide_asks() + talk_requests() + daily_health() + signin_cards() + cards()
+        lines = start_parked() + access_pass() + check_taps() + carry_answers() + reraise() + hand_over_idle() + misplaced() + split_big() + stuck_routed() + stuck_requests() + decide_asks() + talk_requests() + daily_health() + signin_cards() + cards()
         steps_path = STATE / "deadlines.json"
         try:
             steps = json.loads(steps_path.read_text())
