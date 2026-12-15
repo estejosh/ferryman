@@ -1781,7 +1781,9 @@ mod tests {
     fn a_check_red_before_the_change_is_the_projects_debt_not_the_changes() {
         let dir = repo();
         let base = git(dir.path(), &["rev-parse", "HEAD"]).unwrap();
-        let check: Vec<String> = ["test", "-f", "ok"].map(String::from).to_vec();
+        let check: Vec<String> = ["git", "cat-file", "-e", "HEAD:ok"]
+            .map(String::from)
+            .to_vec();
         assert!(fails_at(dir.path(), &base, &check, Duration::from_secs(30)));
         std::fs::write(dir.path().join("ok"), "").unwrap();
         git(dir.path(), &["add", "ok"]).unwrap();
