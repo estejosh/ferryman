@@ -719,9 +719,9 @@ assert charon.josh_mark(CC, "j5") == f"josh:1:{charon.CODE_RULES}" and charon.jo
 out = run([handin("m1")], model=[{"id": "m1", "verdict": "accept", "note": "a() returns 1 as asked; callers unchanged"}])
 assert asked and asked[0]["diff"] == PATCH and asked[0]["code"], "the model reads the diff of gated code"
 rv = next(c for c in calls if c[:2] == ("channel", "review"))
-assert "--accept" in rv and "Merging stays with Josh." in rv[rv.index("--notes") + 1], rv
+assert "--accept" in rv and "Ferryman merges it once its tests pass." in rv[rv.index("--notes") + 1], rv
 assert not any("merge" in a for c in calls for a in c if not a.startswith("Charon:")), "an accept is never a merge"
-assert "m1: code accepted" in out[0] and any("ready for you to merge" in n for n in notes_sent), (out, notes_sent)
+assert "m1: code accepted" in out[0] and not any("ready for you to merge" in n for n in notes_sent), (out, notes_sent)
 out = run([handin("m2")], model=[{"id": "m2", "verdict": "send_back", "note": "src/lib.rs: a() now returns u8 but callers expect ()"}])
 rv = next(c for c in calls if c[:2] == ("channel", "review"))
 assert "--accept" not in rv and "callers expect" in rv[rv.index("--notes") + 1] and "m2: code sent back" in out[0], out

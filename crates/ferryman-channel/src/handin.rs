@@ -726,6 +726,47 @@ pub struct Entry {
     pub files: usize,
     pub branch: String,
     pub path: PathBuf,
+    /// The verdict that lets this exact hand-in be landed, when there is one. See [`approval`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub approval: Option<Approval>,
+}
+
+/// A signed yes on a hand-in, by someone other than whoever made it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Approval {
+    pub by: String,
+    pub at: DateTime<Utc>,
+    pub notes: String,
+}
+
+/// The newest verdict on the newest result, if it is a yes that covers this hand-in: given
+/// after the hand-in was signed (a patch replaced since is not what was read), by neither the
+/// agent that did the work nor the one that signed the patch, on an order nobody stopped.
+/// `read_task` has already dropped verdicts whose signature or authority does not hold.
+fn approval(route: &ProjectRoute, manifest: &Manifest) -> Option<Approval> {
+    let task = crate::read_task(route, &manifest.order).ok()?;
+    if !task.kills.is_empty() {
+        return None;
+    }
+    let result = task.results.iter().max_by_key(|r| r.revision)?;
+    let review = task
+        .reviews
+        .iter()
+        .max_by_key(|r| (r.revision, r.reviewed_at))?;
+    let signer = review.signed_by.as_deref().unwrap_or(&review.reviewer);
+    let own = |name: &str| {
+        name.eq_ignore_ascii_case(&result.agent) || name.eq_ignore_ascii_case(&manifest.agent)
+    };
+    (review.accepted
+        && review.revision == result.revision
+        && review.reviewed_at > manifest.created_at
+        && !own(&review.reviewer)
+        && !own(signer))
+    .then(|| Approval {
+        by: review.reviewer.clone(),
+        at: review.reviewed_at,
+        notes: review.notes.clone().unwrap_or_default(),
+    })
 }
 
 fn signature_label(check: &SignatureCheck) -> &'static str {
@@ -804,6 +845,7 @@ fn list_one(route: &ProjectRoute, dir: &Path, entries: &mut Vec<Entry>) {
             files: manifest.files.len(),
             branch: manifest.branch.clone(),
             path: folder,
+            approval: approval(route, &manifest),
         });
     }
 }
@@ -1277,6 +1319,70 @@ mod tests {
 
         let twice = accept(&fleet.route, &work, "o-5", &fleet.josh, &mine, false, false);
         assert!(twice.unwrap_err().to_string().contains("already accepted"));
+    }
+
+    #[test]
+    fn only_a_later_yes_from_someone_else_approves_a_hand_in() {
+        let fleet = fleet();
+        let (repo, base) = worker_checkout(&fleet);
+        let work = fleet.dir.path().join("work").join("proj");
+        make(&fleet, &fleet.worker, "o-9", &repo, Some(&base)).unwrap();
+        let order: crate::Order = serde_json::from_value(serde_json::json!({
+            "id": "o-9", "project_id": "proj", "issued_by": "josh", "assigned_to": "worker",
+            "requires_approval": false, "requires_review": true, "depends_on": [],
+            "payload": {"task": "do the thing"}, "created_at": Utc::now(),
+        }))
+        .unwrap();
+        let dir = fleet.route.communications.join("tasks").join("o-9");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("order.json"), serde_json::to_vec(&order).unwrap()).unwrap();
+        let mut result = crate::TaskResult {
+            order_id: "o-9".into(),
+            agent: "worker".into(),
+            revision: 1,
+            submitted_at: Utc::now(),
+            payload: serde_json::json!({"output": "done"}),
+            signed_by: None,
+            signature: None,
+        };
+        fleet.worker.sign_result(&mut result);
+        fs::write(
+            dir.join("result.worker.001.json"),
+            serde_json::to_vec(&result).unwrap(),
+        )
+        .unwrap();
+        let say = |who: &AgentIdentity, accepted: bool, at: DateTime<Utc>, forge: bool| {
+            let mut review = crate::Review {
+                order_id: "o-9".into(),
+                revision: 1,
+                reviewer: who.name().into(),
+                reviewed_at: at,
+                accepted,
+                notes: Some("read it".into()),
+                signed_by: None,
+                signature: None,
+            };
+            who.sign_review(&mut review);
+            if forge {
+                review.accepted = !accepted;
+            }
+            fs::write(
+                dir.join("review.001.json"),
+                serde_json::to_vec(&review).unwrap(),
+            )
+            .unwrap();
+            list(&fleet.route, &work).unwrap()[0].approval.clone()
+        };
+        let later = Utc::now() + chrono::Duration::seconds(5);
+        let earlier = Utc::now() - chrono::Duration::hours(1);
+        assert_eq!(say(&fleet.josh, true, later, false).unwrap().by, "josh");
+        assert!(say(&fleet.josh, false, later, false).is_none(), "a no");
+        assert!(say(&fleet.josh, false, later, true).is_none(), "forged");
+        assert!(
+            say(&fleet.josh, true, earlier, false).is_none(),
+            "old patch"
+        );
+        assert!(say(&fleet.worker, true, later, false).is_none(), "its own");
     }
 
     #[test]

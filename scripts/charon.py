@@ -653,8 +653,8 @@ PER_WAKE_ITEMS = 6            # the default; limits() may set per_wake_items
 # project's quality gate runs first, with no model: the worker ran it on the hand-in
 # (evidence::project_gate and run_check, docs/QUALITY_GATE.md) and signed what it found into the
 # result's evidence. A failing check sends the work back by name. Work that passed is read by the model
-# for faults only. What only Josh should judge goes to him unread. Accepting never merges: merging
-# code stays his.
+# for faults only. What only Josh should judge goes to him unread. Accepting never merges by itself:
+# fastlane.py, plain code, lands what was accepted once its tests pass.
 DIFF_CAP = 20_000             # characters of hand-in patch the model reads; a bigger change goes to Josh
 SENSITIVE_PATH = re.compile(r"secret|token|passw|credential|passkey|sign|auth|(^|[/_.-])keys?([/_.-]|$)|\.env\b|"
                             r"(^|/)\.(github|forgejo|gitea|gitlab)/|(^|/)\.?ci[/.-]|release|deploy|selfheal|"
@@ -1045,14 +1045,13 @@ def act(v, d, josh):
         # ("only Ash", "Cerberus only"), which is not a reason: route it.
         return leave_request(ch, tid, d, note)
     if verdict == "accept":
-        # Never a merge: an accept signed by Charon is not the master's key, so nothing auto-merges it,
-        # and accepted code waits for Josh to merge it.
+        # The merge is not the model's: fastlane.py lands accepted code once its tests pass on main
+        # (SYSTEMDIRECTIVES v26, and Josh, 15 Dec). Until then accepted code waited for nobody.
         ok, o = ferry("channel", "review", tid, "--accept", "--notes", f"Charon: {note}"
-                      + (" Merging stays with Josh." if code else ""), ch=ch)
+                      + (" Ferryman merges it once its tests pass." if code else ""), ch=ch)
         if ok:
             tell_requester(ch, tid)
             if code:
-                josh.append(f"{tid} ({short_ch(ch)}): accepted by Charon, ready for you to merge")
                 return f"{tid}: code accepted ({note})"
             return f"{tid}: accepted ({note})"
         return ask_josh(ch, tid, f"accept not filed: {note}")
