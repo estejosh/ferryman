@@ -1484,6 +1484,7 @@ assert charon.needs(CH, "ask: [bullship] deploy guest play")[0] == {"ssh:bullshi
 assert charon.needs(CH, "fix the n8n tunnel on grouchly to ferryvps")[0] == {"n8n"}
 assert charon.needs(CH, "vps: let the n8n on ferryvps reach the relay")[0] == {"ssh:ferryvps-ops"}
 assert charon.needs(CH, "bridge down: 14403 on grouchly (nebra's recorder uses it)")[0] == set(), "an aside is not the job"
+assert charon.needs(CH, "review, merge, push ash/zk-recorder-nebra-1213")[0] == {"merge"}, "a branch name is not a machine"
 # Each job to a machine that has what it needs, whoever was suggested.
 charon.gone = lambda alias: False
 for i, (t, to) in enumerate((("flash the Flipper with the new build", "ichabod-grouchly-swarm"),

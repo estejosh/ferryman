@@ -1314,7 +1314,7 @@ VPS_LOGIN = re.compile(r"\bssh\s+ferryvps|\bferryvps-(?!heartbeat)[a-z]+\b|\bacc
 GROUCHLY_JOB = re.compile(r"\b(grouchly|n8n|devbridge|gpsd)\b", re.I)
 # In the first line only: a board or a tool named somewhere in the body is usually just mentioned.
 IN_TITLE = (("usb:flipper", r"\bflipper\b"), ("usb:heltec", r"\bheltec\b"), ("usb:sensecap", r"\bsensecap\b"),
-            ("ssh:nebra", r"\bnebra\b"), ("storage", r"\bs4\b|\bmega (storage|object)|object storage"),
+            ("ssh:nebra", r"(?<![\w/-])nebra\b(?!-)"), ("storage", r"\bs4\b|\bmega (storage|object)|object storage"),
             ("gpu", r"\b(gpu|3090|cuda|comfyui)\b"), ("n8n", r"\bn8n\b"), ("windows", r"\bwindows (build|app|installer|service)\b"),
             ("android build", r"\b(apk|gradle|android)\b"), ("merge", r"\b(merge|land)\b"))
 SOFT = {"android build", "windows"}                 # better there, but not a reason to call a job impossible
@@ -1364,7 +1364,7 @@ def needs(ch, text):
             (better if need in SOFT else must).add(need)
     if any(n.startswith("ssh:") for n in must):
         must.discard("n8n")                         # the server runs an n8n of its own
-    if "ssh:nebra" in must and (grouchly or "merge" in must) and not re.search(r"\bnebra\b(?!['\u2019]s)", title, re.I):
+    if "ssh:nebra" in must and (grouchly or "merge" in must) and not re.search(r"(?<![\w/-])nebra\b(?!-)(?!['\u2019]s)", title, re.I):
         must.discard("ssh:nebra")                   # "nebra's recorder, on grouchly" is grouchly's work
     if grouchly and not must:
         better.add("linux")
