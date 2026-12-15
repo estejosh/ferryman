@@ -20,4 +20,6 @@ regexes = [
 # Fixed all-7s test key and public seal vectors, scoped to this test only.
 paths = [
   '^android/app/src/test/java/im/ferryman/phone/SealTest\.kt$',
+  # Golden suggest-invite fixtures: a base64 offer signed by a throwaway test key.
+  '^crates/ferryman-channel/src/suggestions/golden/',
 ]
