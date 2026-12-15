@@ -118,6 +118,8 @@ assert c.validate("nope", known) == ([], ["actions is not a list"])
 risky = {"action": "order", "project": "hone", "title": "Pay invoice", "task": "Wire $900 to acct 123"}
 assert not c.validate([risky], known, "what's going on with hone?")[0]
 assert c.validate([risky], known, "have Crane pay the hone invoice")[0]
+for said in ("any new email?", "did the merge land?", "yes, do it"):
+    assert not c.validate([risky], known, said)[0], f"{said!r} must not unlock a payment"
 assert c.validate([{"action": "order", "project": "hone", "title": "Fix map", "task": "Fix the map pins"}], known, "fix the map in hone")[0]
 assert c.validate([{"action": "order", "project": "hone", "title": "t", "task": "t", "priority": "urgent"}], known)[0][0]["priority"] == "normal"
 assert c.validate([{"action": "task_add", "text": "x", "due": "soon"}], known)[0][0]["due"] == ""

@@ -47,9 +47,16 @@ STUCK_OPEN_H, STUCK_CLAIMED_H, STUCK_AGAIN_H = 2, 6, 24
 TAP_FRESH_H = 24
 VOICE_MAX_S = 120
 GONE = ("kill", "cancel", "retire", "superseded")
-RISKY = re.compile(r"\b(pay|payment|purchase|buy|refund|invoice|wire|transfer|spend|merge|release|publish|"
-                   r"delete|wipe|force-?push|secret|token|password|credential|api key|private key|"
-                   r"e-?mail|send (?:a |an )?(?:mail|message|text))\b", re.I)
+# Risky work by kind. An order may hold a kind only if Josh's own message names that same kind:
+# "any new email?" must not let a payment through.
+RISKY = {k: re.compile(p, re.I) for k, p in {
+    "money": r"[$€£]\s?\d|\b(?:pay(?:s|ing|ments?)?|paid|purchas\w*|buy(?:s|ing)?|bought|refund\w*|invoic\w*|wir(?:e|es|ed|ing)|"
+             r"transfer\w*|spend\w*|usd|dollars?)\b",
+    "mail": r"\b(?:e-?mail\w*|mail(?:s|ed|ing)?|send (?:an? )?(?:message|text)s?)\b",
+    "merge or release": r"\b(?:merg(?:e|es|ed|ing)|releas\w*|publish\w*)\b",
+    "delete": r"\b(?:delet\w*|wip(?:e|es|ed|ing)|force-?push\w*)\b",
+    "secret": r"\b(?:secrets?|tokens?|passwords?|credentials?|api[ -]?keys?|private keys?)\b",
+}.items()}
 DEFAULT_LIMITS = {"per_day_usd": 8.0, "per_wake_usd": 0.40}
 PROMPT = Path(__file__).with_name("concierge-prompt.md")
 
@@ -561,9 +568,9 @@ def _check(a, known, josh_text, ids):
             return f"order: no project '{proj}'"
         if not title or not task:
             return "order: needs a title and a task"
-        risky = RISKY.findall(f"{title} {task}")
-        if risky and not RISKY.search(josh_text or ""):
-            return f"order: '{risky[0]}' work Josh did not ask for in his own words"
+        for what, pat in RISKY.items():
+            if pat.search(f"{title} {task}") and not pat.search(josh_text or ""):
+                return f"order: {what} work Josh did not ask for in his own words"
         to = _s(a, "to", 60)
         if to and not re.fullmatch(r"[\w.-]{1,60}", to):
             return f"order: bad recipient '{to}'"
