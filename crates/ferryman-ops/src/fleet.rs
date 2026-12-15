@@ -395,7 +395,9 @@ pub fn no_longer_served(route: &ProjectRoute, config: &AgentConfig) -> Option<St
 /// Put the projects a worker serves in the order the fleet's focus says to visit them:
 /// focus first, then normal (and every project the focus does not name), then background,
 /// then paused, and an archived project after them all. Within a tier the order the worker
-/// found them in is kept.
+/// found them in is kept. A project with an untaken high-priority order comes first; after
+/// that, the owner's board ranks (`board_file`, see [`crate::limits::board_ranks`]) come
+/// before the focus order.
 ///
 /// Called once at the top of every pass of the `--comms` and `--all-projects` loop, so a
 /// change of focus takes effect on the next pass and `max_parallel` goes to the focus
@@ -408,7 +410,12 @@ pub fn in_focus_order(
     focus: &ferryman_channel::focus::Focus,
     now: chrono::DateTime<chrono::Utc>,
 ) {
-    if !focus.is_set() {
+    // Josh's board order (q330): routine work goes to his higher-ranked projects first.
+    let ranks = served
+        .first()
+        .map(|(_, config)| crate::limits::board_ranks(&config.limits, now))
+        .unwrap_or_default();
+    if !focus.is_set() && ranks.is_empty() {
         return;
     }
     let ids: Vec<String> = served
@@ -420,6 +427,7 @@ pub fn in_focus_order(
         (
             ferryman_channel::ferry::is_archived(&route.communications, &route.project_id),
             !has_urgent_work(route),
+            ranks.get(&route.project_id).copied().unwrap_or(usize::MAX),
             order.iter().position(|id| *id == route.project_id),
         )
     });
