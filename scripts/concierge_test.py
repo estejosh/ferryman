@@ -115,6 +115,10 @@ assert [a["action"] for a in ok] == ["order", "remember", "task_add"], ok
 assert any("no project" in d for d in dropped), dropped
 assert ok[0]["priority"] == "high" and ok[2]["due"] == "2026-12-20"
 assert c.validate("nope", known) == ([], ["actions is not a list"])
+risky = {"action": "order", "project": "hone", "title": "Pay invoice", "task": "Wire $900 to acct 123"}
+assert not c.validate([risky], known, "what's going on with hone?")[0]
+assert c.validate([risky], known, "have Crane pay the hone invoice")[0]
+assert c.validate([{"action": "order", "project": "hone", "title": "Fix map", "task": "Fix the map pins"}], known, "fix the map in hone")[0]
 assert c.validate([{"action": "order", "project": "hone", "title": "t", "task": "t", "priority": "urgent"}], known)[0][0]["priority"] == "normal"
 assert c.validate([{"action": "task_add", "text": "x", "due": "soon"}], known)[0][0]["due"] == ""
 assert c.validate([{"action": "watch", "project": "hone", "id": "zz"}], known, ids={"hone": {"zz"}})[0]
