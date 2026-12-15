@@ -836,8 +836,13 @@ fn list_one(route: &ProjectRoute, dir: &Path, entries: &mut Vec<Entry>) {
             Ok((_, check, _)) => signature_label(&check),
             Err(_) => "invalid",
         };
+        let status = status_of(route, &folder, &manifest);
+        // Reading the order costs time, so only where the answer can matter.
+        let approval = (status == Status::Waiting && signature == "valid")
+            .then(|| approval(route, &manifest))
+            .flatten();
         entries.push(Entry {
-            status: status_of(route, &folder, &manifest),
+            status,
             order,
             agent: manifest.agent.clone(),
             signature,
@@ -845,7 +850,7 @@ fn list_one(route: &ProjectRoute, dir: &Path, entries: &mut Vec<Entry>) {
             files: manifest.files.len(),
             branch: manifest.branch.clone(),
             path: folder,
-            approval: approval(route, &manifest),
+            approval,
         });
     }
 }

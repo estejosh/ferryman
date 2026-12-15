@@ -23,7 +23,7 @@ import shutil
 import subprocess
 import sys
 import tomllib
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 ROOT = Path(os.environ.get("FERRYMAN_ROOT", "/mnt/nvme-storage/repos/ferry"))
@@ -33,6 +33,8 @@ TEST_SECS = 2700
 # Josh, 15 Dec: Birderlands deploys itself. Law and client work never leaves its own machine's hands.
 OWN_WAY = {"birderlands", "convergent", "convergent-cal", "counselflow", "law", "sem"}
 NOT_A_REVIEW = re.compile(r"\brouted to \w+ \(|^rejected by|^closed\b", re.I)
+# Reviewers used to merge by hand, often in another shape than the patch, and say so in the yes.
+BY_HAND = re.compile(r"\bmerged (?:cleanly )?(?:to|on|into|in|as)\b[^.;]{0,40}\b(?:main|master|[0-9a-f]{7,40})\b", re.I)
 JOSH_SAID = re.compile(r"^josh approved it", re.I)
 # The same areas Charon asks Josh about (charon.py SENSITIVE_PATH).
 SENSITIVE = re.compile(r"secret|token|passw|credential|passkey|sign|auth|(^|[/_.-])keys?([/_.-]|$)|\.env\b|"
@@ -45,6 +47,10 @@ PROGRAMS = {"cargo", "npm", "pnpm", "yarn", "go", "pytest", "make"}
 
 def stamp():
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def week_ago():
+    return (datetime.now(timezone.utc) - timedelta(days=7)).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def run(*cmd, cwd=None, timeout=300, env=None):
@@ -72,11 +78,14 @@ def verdict(project, entry, files):
         return "this project lands its own work"
     if NOT_A_REVIEW.search(notes):
         return "nobody has read it: the yes only passed the work on"
+    if BY_HAND.search(notes):
+        return "its reviewer merged it by hand"
     if entry["order"].startswith("improve-"):
         return "an improvement needs two keys"
     if entry.get("paused"):
         return "paused"
-    josh = JOSH_SAID.search(notes) or yes.get("by") == "josh"
+    # Only Charon passes on Josh's tap; from anyone else those words are just words.
+    josh = yes.get("by") == "josh" or yes.get("by") == "charon" and JOSH_SAID.search(notes)
     touchy = [f for f in files if SENSITIVE.search(f)]
     if touchy and not josh:
         return f"touches something only Josh approves: {touchy[0]}"
@@ -128,7 +137,7 @@ def prove(copy, commands):
 
 
 def ferry(*args, ws):
-    return run("ferry", *args, "--workspace", ws, cwd=ws, timeout=120)
+    return run("ferry", *args, "--workspace", ws, cwd=ws, timeout=600)
 
 
 def workspaces():
@@ -142,10 +151,8 @@ def workspaces():
     return found
 
 
-def paused(ws, order):
-    code, out = ferry("channel", "status", ws=ws)
-    m = re.search(r"(/\S+-ferryman)\b", out)
-    d = (Path(m.group(1)) if m else ROOT / "comms" / f"{ws.name}-ferryman") / "tasks" / order
+def paused(entry):
+    d = Path(entry["path"]).parent.parent / "tasks" / entry["order"]      # the channel it was handed in to
     for f in d.glob("interrupt*.json"):
         try:
             if json.loads(f.read_text(encoding="utf-8-sig")).get("action") in ("pause", "kill"):
@@ -190,6 +197,8 @@ def land(project, ws, url, entry, dry):
     if code:
         clash = ", ".join(git("diff", "--name-only", "--diff-filter=U")[1].splitlines()[:4])
         git("am", "--abort")
+        if entry["approval"]["at"] < week_ago():
+            return "old conflict", f"approved over a week ago and clashes with {branch}{' in ' + clash if clash else ''}; a head decides if it is still wanted"
         if dry:
             return "conflict", clash or out[-160:]
         return "conflict", back_to_author(ws, entry, f"{branch} has changed since, and the two clash"
@@ -265,6 +274,7 @@ def main(dry):
     except OSError:
         return                                             # the last pass is still testing
     tidy(dry)
+    hour_ago = (datetime.now(timezone.utc) - timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
     try:
         book = json.loads(STATE.read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -280,10 +290,12 @@ def main(dry):
             old = book.get(key) or {}
             if old.get("seen") == seen and old.get("what") != "waits":
                 continue                                   # settled: landed, there already, or sent back
+            if old.get("seen") == seen and old.get("at", "") > hour_ago and not dry:
+                continue                                   # testing the same wait every pass would never end
             why = verdict(project, e, [])
             if why:
                 continue
-            e["paused"] = paused(ws, e["order"])
+            e["paused"] = paused(e)
             if shutil.disk_usage(COPIES).free < 20 * 2**30:
                 print(f"{stamp()} under 20 GB free; nothing is merged until there is room", flush=True)
                 return

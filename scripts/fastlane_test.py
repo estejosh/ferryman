@@ -13,7 +13,7 @@ os.environ["FERRYMAN_ROOT"] = str(tmp / "root")
 spec = importlib.util.spec_from_file_location("fastlane", Path(__file__).with_name("fastlane.py"))
 lane = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(lane)
-YES = {"by": "reviewer", "at": "2026-12-15T10:00:00Z", "notes": "Charon: Checked the diff, no fault"}
+YES = {"by": "reviewer", "at": lane.stamp(), "notes": "Charon: Checked the diff, no fault"}
 entry = {"order": "o-1", "agent": "w", "status": "waiting", "signature": "valid", "approval": YES,
          "created_at": "2026-12-15T09:00:00Z"}
 v = lambda files=("src/a.rs",), project="demo", **k: lane.verdict(project, {**entry, **k}, files)  # noqa: E731
@@ -24,11 +24,15 @@ assert "nobody has read it" in v(approval={**YES, "notes": "Charon: routed to Ic
 assert v(approval={**YES, "notes": "Charon: the request is routed to the right page now"}) == ""
 assert "two keys" in v(order="improve-2026-w51-1")
 assert "own work" in v(project="birderlands")
+assert "by hand" in v(approval={**YES, "notes": "Merged to Forgejo main 4bddfd0 (burn1206)"})
+assert "by hand" in v(approval={**YES, "notes": "Merged in e6f7b8f; tests green."})
+assert v(approval={**YES, "notes": "Ready to be merged. Main is untouched."}) == ""
 assert v(status="accepted") == "done"
 assert v(paused=True) == "paused"
 assert "only Josh" in v(files=["src/auth.rs"])
 assert "only Josh" in v(files=["src/auth.rs"], approval={**YES, "by": "claude-ai-josh"})   # a chat head is not Josh
-assert v(files=["src/auth.rs"], approval={**YES, "notes": "Josh approved it"}) == ""
+assert v(files=["src/auth.rs"], approval={**YES, "by": "charon", "notes": "Josh approved it"}) == ""
+assert "only Josh" in v(files=["src/auth.rs"], approval={**YES, "notes": "Josh approved it"})        # anyone can write that
 assert lane.landed(["a", "b"], {"a", "b", "c"}, "x") and not lane.landed(["a", "z"], {"a"}, "x")
 assert not lane.landed([], set(), "x") and lane.landed([], set(), "")
 old = "1796259759288"
@@ -87,10 +91,18 @@ commit(work, "a.py", "four\n", "someone else")
 git(work, "push", "-q", "origin", "main")
 at = main_at()
 assert go(clash)[0] == "conflict" and main_at() == at and "a.py" in said[-1][-1]
+n = len(said)
+assert go({**clash, "approval": {**YES, "at": "2026-12-01T00:00:00Z"}})[0] == "old conflict" and len(said) == n
 commit(work, "bad.txt", "x\n", "main breaks by itself")
 git(work, "push", "-q", "origin", "main")
 n = len(said)
 what, why = go(handin("o-fine", "c.py", "c\n", "add c"))
 assert what == "waits" and "already fails" in why and len(said) == n   # not the author's fault
 assert go(handin("o-doc", "README.md", "hi\n", "docs"))[0] == "landed"  # nothing to test
+d = tmp / "ch" / "tasks" / "o-p"
+d.mkdir(parents=True)
+held = {"path": str(tmp / "ch" / "handins" / "o-p"), "order": "o-p"}
+assert not lane.paused(held)
+(d / "interrupt.1.json").write_text('{"action": "pause"}')
+assert lane.paused(held)
 print("fastlane_test: ok")
