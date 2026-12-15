@@ -30,6 +30,7 @@ mod allowance;
 mod apps;
 mod board;
 mod licence;
+mod phones;
 mod setup;
 
 const DASHBOARD_HTML: &str = include_str!("dashboard.html");
@@ -422,6 +423,9 @@ async fn require_session(
         .resolve(session_token(request.headers()))
         .is_some()
     {
+        if let Some(root) = ferryman_channel::ferry::find_root() {
+            phones::seen(&root.path, request.headers(), request.uri().path());
+        }
         return next.run(request).await;
     }
     (
@@ -1331,9 +1335,11 @@ async fn list_devices(
     headers: HeaderMap,
 ) -> Result<Json<Value>, DashboardError> {
     let current = session_identity(&state, &headers)?;
-    Ok(Json(
-        json!({ "devices": state.operators.devices(current.name()) }),
-    ))
+    let mut devices = json!(state.operators.devices(current.name()));
+    if let Some(root) = ferryman_channel::ferry::find_root() {
+        phones::describe(&root.path, &mut devices);
+    }
+    Ok(Json(json!({ "devices": devices })))
 }
 
 /// POST /api/auth/device/unpair - its fingerprint sign-in and notifications stop at once.
@@ -1403,6 +1409,9 @@ async fn device_approvals(
             StatusCode::UNAUTHORIZED,
             "this device is not paired".to_string(),
         ));
+    }
+    if let Some(root) = ferryman_channel::ferry::find_root() {
+        phones::seen(&root.path, &headers, "");
     }
     Ok(approvals(State(state)).await)
 }

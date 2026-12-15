@@ -2010,7 +2010,7 @@ async function wireDevices() {
   let list = [];
   try { list = (await api("/api/auth/devices")).devices || []; } catch (_) { return; }
   box.innerHTML = list.length ? `Paired phones: ${list.map((d) =>
-    `${esc(d.label)} (${esc(String(d.paired_at).slice(0, 10))}) <button class="btn" data-unpair="${esc(d.id)}">Unpair</button>`).join(" ")}` : "";
+    `${esc(d.label)} (${esc(String(d.paired_at).slice(0, 10))}${d.build ? `, app version ${esc(d.build)}, heard ${esc(ago(d.seen_at))}` : ""}) <button class="btn" data-unpair="${esc(d.id)}">Unpair</button>`).join(" ")}` : "";
   for (const btn of box.querySelectorAll("[data-unpair]")) {
     btn.addEventListener("click", async () => {
       btn.disabled = true;

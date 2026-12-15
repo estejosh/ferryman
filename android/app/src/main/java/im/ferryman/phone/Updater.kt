@@ -75,6 +75,8 @@ class InstallResult : BroadcastReceiver() {
         if (intent.getIntExtra(PackageInstaller.EXTRA_STATUS, -1) != PackageInstaller.STATUS_PENDING_USER_ACTION) return
         @Suppress("DEPRECATION")
         val confirm = intent.getParcelableExtra<Intent>(Intent.EXTRA_INTENT) ?: return
+        // Open in front of him: Android's one question, straight away (15 Dec: a notification was missed).
+        if (MainActivity.showing) runCatching { c.startActivity(confirm.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)); return }
         Updater.notify(c, "Ferry update ready", "Tap to install the new version.", confirm)
     }
 }

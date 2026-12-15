@@ -203,7 +203,7 @@ private class Drag(val id: String, val fromPage: Int, val fromAt: Int, val start
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun BoardScreen(m: BoardModel, back: () -> Unit, openWithFinger: () -> Unit, hintSeen: Boolean, sawHint: () -> Unit) {
+fun BoardScreen(m: BoardModel, back: (() -> Unit)?, openWithFinger: () -> Unit, hintSeen: Boolean, sawHint: () -> Unit) {
     val scope = rememberCoroutineScope()
     val haptic = LocalHapticFeedback.current
     val density = LocalDensity.current
@@ -225,7 +225,7 @@ fun BoardScreen(m: BoardModel, back: () -> Unit, openWithFinger: () -> Unit, hin
         }
     }
     LaunchedEffect(m.refused) { m.refused?.let { snack.showSnackbar(it); m.refused = null } }
-    BackHandler { if (search != null) search = null else back() }
+    BackHandler(search != null || back != null) { if (search != null) search = null else back?.invoke() }
 
     val board = m.board
     val columns = board?.order?.keys?.toList().orEmpty()
@@ -356,7 +356,8 @@ fun BoardScreen(m: BoardModel, back: () -> Unit, openWithFinger: () -> Unit, hin
         }
     }
 
-    Box(Modifier.fillMaxSize().safeDrawingPadding(), contentAlignment = Alignment.TopCenter) {
+    // In a tab the bottom bar already keeps clear of the navigation bar.
+    Box(Modifier.fillMaxSize().then(if (back == null) Modifier.statusBarsPadding().imePadding() else Modifier.safeDrawingPadding()), contentAlignment = Alignment.TopCenter) {
         Column(Modifier.widthIn(max = 600.dp).fillMaxSize()) {
             Header(
                 search = search, onType = { search = it }, onBack = back,
@@ -484,11 +485,12 @@ fun BoardScreen(m: BoardModel, back: () -> Unit, openWithFinger: () -> Unit, hin
 
 @Composable
 private fun Header(
-    search: String?, onType: (String) -> Unit, onBack: () -> Unit, onSearch: () -> Unit, showAi: Boolean, onShowAi: () -> Unit, onAi: () -> Unit, onCheck: () -> Unit,
+    search: String?, onType: (String) -> Unit, onBack: (() -> Unit)?, onSearch: () -> Unit, showAi: Boolean, onShowAi: () -> Unit, onAi: () -> Unit, onCheck: () -> Unit,
 ) {
     var menu by remember { mutableStateOf(false) }
     Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-        IconButton(onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back to questions", tint = Color.White) }
+        if (onBack != null) IconButton(onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back", tint = Color.White) }
+        else Spacer(Modifier.width(12.dp))
         if (search == null) Text(
             "Your board", Modifier.weight(1f).semantics { heading() }, fontSize = 24.sp, fontFamily = Display,
             fontWeight = FontWeight.Bold, color = Color.White,
