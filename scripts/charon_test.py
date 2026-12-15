@@ -1502,7 +1502,7 @@ for i, (t, to) in enumerate((("flash the Flipper with the new build", "ichabod-g
 machine_can("beastly", **{**BEASTLY, "usb__sensecap": True})
 filed(FR, "two1", "flash the Heltec and the Flipper, then pair the SenseCAP")
 calls.clear()
-charon.route(FR, "two1", "Ichabod", "flash the Heltec and the Flipper, then pair the SenseCAP", "n")
+charon.route(FR, "two1", "Ichabod", "flash the Heltec and the Flipper, then pair the SenseCAP", "n", approved=True)
 assert sent_to() == ["ichabod-grouchly-swarm"], sent_to()
 machine_can("beastly", **BEASTLY)
 # No machine can: the asker is told why, the request stays open, and it starts by itself when one can.
