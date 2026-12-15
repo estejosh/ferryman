@@ -1559,6 +1559,11 @@ charon.gone = lambda alias: alias == "Ichabod"
 assert "not started, Ichabod has not run" in charon.talk_status(FR, "claude-ai-josh", f"is {O}42 not started?")[0]
 charon.gone = REAL_GONE
 
+# A project that deploys itself: an old deploy order of its own is never moved to somebody who could run it.
+BL_OLD = "vps: deploy Birderlands server (88c036e)"
+assert charon.own_server_work("birderlands-ferryman", BL_OLD) and not charon.own_server_work(FR, "host the API on ferryvps")
+assert charon.stuck_move({"orders": [{"releases": [], "refusers": [], "to": "ichabod-grouchly-swarm"}]},
+                         {"to": "ichabod-grouchly-swarm", "ch": "birderlands-ferryman", "text": BL_OLD, "id": "v"}, {}) == (None, "wait")
 # An order already waiting with the wrong machine moves once; one that is held or paused stays.
 charon.gone = lambda alias: False
 for tid, extra in (("mp1-r", ()), ("mp2-r", ("claim.ichabod-grouchly-swarm.json",)), ("mp3-r", ("interrupt.charon.json",))):

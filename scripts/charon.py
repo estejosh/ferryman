@@ -478,7 +478,7 @@ def misplaced():
                     n.startswith(("result", "review", "interrupt", *DONE_MARKS)) for n in names):
                 continue
             text = VPS_HOWTO.sub("", re.sub(r"^\W*(ask|vps)\s*:\s*", "", order_text(ch, tid) or "", flags=re.I))
-            if SAM_RE.search(text) or not needs(ch, text)[0]:
+            if SAM_RE.search(text) or not needs(ch, text)[0] or own_server_work(ch, text):
                 continue
             ok, _ = able(ch, text)
             if not ok or at in ok:
@@ -1487,6 +1487,14 @@ DIRECT_TITLE = re.compile(r"\b(re)?deploy|ferryvps|\bserver\b|\bvps\b|\bpublish|
 NOT_DIRECT = re.compile(r"\b(spend|money|legal|delet\w+|lockout|firewall|dns)\b", re.I)
 
 
+def own_server_work(ch, text):
+    """Whether this is server work the project does itself, by Josh's word."""
+    must = needs(ch, text)[0]                        # "merge" too: only the head lands code, whoever deploys it
+    title = next((x for x in text.splitlines() if x.strip()), "")
+    return bool(must and all(n.startswith("ssh:") and n != "ssh:nebra" for n in must) and direct_access(ch, text)
+                and DIRECT_TITLE.search(title) and not NOT_DIRECT.search(title))
+
+
 def cannot_start(alias):
     """Why nobody can start work in this agent's line now, in plain words, or "" when it can."""
     ok, back = capacity().get(ROUTABLE[alias], (None, None))
@@ -1509,11 +1517,7 @@ def route(ch, tid, to, task, note, approved=False):
     # A worker's own rules say it never claims an `ask:` or `vps:` request. This is an order, so it must not look like one.
     task = re.sub(r"^\s*(ask|vps)\s*:\s*", "", task or "", flags=re.I) or task
     full = f"{task}\n{order_text(ch, tid) or ''}"
-    must = needs(ch, full)[0]                        # "merge" too: only the head lands code, whoever deploys it
-    server = must and all(n.startswith("ssh:") and n != "ssh:nebra" for n in must)
-    title = next((x for x in (task or "").splitlines() if x.strip()), "")
-    login = (direct_access(ch, order_text(ch, tid) or task)
-             if server and DIRECT_TITLE.search(title) and not NOT_DIRECT.search(title) else None)
+    login = own_server_work(ch, full) and direct_access(ch, order_text(ch, tid) or task)
     if login:                                         # before any tap: Josh already answered this one
         who = project_of(ch, order_text(ch, tid) or task)
         return close(ch, tid, f"Yours to do: Josh lets {who} work on its own server directly, so this is "
@@ -2157,6 +2161,8 @@ def stuck_move(g, canon, cap):
         return None, "wait"                         # SAM's work runs only on SAM's own AI (15 Dec: two were moved)
     tried = {a for f in g["orders"] for a in f["releases"] + f["refusers"]} | {canon["to"]}
     left = [(a, i) for a, i in ROUTABLE.items() if i not in tried and i not in OWN_AI]
+    if own_server_work(canon.get("ch", ""), canon.get("text") or ""):
+        return None, "wait"                         # the project deploys itself; moving this could put an old build back
     fit = able(canon.get("ch", ""), canon.get("text") or "")[0]
     if left and not [a for a, _ in left if a in fit]:
         return None, "wait"                         # the others cannot do it at all; it stays where it can be done
