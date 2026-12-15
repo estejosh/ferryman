@@ -222,6 +222,41 @@ def land(project, ws, url, entry, dry):
     return "landed", f"on {branch} as {head[:10]}"
 
 
+REMINDER = re.compile(r"^join-(.+?)-(\d{13})(?:-late(\d+))?(?:-[a-z])*$")
+
+
+def spent_reminders(open_ids, projects):
+    """Join-request jobs nobody needs: every one for a project that is set up, and all but the
+    newest reminder of one still unanswered (each escalation files another)."""
+    asked = {}
+    for oid in open_ids:
+        m = REMINDER.match(oid)
+        if m:
+            asked.setdefault((m[1], m[2]), []).append((int(m[3] or 0), oid))
+    out = {}
+    for (project, _), ids in asked.items():
+        ids.sort()
+        if project in projects:
+            out |= {oid: f"{project} is set up and has its own channel" for _, oid in ids}
+        else:
+            out |= {oid: f"a newer reminder about {project} is open ({ids[-1][1]})" for _, oid in ids[:-1]}
+    return out
+
+
+def tidy(dry):
+    comms = ROOT / "comms"
+    ids = []
+    for d in (comms / "ferryman-ferryman" / "tasks").glob("join-*"):
+        names = [f.name for f in d.iterdir()]
+        if "order.json" in names and not any(n.startswith(("result", "review", "interrupt")) for n in names):
+            ids.append(d.name)
+    projects = {d.name.removesuffix("-ferryman") for d in comms.glob("*-ferryman")}
+    for oid, why in spent_reminders(ids, projects).items():
+        code, out = (0, "") if dry else ferry("channel", "interrupt", "--agent", "charon", "--order", oid, "--action",
+                                              "kill", "--note", f"Closed, nothing to do: {why}.", ws=ROOT / "repos" / "ferryman")
+        print(f"{stamp()} {oid}: {'closed' if code == 0 else 'not closed, ' + out[-160:]}: {why}", flush=True)
+
+
 def main(dry):
     COPIES.mkdir(parents=True, exist_ok=True)
     lock = open(COPIES / "lock", "w")
@@ -229,6 +264,7 @@ def main(dry):
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
         return                                             # the last pass is still testing
+    tidy(dry)
     try:
         book = json.loads(STATE.read_text(encoding="utf-8"))
     except (OSError, ValueError):

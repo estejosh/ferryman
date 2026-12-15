@@ -31,6 +31,10 @@ assert "only Josh" in v(files=["src/auth.rs"], approval={**YES, "by": "claude-ai
 assert v(files=["src/auth.rs"], approval={**YES, "notes": "Josh approved it"}) == ""
 assert lane.landed(["a", "b"], {"a", "b", "c"}, "x") and not lane.landed(["a", "z"], {"a"}, "x")
 assert not lane.landed([], set(), "x") and lane.landed([], set(), "")
+old = "1796259759288"
+assert set(lane.spent_reminders([f"join-up-{old}-late3-r", f"join-up-{old}", "o-1"], {"up"})) == {f"join-up-{old}-late3-r", f"join-up-{old}"}
+assert set(lane.spent_reminders([f"join-a-b-{old}-late{n}" for n in (2, 10, 9)] + [f"join-a-b-{old}-h"], set())) == \
+    {f"join-a-b-{old}-late2", f"join-a-b-{old}-late9", f"join-a-b-{old}-h"}          # the newest one stays
 
 
 def git(d, *a):
