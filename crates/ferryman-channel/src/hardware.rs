@@ -72,7 +72,7 @@ pub fn matched(order: &Order) -> Vec<&'static str> {
     let first = text.lines().next().unwrap_or("");
     if first.contains("merge")
         && (first.contains(" pr ") || first.contains("pull request"))
-        && text.matches('`').count() % 2 == 0
+        && text.matches('`').count().is_multiple_of(2)
     {
         text = text.split('`').step_by(2).collect::<Vec<_>>().join(" ");
     }
