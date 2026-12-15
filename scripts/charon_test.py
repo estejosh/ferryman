@@ -1230,6 +1230,7 @@ calls.clear(); notes_sent.clear()
 charon.stuck_requests()
 rows = {r["kept"]: r for r in json.loads(charon.STUCK_FILE.read_text())["stuck"] if r["project"] == "stucktest"}
 assert set(rows) == {"a1-r", "d1-r", "g1", "s2"}, sorted(rows)
+assert rows["a1-r"]["needs_josh"] and not rows["d1-r"]["needs_josh"]
 assert "filed 3 times" in rows["a1-r"]["signals"] and "Needs your approval" in rows["a1-r"]["unblock"]
 closed = [c[2] for c in calls if c[:2] == ("channel", "submit")]
 assert "a2" in closed and "a3" in closed and "a1" not in closed, "a request and its own route are one filing"

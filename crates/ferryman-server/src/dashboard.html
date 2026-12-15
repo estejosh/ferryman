@@ -502,6 +502,7 @@ textarea.notes:focus{border-color:var(--accent-dim)}
       <button data-page="review">Needs review <span class="pill num" id="count-review">0</span></button>
       <button data-page="agents">Agents <span class="pill num" id="count-agents">0</span></button>
       <button data-page="roadmaps">Roadmaps</button>
+      <button data-page="stuck">Stuck</button>
       <button data-page="release">Release</button>
       <button data-page="chat">Conversation</button>
       <button data-page="teammates">Teammates</button>
@@ -2617,6 +2618,29 @@ pages.learnings = async () => {
         <div class="r">${l.source ? `<span class="badge">${esc(l.source)}</span>` : ""}</div>
       </div>`).join("") : `<div class="empty">Nothing learned yet.</div>`}
     </div>`;
+};
+
+pages.stuck = async () => {
+  const d = await api("/api/stuck");
+  const items = d.stuck || [];
+  const head = `<div class="head"><div><h1>Stuck</h1><p>Requests the fleet could not move on its own. Every 5 minutes Ferryman merges copies, moves a request to an agent that can do it, and files missing access. What is left here needs a look; the ones that need you say <b>Unblock</b>.</p></div></div>`;
+  if (!items.length) {
+    return head + `<div class="panel"><div class="empty">${esc(d.missing || "Nothing is stuck.")}</div></div>`;
+  }
+  const needs = items.filter((x) => x.needs_josh);
+  const row = (x) => `
+      <div class="row">
+        <div>
+          <div class="t">${esc(x.project)}: ${esc(x.title)} ${x.needs_josh ? `<span class="badge warn">needs you</span>` : ""}</div>
+          <div class="m">${esc((x.signals || []).join("; "))}. ${esc(x.cause)}.</div>
+          ${x.unblock ? `<div class="m"><b>Unblock:</b> ${esc(x.unblock)}</div>` : ""}
+          ${(x.done || []).length ? `<div class="m">Done: ${esc(x.done.join("; "))}</div>` : ""}
+          <div class="m" title="${esc((x.copies || []).join(", "))}">Order ${esc(x.kept)}</div>
+        </div>
+      </div>`;
+  return head + `
+    <div class="panel"><h2>Needs you (${needs.length})</h2>${needs.map(row).join("") || `<div class="empty">Nothing waits on you.</div>`}</div>
+    <div class="panel"><h2>Everything stuck (${items.length}, as of ${esc((d.at || "").slice(0, 16).replace("T", " "))} UTC)</h2>${items.filter((x) => !x.needs_josh).map(row).join("")}</div>`;
 };
 
 pages.roadmaps = async () => {

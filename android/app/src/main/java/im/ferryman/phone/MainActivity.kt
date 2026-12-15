@@ -137,6 +137,7 @@ sealed interface Screen {
     data object Home : Screen
     data object Dashboard : Screen
     data object Board : Screen
+    data object Stuck : Screen
     data object Allowance : Screen
 }
 
@@ -729,9 +730,9 @@ class MainActivity : AppCompatActivity() {
     @Composable
     private fun App() {
         Surface(Modifier.fillMaxSize(), color = Navy) {
-            if (screen == Screen.Dashboard || screen == Screen.Board) {
+            if (screen == Screen.Dashboard || screen == Screen.Board || screen == Screen.Stuck) {
                 // The board is the dashboard's own page, so drags save to the same order as the PC.
-                key(screen) { DashboardScreen(if (screen == Screen.Board) "#board" else "") }
+                key(screen) { DashboardScreen(when (screen) { Screen.Board -> "#board"; Screen.Stuck -> "#stuck"; else -> "" }) }
             } else {
                 // A column of readable width on a tablet or an unfolded phone, not lines a foot long.
                 Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
@@ -1209,6 +1210,7 @@ class MainActivity : AppCompatActivity() {
                                     DropdownMenu(menu, { menu = false }) {
                                         DropdownMenuItem({ Text("Your board: what matters most") }, { menu = false; screen = Screen.Board })
                                         DropdownMenuItem({ Text("See how your projects are doing") }, { menu = false; screen = Screen.Dashboard })
+                                        DropdownMenuItem({ Text("Stuck: what the fleet could not move") }, { menu = false; screen = Screen.Stuck })
                                         DropdownMenuItem({ Text("Leftover AI allowance") }, { menu = false; screen = Screen.Allowance })
                                         // X25519 needs Android 12; older phones keep the computer-only path.
                                         if (!relayMode && android.os.Build.VERSION.SDK_INT >= 31) DropdownMenuItem(
@@ -1252,6 +1254,15 @@ class MainActivity : AppCompatActivity() {
                             onClick = { screen = Screen.Board }, modifier = side.fillMaxWidth().height(52.dp),
                             shape = RoundedCornerShape(16.dp),
                         ) { Text("Your board: what matters most", fontSize = 16.sp) }
+                    }
+                    // Josh, 15 Dec: "Why do I keep having to relay?" What the fleet could not move, and what unblocks it.
+                    item {
+                        OutlinedButton(
+                            onClick = { screen = Screen.Stuck }, modifier = side.fillMaxWidth().height(52.dp),
+                            shape = RoundedCornerShape(16.dp),
+                            colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White),
+                            border = androidx.compose.foundation.BorderStroke(1.dp, Color(0xFF2C3E57)),
+                        ) { Text("Stuck: what the fleet could not move", fontSize = 16.sp) }
                     }
                     // How the projects are doing lives on the full dashboard; make it findable.
                     item {

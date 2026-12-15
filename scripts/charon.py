@@ -1811,7 +1811,7 @@ def stuck_requests(since=None, act_on=True):
         st = state.setdefault(gid, {"rung": 0})
         canon = stuck_canonical(g)
         kind, cause, unblock = stuck_cause(g, cap)
-        did, line_moved = [], False
+        did, line_moved, due = [], False, False
         if _skipped(g):
             did.append("left alone: a thread is handling it")
         elif act_on:
@@ -1851,13 +1851,19 @@ def stuck_requests(since=None, act_on=True):
                 alerts.append((cause, unblock, f"{short_ch(g['ch'])}: {plain(g['title'])[:60]} ({canon['id']})"))
         rows.append({"project": short_ch(g["ch"]), "title": plain(g["title"]), "kept": canon["id"],
                      "copies": [f["id"] for f in g["orders"]], "signals": sig, "cause": cause,
-                     "unblock": unblock, "done": did, "since": g["created"].isoformat()})
+                     "unblock": unblock, "needs_josh": bool(due), "done": did, "since": g["created"].isoformat()})
         lines += [f"stuck: {x}" for x in did]
     (STATE / "stuck-groups.json").write_text(json.dumps(state))
     HOME.mkdir(parents=True, exist_ok=True)
     tmp = STUCK_FILE.with_suffix(".tmp")
     tmp.write_text(json.dumps({"at": t.isoformat(), "count": len(rows), "stuck": rows}, indent=1), encoding="utf-8")
     tmp.replace(STUCK_FILE)
+    # The dashboard and app run on other machines: the ferryman channel's head/ folder syncs to all of them.
+    shared = COMMS / "ferryman-ferryman" / "head"
+    if shared.is_dir():
+        tmp = shared / "stuck-requests.json.tmp"
+        tmp.write_text(STUCK_FILE.read_text(encoding="utf-8"), encoding="utf-8")
+        tmp.replace(shared / "stuck-requests.json")
     if alerts:
         # One line per cause, not per request: on 15 Dec 124 of 198 waited on the same two empty engine lines.
         by = {}
