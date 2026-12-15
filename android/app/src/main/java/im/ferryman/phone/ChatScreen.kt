@@ -22,12 +22,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
 
-private val Navy = Color(0xFF0B1320)
 private val Mine = Color(0xFF1D4ED8)
 private val Theirs = Color(0xFF1E2A3A)
-private val Muted = Color(0xFF94A3B8)
-private val Body = Color(0xFFD5DEEA)
-private val Accent = Color(0xFF60A5FA)
 
 /** What the Chat tab needs from the activity. Stateless, so it is only layout. */
 class ChatActions(
