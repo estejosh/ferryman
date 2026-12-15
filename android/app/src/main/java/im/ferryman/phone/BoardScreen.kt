@@ -274,6 +274,8 @@ fun BoardScreen(m: BoardModel, back: () -> Unit, openWithFinger: () -> Unit, hin
         val line = rows(d.page)
         val at = line.indexOfFirst { it.key == d.id }
         drag = null
+        // Let go mid-turn: show the column the card landed in, not the one the page was heading for.
+        scope.launch { pager.animateScrollToPage(d.page) }
         if (hint) { hint = false; sawHint() }
         if (d.page == d.fromPage && d.at == d.fromAt) return
         move(
@@ -325,7 +327,7 @@ fun BoardScreen(m: BoardModel, back: () -> Unit, openWithFinger: () -> Unit, hin
             else if (System.currentTimeMillis() - edgeSince > 350) {
                 pager.animateScrollToPage(pager.currentPage + turn)
                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                edgeSince = System.currentTimeMillis() + 350 // a longer rest before the next one
+                edgeSince = System.currentTimeMillis() + 700 // a longer rest before the next one
                 continue
             }
             if (y < reach) list.scrollBy((y - reach) / 6) else if (y > h - reach) list.scrollBy((y - (h - reach)) / 6)
@@ -529,15 +531,15 @@ private fun Filter(
 @Composable
 private fun Away(text: String, m: BoardModel, openWithFinger: () -> Unit) {
     Column(Modifier.fillMaxWidth().background(Color(0xFF2A2410)).padding(horizontal = 16.dp, vertical = 10.dp)) {
-        val at = if (m.heard > 0) " You're seeing the board from ${DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT).format(Date(m.heard))}." else ""
-        Text(
-            if (m.needsFinger) "Your home computer is back.$at" else "$text$at", color = Color(0xFFFDE68A), fontSize = 14.sp, lineHeight = 19.sp,
-        )
+        val at = Date(m.heard)
+        val time = if (System.currentTimeMillis() - m.heard < 12 * 3_600_000L) DateFormat.getTimeInstance(DateFormat.SHORT) else DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT)
+        val copy = if (m.board != null && m.heard > 0) " This is your board from ${time.format(at)}." else ""
+        Text((if (m.needsFinger) "Your home computer is back." else text) + copy, color = Color(0xFFFDE68A), fontSize = 14.sp, lineHeight = 19.sp)
         if (m.board != null) Text(
             when (m.waiting) {
-                0 -> "You can still move cards. Moves are kept and sent when it's back."
-                1 -> "1 move is kept on this phone and goes when it's back."
-                else -> "${m.waiting} moves are kept on this phone and go when it's back."
+                0 -> "Moves you make now are sent when it's back."
+                1 -> "1 move is kept here and sent when it's back."
+                else -> "${m.waiting} moves are kept here and sent when it's back."
             },
             color = Body, fontSize = 14.sp, lineHeight = 19.sp,
         )
