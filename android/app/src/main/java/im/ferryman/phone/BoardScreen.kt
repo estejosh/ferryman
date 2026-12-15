@@ -5,6 +5,7 @@ import android.os.Looper
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
@@ -173,6 +174,9 @@ private val KINDS = linkedMapOf(
     "build" to ("Build" to "M12 3l8 4v10l-8 4-8-4V7zM12 21V11M4 7l8 4 8-4"),
     "law" to ("Private" to "M6 11h12v10H6zM8 11V7a4 4 0 0 1 8 0v4"),
 )
+/** Small print that still reads without glasses. */
+private val Soft = Color(0xFFB4C1D3)
+
 private fun kindOf(k: String) = KINDS[k] ?: KINDS.getValue("build")
 
 private val EMPTY = mapOf(
@@ -264,7 +268,10 @@ fun BoardScreen(m: BoardModel, back: () -> Unit, openWithFinger: () -> Unit, hin
     fun move(id: String, col: String, above: String?, below: String?) {
         val name = board?.cards?.get(id)?.name ?: return
         val from = board.column(id)
-        if (m.change(Change.Move(id, col, above, below))) said(if (col == from) "$name moved." else "$name moved to $col.")
+        if (m.change(Change.Move(id, col, above, below))) {
+            val at = m.board?.order?.get(col).orEmpty().indexOf(id) + 1
+            said(if (col == from) "$name is now number $at in $col." else "$name moved to $col, number $at.")
+        }
     }
 
     fun toTop(id: String, col: String) = move(id, col, null, board?.order?.get(col)?.firstOrNull { it != id })
@@ -352,20 +359,12 @@ fun BoardScreen(m: BoardModel, back: () -> Unit, openWithFinger: () -> Unit, hin
     Box(Modifier.fillMaxSize().safeDrawingPadding(), contentAlignment = Alignment.TopCenter) {
         Column(Modifier.widthIn(max = 600.dp).fillMaxSize()) {
             Header(
-                searching = search != null, onBack = back,
+                search = search, onType = { search = it }, onBack = back,
                 onSearch = { search = if (search == null) "" else null },
                 showAi = showAi, onShowAi = { showAi = !showAi },
                 onAi = { if (board != null && m.change(board.aiOrder())) said("Now in the AI's order.") else scope.launch { snack.showSnackbar("It is already in the AI's order.") } },
                 onCheck = { m.sync() },
             )
-            search?.let { q ->
-                val focus = remember { FocusRequester() }
-                OutlinedTextField(
-                    q, { search = it }, placeholder = { Text("Search your projects") }, singleLine = true,
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp).focusRequester(focus), shape = RoundedCornerShape(14.dp),
-                )
-                LaunchedEffect(Unit) { focus.requestFocus() }
-            }
             if (board != null && board.cards.isNotEmpty()) {
                 val have = board.cards.values
                 Row(
@@ -385,7 +384,7 @@ fun BoardScreen(m: BoardModel, back: () -> Unit, openWithFinger: () -> Unit, hin
                         val count = board.order[col].orEmpty().count { id -> board.cards[id]?.let(::shows) == true }
                         Tab(on, { scope.launch { pager.animateScrollToPage(n) } }, Modifier.height(48.dp)) {
                             Text(
-                                "$col  $count", fontSize = 15.sp, maxLines = 1, color = if (on) Color.White else Muted,
+                                "$col  $count", fontSize = 15.sp, maxLines = 1, color = if (on) Color.White else Soft,
                                 fontWeight = if (on) FontWeight.Bold else FontWeight.Normal, modifier = Modifier.padding(horizontal = 12.dp),
                             )
                         }
@@ -441,10 +440,12 @@ fun BoardScreen(m: BoardModel, back: () -> Unit, openWithFinger: () -> Unit, hin
                                     }
                                     itemsIndexed(lines, key = { _, r -> r.key }) { _, r ->
                                         when (r) {
-                                            is Row.More -> TextButton({ unfolded += r.project }, Modifier.animateItem()) { Text("+ ${r.n} more for ${r.name}", fontSize = 15.sp) }
+                                            is Row.More -> OutlinedButton({ unfolded += r.project }, Modifier.animateItem().fillMaxWidth().heightIn(min = 48.dp), shape = RoundedCornerShape(14.dp)) { Text("Show ${r.n} more for ${r.name}", fontSize = 15.sp) }
                                             is Row.Card -> board.cards[r.id]?.let { c ->
                                                 CardFace(
-                                                    c, columns[page], showAi, Modifier.animateItem().alpha(if (drag?.id == r.id) 0.25f else 1f),
+                                                    c, columns[page], showAi, Modifier.animateItem().then(
+                                                        if (drag?.id == r.id) Modifier.border(2.dp, Accent, RoundedCornerShape(14.dp)).alpha(0f) else Modifier,
+                                                    ),
                                                     columns, onMove = { toTop(c.id, it) },
                                                 ) { open = c.id }
                                             }
@@ -457,7 +458,7 @@ fun BoardScreen(m: BoardModel, back: () -> Unit, openWithFinger: () -> Unit, hin
                                     CardFace(
                                         c, columns[d.page], showAi,
                                         Modifier.offset { IntOffset((d.finger.x - d.grab.x).roundToInt(), (d.finger.y - d.grab.y).roundToInt()) }
-                                            .width(with(density) { d.width.toDp() }).shadow(16.dp, RoundedCornerShape(14.dp)),
+                                            .width(with(density) { d.width.toDp() }).shadow(16.dp, RoundedCornerShape(14.dp)).border(2.dp, Color.White, RoundedCornerShape(14.dp)),
                                         emptyList(), {}, null,
                                     )
                                 }
@@ -483,19 +484,26 @@ fun BoardScreen(m: BoardModel, back: () -> Unit, openWithFinger: () -> Unit, hin
 
 @Composable
 private fun Header(
-    searching: Boolean, onBack: () -> Unit, onSearch: () -> Unit, showAi: Boolean, onShowAi: () -> Unit, onAi: () -> Unit, onCheck: () -> Unit,
+    search: String?, onType: (String) -> Unit, onBack: () -> Unit, onSearch: () -> Unit, showAi: Boolean, onShowAi: () -> Unit, onAi: () -> Unit, onCheck: () -> Unit,
 ) {
     var menu by remember { mutableStateOf(false) }
     Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
         IconButton(onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back to questions", tint = Color.White) }
-        Text(
+        if (search == null) Text(
             "Your board", Modifier.weight(1f).semantics { heading() }, fontSize = 24.sp, fontFamily = Display,
             fontWeight = FontWeight.Bold, color = Color.White,
-        )
-        IconButton(onSearch) { Icon(if (searching) Icons.Filled.Close else Icons.Filled.Search, if (searching) "Close search" else "Search", tint = Color.White) }
+        ) else {
+            val focus = remember { FocusRequester() }
+            OutlinedTextField(
+                search, onType, placeholder = { Text("Search your projects", maxLines = 1) }, singleLine = true,
+                modifier = Modifier.weight(1f).padding(vertical = 4.dp).focusRequester(focus), shape = RoundedCornerShape(14.dp),
+            )
+            LaunchedEffect(Unit) { focus.requestFocus() }
+        }
+        IconButton(onSearch) { Icon(if (search != null) Icons.Filled.Close else Icons.Filled.Search, if (search != null) "Close search" else "Search", tint = Color.White) }
         Box {
             IconButton({ menu = true }) { Icon(Icons.Filled.MoreVert, "Menu", tint = Color.White) }
-            DropdownMenu(menu, { menu = false }) {
+            Menu(menu, { menu = false }) {
                 DropdownMenuItem({ Text("Use the AI's suggested order") }, { menu = false; onAi() })
                 DropdownMenuItem({ Text(if (showAi) "Hide the AI's suggestions" else "Show the AI's suggestions") }, { menu = false; onShowAi() })
                 DropdownMenuItem({ Text("Check for changes") }, { menu = false; onCheck() })
@@ -503,6 +511,13 @@ private fun Header(
         }
     }
 }
+
+/** A menu with an edge: the plain one was the cards' own colour and read as loose words on top of them. */
+@Composable
+private fun Menu(open: Boolean, close: () -> Unit, content: @Composable ColumnScope.() -> Unit) = DropdownMenu(
+    open, close, shape = RoundedCornerShape(14.dp), containerColor = Color(0xFF2A3B52), shadowElevation = 16.dp,
+    border = androidx.compose.foundation.BorderStroke(1.dp, Color(0xFF5B7290)), content = content,
+)
 
 /** A button that narrows the board to one choice; lit while it does. */
 @Composable
@@ -520,7 +535,7 @@ private fun Filter(
                 Icon(Icons.Filled.ArrowDropDown, null, tint = Muted)
             }
         }
-        DropdownMenu(menu, { menu = false }) {
+        Menu(menu, { menu = false }) {
             DropdownMenuItem({ Text(all) }, { menu = false; pick(null) })
             choices.forEach { (k, label) -> DropdownMenuItem({ Text(label) }, { menu = false; pick(k) }, leadingIcon = if (k in KINDS) ({ icon(k) }) else null) }
         }
@@ -530,10 +545,14 @@ private fun Filter(
 /** The computer is away: whose copy this is, and what happens to moves made now. */
 @Composable
 private fun Away(text: String, m: BoardModel, openWithFinger: () -> Unit) {
-    Column(Modifier.fillMaxWidth().background(Color(0xFF2A2410)).padding(horizontal = 16.dp, vertical = 10.dp)) {
+    Row(
+        Modifier.fillMaxWidth().background(Color(0xFF2A2410)).padding(start = 16.dp, end = 8.dp, top = 6.dp, bottom = 6.dp),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+      Column(Modifier.weight(1f)) {
         val at = Date(m.heard)
         val time = if (System.currentTimeMillis() - m.heard < 12 * 3_600_000L) DateFormat.getTimeInstance(DateFormat.SHORT) else DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT)
-        val copy = if (m.board != null && m.heard > 0) " This is your board from ${time.format(at)}." else ""
+        val copy = if (m.board != null && m.heard > 0) " Board from ${time.format(at)}." else ""
         Text((if (m.needsFinger) "Your home computer is back." else text) + copy, color = Color(0xFFFDE68A), fontSize = 14.sp, lineHeight = 19.sp)
         if (m.board != null) Text(
             when (m.waiting) {
@@ -543,8 +562,9 @@ private fun Away(text: String, m: BoardModel, openWithFinger: () -> Unit) {
             },
             color = Body, fontSize = 14.sp, lineHeight = 19.sp,
         )
-        TextButton({ if (m.needsFinger) openWithFinger() else m.sync() }, enabled = !m.busy, contentPadding = PaddingValues(0.dp)) {
-            Text(if (m.needsFinger) "Open with fingerprint" else if (m.busy) "Trying..." else "Try again", fontSize = 15.sp)
+      }
+        OutlinedButton({ if (m.needsFinger) openWithFinger() else m.sync() }, enabled = !m.busy, contentPadding = PaddingValues(horizontal = 12.dp)) {
+            Text(if (m.needsFinger) "Open" else if (m.busy) "Trying..." else "Try again", fontSize = 15.sp)
         }
     }
 }
@@ -590,7 +610,7 @@ private fun CardFace(
                 )
                 Box {
                     IconButton({ menu = true }) { Icon(Icons.Filled.MoreVert, "Move ${c.name}", tint = Muted) }
-                    DropdownMenu(menu, { menu = false }) { MoveChoices(column, columns) { menu = false; onMove(it) } }
+                    Menu(menu, { menu = false }) { MoveChoices(column, columns) { menu = false; onMove(it) } }
                 }
             }
             val quiet = listOfNotNull(
@@ -600,14 +620,14 @@ private fun CardFace(
             )
             Row(Modifier.padding(end = 14.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 KindChip(c.kind)
-                if (!c.walled) Text(quiet.joinToString("  ·  "), fontSize = 14.sp, color = Muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                if (!c.walled) Text(quiet.joinToString("  ·  "), fontSize = 14.sp, color = Soft, maxLines = 2, overflow = TextOverflow.Ellipsis)
             }
             Text(
                 c.says, Modifier.padding(top = 8.dp, end = 14.dp), fontSize = 16.sp, lineHeight = 22.sp, color = Color(0xFFE6EDF5),
                 maxLines = 2, overflow = TextOverflow.Ellipsis,
             )
             if (showAi) Text(
-                "AI would put it number ${c.aiRank}" + (if (c.aiColumn != column) " in ${c.aiColumn}" else ""),
+                "The AI suggests: number ${c.aiRank}" + (if (c.aiColumn != column) " in ${c.aiColumn}" else ""),
                 Modifier.padding(top = 6.dp, end = 14.dp), fontSize = 14.sp, color = Accent,
             )
         }
@@ -616,13 +636,14 @@ private fun CardFace(
 
 @Composable
 private fun MoveChoices(column: String, columns: List<String>, go: (String) -> Unit) {
-    DropdownMenuItem({ Text("Move to the top") }, { go(column) })
-    columns.filter { it != column }.forEach { col -> DropdownMenuItem({ Text("Move to $col") }, { go(col) }) }
+    Text("Move to", Modifier.padding(horizontal = 12.dp, vertical = 8.dp).semantics { heading() }, fontSize = 14.sp, fontWeight = FontWeight.Bold, color = Body)
+    DropdownMenuItem({ Text("Top of $column", fontSize = 16.sp) }, { go(column) })
+    columns.filter { it != column }.forEach { col -> DropdownMenuItem({ Text(col, fontSize = 16.sp) }, { go(col) }) }
 }
 
 @Composable
 private fun Section(title: String) =
-    Text(title, Modifier.padding(top = 18.dp, bottom = 4.dp).semantics { heading() }, fontSize = 14.sp, fontWeight = FontWeight.Bold, color = Muted)
+    Text(title, Modifier.padding(top = 18.dp, bottom = 4.dp).semantics { heading() }, fontSize = 14.sp, fontWeight = FontWeight.Bold, color = Soft)
 
 @Composable
 private fun Details(c: BoardCard, board: Board, columns: List<String>, onMove: (String) -> Unit) {
@@ -652,14 +673,19 @@ private fun Details(c: BoardCard, board: Board, columns: List<String>, onMove: (
             }
             if (c.waiting.isNotEmpty()) {
                 Section("Waiting on you, in full")
-                c.waiting.forEach { StepLine(it, false, Accent) }
+                c.waiting.forEach {
+                    Row(Modifier.padding(vertical = 6.dp)) {
+                        Box(Modifier.padding(top = 7.dp).size(8.dp).clip(CircleShape).background(Accent))
+                        Text(it, Modifier.padding(start = 12.dp), fontSize = 16.sp, lineHeight = 22.sp, color = Body)
+                    }
+                }
             }
             c.steps.firstOrNull { !it.done }?.takeIf { it.text !in c.waiting }?.let { Section("Next step"); Text(it.text, fontSize = 16.sp, lineHeight = 22.sp, color = Body) }
         }
         Spacer(Modifier.height(16.dp))
         Box {
             OutlinedButton({ moving = true }, Modifier.fillMaxWidth().height(50.dp), shape = RoundedCornerShape(14.dp)) { Text("Move to...", fontSize = 16.sp) }
-            DropdownMenu(moving, { moving = false }) { MoveChoices(column, columns) { moving = false; onMove(it) } }
+            Menu(moving, { moving = false }) { MoveChoices(column, columns) { moving = false; onMove(it) } }
         }
         if (!c.walled) {
             if (c.steps.isNotEmpty()) {
