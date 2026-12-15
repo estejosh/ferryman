@@ -1160,7 +1160,7 @@ def result_text(ch, tid):
         p = json.loads((td / res[-1]).read_text(encoding="utf-8-sig")).get("payload") or {}
     except Exception:
         return ""
-    return str(p.get("text") or p.get("summary") or p.get("result") or "").strip()
+    return str(p.get("text") or p.get("output") or p.get("summary") or p.get("result") or "").strip()   # workers write output
 
 
 def _key(text):
@@ -1465,6 +1465,8 @@ def capacity():
         real = [e for e in m.get("engines", []) if e.get("class") in ("medium", "large") and e.get("paid") != "local"]
         if any(e.get("state") == "up" for e in real):
             out[m.get("agent")] = (True, None)
+        elif any(e.get("state") in (None, "unknown") for e in real):
+            out[m.get("agent")] = (None, None)      # another machine's engines read "unknown" here: not "out" (15 Dec)
         else:
             back = sorted(e["until"] for e in real if e.get("until"))
             out[m.get("agent")] = (False, back[0][:16].replace("T", " ") + " UTC" if back else "unknown")
@@ -1534,6 +1536,333 @@ def stuck_routed():
            + "Oldest: " + "; ".join(t for _, t in out[:10]) + (f"; and {len(out) - 10} more" if len(out) > 10 else ""),
            level="act", state="waiting", subject="stuck")
     return [f"stuck: {len(out)} routed requests alarmed"]
+
+
+# ---------------------------------------------------------------- stuck requests
+#
+# Josh, 15 Dec: "Why do I keep having to relay?" Birderlands' deploy was filed seven times from 11 Dec,
+# every copy held or dropped, and nobody noticed until he relayed it. Each pass groups every request since
+# STUCK_SINCE_D days by project and wording, finds the groups that are stuck, and climbs one rung per
+# group: merge the copies into one, move it to an agent that has not let it go, then one notice to Josh
+# with the cause and the one thing that unblocks it, at most once a day. The list is written for every
+# session to read (stuck-requests.json; ferry_catchup shows "stuck: N").
+
+STUCK_SINCE_D = 14
+STUCK_IDLE_H = {"default": 6}          # an open request with no new file this long is stuck (per kind: vps, access, ask, ...)
+REFILE_H = 48                          # copies filed this close together are one request
+STUCK_RATIO = 0.85                     # how alike two titles are to be one request
+STUCK_FILE = HOME / "stuck-requests.json"
+STUCK_SKIP = HOME / "stuck-skip.json"  # ["regex", ...]: requests a thread or Josh is handling by hand
+NO_ACCESS = re.compile(r"permission denied|publickey|no access|not seated|cannot reach|could not reach|"
+                       r"no ssh|host key|unauthori[sz]ed|forbidden|no deploy user", re.I)
+DONE_MARKS = ("kill", "cancel", "retire", "superseded")
+
+
+def _root(tid):
+    """The request an order came from: routes add -r, hand-overs -h, stuck moves -s."""
+    while tid[-2:] in ("-r", "-h", "-s"):
+        tid = tid[:-2]
+    return tid
+
+
+def _title(text):
+    first = (text or "").strip().splitlines()[0] if (text or "").strip() else ""
+    first = re.sub(r"\[[\w .-]+\]\s*", "", first)
+    first = re.sub(r"^\s*#*\s*(ask|route|vps|refused)\s*:\s*", "", first, flags=re.I)
+    return re.sub(r"^\s*claim\s+\S+\s*:\s*", "", first, flags=re.I).strip()   # talk orders quote the order they chase
+
+
+def _iso(text):
+    try:
+        return dt.datetime.fromisoformat(str(text)[:19] + "+00:00")
+    except Exception:
+        return None
+
+
+def facts(ch, tid):
+    """What one order's files say, or None when it is unreadable."""
+    tp = COMMS / ch / "tasks" / tid
+    try:
+        names = [n for n in os.listdir(tp) if "sync-conflict" not in n]
+        o = json.loads((tp / "order.json").read_text(encoding="utf-8-sig"))
+    except Exception:
+        return None
+    text = order_text(ch, tid) or ""
+
+    def read(n):
+        try:
+            return json.loads((tp / n).read_text(encoding="utf-8-sig"))
+        except Exception:
+            return {}
+    killed = any(n.startswith("interrupt") and read(n).get("action") == "kill" for n in names)
+    reviews = sorted((n for n in names if n.startswith("review.")), key=_rev)
+    accepted = bool(reviews) and bool(read(reviews[-1]).get("accepted")) and not resubmitted(names)
+    results = sorted((n for n in names if n.startswith("result")), key=_rev)
+    refused = (results and no_work(ch, tid)) and not accepted
+    holds = [read(n).get("reason", "") for n in names if n.startswith("hold.")]
+    said = result_text(ch, tid) if results else ""
+    return {
+        "ch": ch, "id": tid, "root": _root(tid), "by": o.get("issued_by") or "", "to": o.get("assigned_to") or "",
+        "created": _iso(o.get("created_at")) or now(), "text": text, "title": _title(text),
+        "open": not (accepted or killed or any(n.startswith(DONE_MARKS) for n in names)),
+        "last": dt.datetime.fromtimestamp(max((tp / n).stat().st_mtime for n in names), dt.timezone.utc),
+        "releases": [read(n).get("released") or n.split(".")[1] for n in names if n.startswith("release.")],
+        "refusers": [results[-1].split(".")[1]] if refused else [],
+        "sendbacks": sum(1 for n in reviews if not read(n).get("accepted")),
+        "hold": holds[-1] if holds else "", "held": held(names), "said": said,
+    }
+
+
+def _is_request(f):
+    """A request someone is waiting on: a person's or a project's, or one Charon filed for them. The
+    fleet's own housekeeping (hand-overs of workers' orders, CI) is watched by stuck_routed and its worker."""
+    if f["id"].startswith(("ci-", "hw-", "stuck-", "join-", "access-stuck-")):   # join requests are Josh's own taps
+        return False
+    return (f["root"].startswith(("talk-", "access-", "left-")) or f["by"] in PERSON_CHATS
+            or not is_worker(f["by"]))
+
+
+def stuck_groups(since=None):
+    """Every request since `since`, grouped: one root order and its routes, plus copies with the same
+    wording filed within REFILE_H hours in the same channel."""
+    since = since or now() - dt.timedelta(days=STUCK_SINCE_D)
+    groups = []
+    for ch in sorted(os.listdir(COMMS)):
+        td = COMMS / ch / "tasks"
+        if not td.is_dir():
+            continue
+        by_root = {}
+        for tid in os.listdir(td):
+            f = facts(ch, tid)
+            if f and f["created"] >= since:
+                by_root.setdefault(f["root"], []).append(f)
+        # A root whose first order is gone (or is fleet housekeeping) does not make a request.
+        roots = [fs for fs in by_root.values() if any(_is_request(f) for f in fs)]
+        roots.sort(key=lambda fs: min(f["created"] for f in fs))
+        merged = []
+        for fs in roots:
+            first = min(fs, key=lambda f: f["created"])
+            key = _key(first["title"])
+            for g in merged:
+                if (len(key) >= 12 and abs((g["created"] - first["created"]).total_seconds()) < REFILE_H * 3600
+                        and difflib.SequenceMatcher(None, key, g["key"]).ratio() >= STUCK_RATIO):
+                    g["orders"] += fs
+                    g["roots"].append(first["root"])
+                    break
+            else:
+                merged.append({"ch": ch, "key": key, "title": first["title"], "created": first["created"],
+                               "roots": [first["root"]], "orders": list(fs)})
+        groups += merged
+    return groups
+
+
+def stuck_signals(g, t=None):
+    """Why a group is stuck, empty when it is not: re-filed, bounced, or idle while open."""
+    t = t or now()
+    live = [f for f in g["orders"] if f["open"]]
+    if not live:
+        return []
+    bouncers = {a for f in g["orders"] for a in f["releases"] + f["refusers"]}
+    bounces = sum(len(f["releases"]) + len(f["refusers"]) + f["sendbacks"] for f in g["orders"])
+    idle_h = STUCK_IDLE_H.get(g["title"].split(":")[0].strip().lower(), STUCK_IDLE_H["default"])
+    newest = max(f["last"] for f in live)
+    out = []
+    if len(g["roots"]) >= 2:
+        out.append(f"filed {len(g['roots'])} times")
+    if bounces >= 2 or len(bouncers) >= 2:
+        out.append(f"let go {bounces} times" + (f" by {', '.join(sorted(bouncers))}" if bouncers else ""))
+    if (t - newest).total_seconds() > idle_h * 3600:
+        out.append(f"nothing new for {(t - newest).total_seconds() / 3600:.0f} h")
+    return out
+
+
+def stuck_cause(g, cap):
+    """The cause in plain words, and the one thing that unblocks it: (kind, cause, unblock)."""
+    canon = stuck_canonical(g)
+    said = " ".join(f["said"] for f in g["orders"])
+    if "master's tap" in canon["hold"] or "master answered" in canon["hold"]:
+        return ("tap", f"{canon['to'] or 'its worker'} holds it for your tap as a hardware action",
+                f"approve or reject {canon['id']} on Needs your approval")
+    if NO_ACCESS.search(said):
+        return ("access", "the agent that tried has no access to what it needs",
+                "an access: request is filed for it; Charon grants the routine kinds itself")
+    ok, back = cap.get(canon["to"], (None, None))
+    if ok is False:
+        return ("engine", f"no engine of {canon['to']} can work until {back}",
+                f"give {canon['to']} a working engine (engine policy)")
+    bouncers = {a for f in g["orders"] for a in f["releases"] + f["refusers"]}
+    if bouncers:
+        return ("bounced", f"{', '.join(sorted(bouncers))} let it go", "")
+    return ("idle", "nobody is working it", "")
+
+
+def stuck_canonical(g):
+    """The copy to keep: the open one furthest along (held, then routed), newest first."""
+    live = [f for f in g["orders"] if f["open"]] or g["orders"]
+    return max(live, key=lambda f: (f["held"] or bool(f["hold"]), f["id"] != f["root"], f["created"]))
+
+
+def _skipped(g):
+    try:
+        pats = json.loads(STUCK_SKIP.read_text(encoding="utf-8"))
+    except Exception:
+        return False
+    blob = f"{g['ch']} {g['title']} " + " ".join(f["id"] for f in g["orders"])
+    return any(re.search(p, blob, re.I) for p in pats)
+
+
+def stuck_merge(g, canon):
+    """Rung 1: every other open copy ends as a duplicate pointing at the one kept, and its filer is told."""
+    lines = []
+    for f in g["orders"]:
+        if not f["open"] or f["id"] == canon["id"] or f["root"] == canon["root"]:
+            continue                      # its own route is not a copy: only a second filing is
+        note = f"Same request as {canon['id']} in {short_ch(canon['ch'])}, which is kept; this copy is closed by the stuck check."
+        if f["to"] in ("", "charon") and not f["held"]:
+            lines.append(close(f["ch"], f["id"], note, f"duplicate of {canon['id']}"))
+        else:
+            ok, out = ferry("channel", "interrupt", "--order", f["id"], "--action", "kill", "--note", note,
+                            "--agent", "charon", ch=f["ch"])
+            lines.append(f"{f['id']}: duplicate of {canon['id']}" if ok else f"{f['id']}: could not close ({out[-80:]})")
+        if f["by"] in PERSON_CHATS:
+            ferry("channel", "send", "--from", "charon", "--to", f["by"], "--body",
+                  caller_tag(f["text"]) + f"You filed this more than once: {plain(f['text'])}. One copy is kept "
+                  f"({canon['id']}); the answer comes to you from that one. No need to file it again.", ch=f["ch"])
+        f["open"] = False
+    return lines
+
+
+def stuck_move(g, canon, cap):
+    """Rung 2: hand the kept copy to an agent that has not let it go and can work now.
+    (line, "moved") | (None, "dead") when every agent let it go | (None, "gone:<alias>") when the one left is not
+    running | (None, "wait") when the others' engines are out."""
+    tried = {a for f in g["orders"] for a in f["releases"] + f["refusers"]} | {canon["to"]}
+    left = [(a, i) for a, i in ROUTABLE.items() if i not in tried and i not in OWN_AI]
+    untried = [(a, i) for a, i in left if not gone(a)]
+    if not left:
+        return None, "dead"
+    if not untried:
+        return None, "gone:" + ",".join(a for a, _ in left)
+    for alias, ident in untried:
+        if cap.get(ident, (None, None))[0] is False:
+            continue
+        new = f"{canon['id']}-s"[:120]
+        task = (f"{canon['text'].strip()}\n\nFrom Ferryman's stuck check: this request was "
+                f"{'; '.join(stuck_signals(g))}. {', '.join(sorted(tried - {''}))} had it before. Do it, or "
+                "refuse it with the reason (it comes back to Charon).\n")
+        f = scratch(f"{new}.md", task)
+        try:
+            prio = ["--priority", "high"] if any(o["by"] in PERSON_CHATS for o in g["orders"]) else []
+            ok, out = ferry("channel", "order", "--id", new, "--to", ident, "--task-file", str(f),
+                            "--requires-review", "--agent", "charon", *prio, ch=canon["ch"])
+        finally:
+            f.unlink(missing_ok=True)
+        if not ok and "exists" not in out:
+            return None, "wait"
+        ferry("channel", "interrupt", "--order", canon["id"], "--action", "kill", "--note",
+              f"Moved to {alias} as {new} by the stuck check.", "--agent", "charon", ch=canon["ch"])
+        return f"{canon['id']}: moved to {alias} ({new})", "moved"
+    return None, "wait"
+
+
+def stuck_access(g, canon):
+    """A missing capability: file the access request that access_pass decides (ferryvps or storage)."""
+    project = short_ch(canon["ch"])
+    said = " ".join(f["said"] for f in g["orders"]).lower()      # what the agent said it could not reach
+    kind = "ferryvps" if "ferryvps" in said else ("storage" if re.search(r"\bs4\b|mega|object storage", said) else None)
+    if not kind or project in LEADS:                              # the leads are the stewards themselves
+        return None
+    new = f"access-stuck-{project}-{kind}"[:120]           # one per project and kind, however many orders it blocks
+    f = scratch(f"{new}.md", f"access: {kind} {project}\n\nThe stuck check found {canon['id']} blocked: the agent "
+                             f"that tried has no access ({kind}). Grant {project} its own {kind} access.\n")
+    try:
+        ok, out = ferry("channel", "order", "--id", new, "--to", "charon", "--task-file", str(f), "--agent", "charon", ch=canon["ch"])
+    finally:
+        f.unlink(missing_ok=True)
+    return f"{canon['id']}: filed {new}" if ok or "exists" in out else None
+
+
+def _soon(back, t, hours=12):
+    """Whether an engine's "back at" (capacity's "2026-12-15 00:50 UTC") is within `hours`."""
+    when = _iso(str(back or "").replace(" UTC", "").replace(" ", "T"))
+    return bool(when) and (when - t).total_seconds() < hours * 3600
+
+
+def stuck_requests(since=None, act_on=True):
+    """The pass: find, climb one rung per stuck group, write the list, alert Josh once a day per group."""
+    t, cap = now(), capacity()
+    try:
+        state = json.loads((STATE / "stuck-groups.json").read_text())
+    except Exception:
+        state = {}
+    rows, lines, alerts = [], [], []
+    for g in stuck_groups(since):
+        sig = stuck_signals(g, t)
+        if not sig:
+            continue
+        gid = f"{g['ch']}/{g['roots'][0]}"
+        st = state.setdefault(gid, {"rung": 0})
+        canon = stuck_canonical(g)
+        kind, cause, unblock = stuck_cause(g, cap)
+        did, line_moved = [], False
+        if _skipped(g):
+            did.append("left alone: a thread is handling it")
+        elif act_on:
+            if sum(1 for f in g["orders"] if f["open"]) > 1:
+                did += stuck_merge(g, canon)
+                st["rung"] = max(st["rung"], 1)
+            if kind == "access" and not st.get("access"):
+                line = stuck_access(g, canon)
+                if line:
+                    did.append(line)
+                    st["access"] = t.isoformat()
+            elif kind == "engine" and _soon(cap.get(canon["to"], (None, None))[1], t):
+                cause += "; it waits for that engine"            # back within 12 h: its holder resumes, nothing to do
+            elif not st.get("moved") and (kind in ("bounced", "engine")
+                                          or (kind == "idle" and canon["to"] in ("", "charon"))):
+                # A request in a working agent's line is listed, not moved: queue depth is not a dead end.
+                line, why = stuck_move(g, canon, cap)
+                if line:
+                    did.append(line)
+                    line_moved = True
+                    st.update(moved=t.isoformat(), rung=2)
+                elif why == "dead":
+                    cause += "; every agent has let it go"
+                    unblock = unblock or "say which agent should do it, or drop it"
+                elif why.startswith("gone:"):
+                    names = why[5:]
+                    cause += f"; {names}, the agent that could take it, has not run for over {GONE_AFTER_H} h"
+                    unblock = f"start {names}'s worker (" + ", ".join(ROUTABLE[n] for n in names.split(",")) + ")"
+            # Rung 3: still stuck after the rungs it could climb, or only Josh can unblock it.
+            moved = _iso(st.get("moved"))
+            due = not line_moved and (kind == "tap" or "every agent has let it go" in cause or "has not run for" in cause
+                   or (kind == "engine" and "waits for that engine" not in cause and not st.get("moved"))
+                   or (kind == "access" and st.get("access") and (t - _iso(st["access"])).total_seconds() > 86400)
+                   or (moved and (t - moved).total_seconds() > STUCK_IDLE_H["default"] * 3600))
+            if due and st.get("told") != f"{t:%Y-%m-%d}":
+                st["told"] = f"{t:%Y-%m-%d}"
+                alerts.append((cause, unblock, f"{short_ch(g['ch'])}: {plain(g['title'])[:60]} ({canon['id']})"))
+        rows.append({"project": short_ch(g["ch"]), "title": plain(g["title"]), "kept": canon["id"],
+                     "copies": [f["id"] for f in g["orders"]], "signals": sig, "cause": cause,
+                     "unblock": unblock, "done": did, "since": g["created"].isoformat()})
+        lines += [f"stuck: {x}" for x in did]
+    (STATE / "stuck-groups.json").write_text(json.dumps(state))
+    HOME.mkdir(parents=True, exist_ok=True)
+    tmp = STUCK_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps({"at": t.isoformat(), "count": len(rows), "stuck": rows}, indent=1), encoding="utf-8")
+    tmp.replace(STUCK_FILE)
+    if alerts:
+        # One line per cause, not per request: on 15 Dec 124 of 198 waited on the same two empty engine lines.
+        by = {}
+        for cause, unblock, label in alerts:
+            by.setdefault((cause, unblock), []).append(label)
+        parts = [f"{len(ls)} x {cause}" + (f". Unblock: {unblock}" if unblock else "") + f" (e.g. {'; '.join(ls[:2])})"
+                 if len(ls) > 1 else f"{ls[0]}: {cause}" + (f". Unblock: {unblock}" if unblock else "")
+                 for (cause, unblock), ls in sorted(by.items(), key=lambda kv: -len(kv[1]))]
+        notify(f"{len(alerts)} request(s) still stuck after Ferryman merged and moved what it could. "
+               + " | ".join(parts[:8]) + (f" | and {len(parts) - 8} more causes" if len(parts) > 8 else "")
+               + f". The list: {STUCK_FILE}", level="act", state="waiting", subject="stuck")
+    return lines + ([f"stuck: {len(rows)} listed, {len(alerts)} put to Josh"] if rows else [])
 
 
 ASK_MIN = 10                                                  # an agent's ask waits this long for Josh, then the lead decides it
@@ -2181,7 +2510,7 @@ def deadlines():
     if (HOME / "stop").exists():
         return {"ran": False, "why": "stopped"}
     with exclusive():
-        lines = access_pass() + check_taps() + carry_answers() + reraise() + hand_over_idle() + stuck_routed() + decide_asks() + talk_requests() + daily_health()
+        lines = access_pass() + check_taps() + carry_answers() + reraise() + hand_over_idle() + stuck_routed() + stuck_requests() + decide_asks() + talk_requests() + daily_health()
         steps_path = STATE / "deadlines.json"
         try:
             steps = json.loads(steps_path.read_text())

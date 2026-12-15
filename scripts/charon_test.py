@@ -1184,4 +1184,72 @@ assert order[order.index("--to") + 1] == "ichabod-beastly-swarm", "both gone: no
 TASKS = saved_tasks
 gtmp.cleanup()
 
+# Stuck requests (Josh, 15 Dec: "Why do I keep having to relay?"): copies merged, the kept one moved off an
+# agent that let it go, a missing access filed, Josh told once a day only what only he can unblock.
+ST = "stucktest-ferryman"
+STT = charon.COMMS / ST / "tasks"
+NOW = charon.now()
+def st_order(tid, text, by="claude-ai-josh", to=None, hours=1, files=None, idle_h=None):
+    (STT / tid).mkdir(parents=True, exist_ok=True)
+    (STT / tid / "order.json").write_text(json.dumps({"id": tid, "issued_by": by, "assigned_to": to,
+        "created_at": (NOW - charon.dt.timedelta(hours=hours)).isoformat(), "payload": {"task": text}}))
+    for n, body in (files or {}).items():
+        (STT / tid / n).write_text(json.dumps(body))
+    old = NOW.timestamp() - 3600 * (hours if idle_h is None else idle_h)
+    for n in os.listdir(STT / tid):
+        os.utime(STT / tid / n, (old, old))
+TAP = {"reason": "hardware action (tier 2): waiting for the master's tap on Needs your approval"}
+st_order("a1", "vps: [birdy] deploy Fieldwork 0.3.3 server and APK", hours=30)
+st_order("a1-r", "vps: [birdy] deploy Fieldwork 0.3.3 server and APK", by="charon", to="ichabod-grouchly-swarm",
+         hours=29, files={"hold.ichabod-grouchly-swarm.json": TAP})
+st_order("a2", "vps: [birdy] deploy Fieldwork 0.3.3 server and the APK", hours=20)
+st_order("a3", "[birdy] Claim a1: deploy Fieldwork 0.3.3 server and APK", hours=2, idle_h=1)
+st_order("d1-r", "ask: build the snifrig report page", by="charon", to="ichabod-beastly-swarm", hours=9,
+         files={"release.ichabod-beastly-swarm.json": {"released": "ichabod-beastly-swarm"}})
+st_order("d1", "ask: build the snifrig report page", hours=10, files={"review.charon.001.json": {"accepted": True}})
+st_order("g1", "vps: put the sem site on ferryvps", hours=8, to="ichabod-beastly-swarm",
+         files={"result.ichabod-beastly-swarm.001.json": {"payload": {"output": "Refused: ssh ferryvps-sem: Permission denied (publickey)"}}})
+st_order("e1", "ask: done thing that is finished", hours=40, files={"review.charon.001.json": {"accepted": True}})
+st_order("w1", "worker housekeeping that sits", by="ichabod-beastly-swarm", hours=50)
+st_order("s1", "vps: deploy the skipped project server", hours=30)
+st_order("s2", "vps: deploy the skipped project server again", hours=29)
+charon.STUCK_SKIP.parent.mkdir(parents=True, exist_ok=True)
+charon.STUCK_SKIP.write_text(json.dumps(["skipped project"]))
+groups = {g["roots"][0]: g for g in charon.stuck_groups() if g["ch"] == ST}
+assert sorted(groups["a1"]["roots"]) == ["a1", "a2", "a3"], groups["a1"]["roots"]
+assert "d1" in groups and "e1" in groups and "w1" not in groups, sorted(groups)
+assert not charon.stuck_signals(groups["e1"]), "a finished request is not stuck"
+assert charon.stuck_canonical(groups["a1"])["id"] == "a1-r", "the held, routed copy is kept"
+CAP.clear(); CAP["ichabod-beastly-swarm"] = (False, "Mon 00:00 UTC")   # its engines are out: move it
+real_gone = charon.gone
+charon.gone = lambda alias: False
+calls.clear(); notes_sent.clear()
+charon.stuck_requests()
+rows = {r["kept"]: r for r in json.loads(charon.STUCK_FILE.read_text())["stuck"] if r["project"] == "stucktest"}
+assert set(rows) == {"a1-r", "d1-r", "g1", "s2"}, sorted(rows)
+assert "filed 3 times" in rows["a1-r"]["signals"] and "Needs your approval" in rows["a1-r"]["unblock"]
+closed = [c[2] for c in calls if c[:2] == ("channel", "submit")]
+assert "a2" in closed and "a3" in closed and "a1" not in closed, "a request and its own route are one filing"
+told = [c for c in calls if c[:2] == ("channel", "send")]
+assert any("[birdy] You filed this more than once" in c[-1] for c in told), "the filer is told, with its tag"
+moved = [c for c in calls if c[:2] == ("channel", "order") and c[c.index("--id") + 1] == "d1-r-s"]
+assert moved and moved[0][moved[0].index("--to") + 1] == "ichabod-grouchly-swarm", "moved off the agent that let it go"
+assert ("channel", "interrupt", "--order", "d1-r", "--action", "kill") == next(c for c in calls if c[:3] == ("channel", "interrupt", "--order") and c[3] == "d1-r")[:6]
+assert any(c[:2] == ("channel", "order") and "access-stuck-stucktest-ferryvps" in c for c in calls), "missing access is filed"
+assert rows["s2"]["done"] == ["left alone: a thread is handling it"]
+assert not any(c[:2] == ("channel", "submit") and c[2] in ("s1", "s2") for c in calls), "skipped: untouched"
+assert len(notes_sent) == 1 and "a1-r" in notes_sent[0] and "d1-r" not in notes_sent[0], notes_sent
+calls.clear(); notes_sent.clear()
+charon.stuck_requests()
+assert not notes_sent, "Josh is told at most once a day per request"
+assert not any(c[:2] == ("channel", "order") and "d1-r-s" in c for c in calls), "moved once only"
+assert charon._soon((NOW + charon.dt.timedelta(hours=2)).strftime("%Y-%m-%d %H:%M UTC"), NOW) and not charon._soon("unknown", NOW)
+charon.gone = lambda alias: alias == "Crane"
+g = {"orders": [{"releases": ["ichabod-beastly-swarm"], "refusers": [], "to": "ichabod-beastly-swarm"}]}
+assert charon.stuck_move(g, g["orders"][0], {}) == (None, "gone:Crane"), "the one left is not running: say so"
+g["orders"][0]["releases"].append("ichabod-grouchly-swarm")
+assert charon.stuck_move(g, g["orders"][0], {}) == (None, "dead")
+charon.gone = real_gone
+STUCK_SKIP_GONE = charon.STUCK_SKIP.unlink()
+
 print("charon_test: ok")
