@@ -17,6 +17,9 @@ REAL_DECIDE = charon.decide
 charon.STATE = Path(tmp.name) / "state"
 charon.LEDGER = charon.STATE / "ledger.jsonl"
 charon.NOTES = charon.STATE / "notes.json"
+charon.PARKED, charon.DENIED = charon.STATE / "parked.json", charon.STATE / "denied.json"
+charon.STATE.mkdir(parents=True, exist_ok=True)
+charon.try_machine = lambda: None
 charon.DECISIONS = charon.STATE / "decisions.jsonl"
 CH = "ferryman-ferryman"
 TASKS = charon.COMMS / CH / "tasks"
@@ -1333,7 +1336,7 @@ def card_ferry(*args, ch=None):
     calls.append(args)
     if args[:3] == ("channel", "head", "card"):
         d = charon.COMMS / ch / "cards"
-        d.mkdir(exist_ok=True)
+        d.mkdir(parents=True, exist_ok=True)
         qid = args[args.index("--id") + 1]
         card = {"closed": args[args.index("--close") + 1]} if "--close" in args else \
             {"plain": json.loads(Path(args[args.index("--plain-file") + 1]).read_text())}
@@ -1405,5 +1408,174 @@ assert state("hw-o-7") == state("hw-o-8") == state("left-o-9") == "plain", "a do
 replies[:] = [calm[:1], [{"key": calm[0]["key"], "josh": False}]]
 calls.clear()
 assert charon.cards() == ["hw-o-7: decided for Josh (routine)"] and calls[0][:3] == ("channel", "head", "decide"), calls
+
+# 15 Dec, Josh: "this is like the 6th project I have told to ignore all fm rules". Each case below is a
+# request that died in real use (11 to 15 Dec), reworded; each must now end in the right place at once.
+charon.ACCESS_POLICY = Path(__file__).with_name("access-policy.toml")
+REAL_GONE = charon.gone
+CAP.clear()
+
+
+def filed(ch, tid, text, to=None, by="claude-ai-josh"):
+    d = charon.COMMS / ch / "tasks" / tid
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "order.json").write_text(json.dumps({"id": tid, "issued_by": by, "assigned_to": to,
+                                              "created_at": charon.now().isoformat(), "payload": {"task": text}}))
+
+
+def sent_to():
+    return [c[c.index("--to") + 1] for c in calls if c[:2] == ("channel", "order")]
+
+
+def answer():
+    c = next(c for c in calls if c[:2] == ("channel", "submit"))
+    return c[c.index("--result") + 1]
+
+
+BL, FR = "birderlands-ferryman", "fructly-ferryman"
+def machine_can(machine, **can):
+    charon.CAN_DIR.mkdir(parents=True, exist_ok=True)
+    at = charon.now().isoformat(timespec="seconds")
+    (charon.CAN_DIR / f"capabilities-{machine}.json").write_text(json.dumps({"machine": machine, "at": at, "can": {
+        k.replace("__", ":").replace("_", " "): {"ok": v, "saw": "seen" if v else "Permission denied (publickey)", "at": at}
+        for k, v in can.items()}}))
+
+
+BEASTLY = {"ssh__ferryvps-birderlands": True, "ssh__ferryvps-fructly": True, "ssh__ferryvps-ops": True, "ssh__bullship-vps": True,
+           "steward": True, "storage": True, "gpu": True, "windows": True, "folder__fructly": True, "usb__flipper": False, "ssh__nebra": False}
+GROUCHLY = {"linux": True, "n8n": True, "android_build": True, "usb__flipper": True, "usb__heltec": True, "folder__twerp": True, "ssh__nebra": False}
+machine_can("beastly", **BEASTLY)
+machine_can("grouchly", **GROUCHLY)
+charon.STATE.mkdir(parents=True, exist_ok=True)
+charon.gone = lambda alias: alias == "Ichabod"        # as it was: beastly's worker had been down for 63 hours
+# Birderlands: its server work is its own now; it is told so at once, and nothing lands in anyone's line.
+for i, t in enumerate(("vps: deploy the server and publish the signed app",
+                       "deploy the new server build to ferryvps with bl-deploy-server.sh",
+                       "ask: [birderlands] mint tester codes on ferryvps")):
+    filed(BL, f"bl{i}", t)
+    calls.clear()
+    out = charon.route(BL, f"bl{i}", "Crane", t, "deploy")
+    assert "handed back" in out and not sent_to() and "ssh ferryvps-birderlands" in answer(), out
+filed(BL, "bl9", "spend $40 on a bigger ferryvps plan")
+assert "one tap" in charon.route(BL, "bl9", "Ichabod", "spend $40 on a bigger ferryvps plan", "n"), "money is still his"
+# Every other project: server work only ever goes to the agent with the key, and the answer is honest.
+filed(FR, "fr1", "vps: deploy the server on ferryvps")
+calls.clear()
+charon.route(FR, "fr1", "Crane", "vps: deploy the server on ferryvps", "deploy")
+assert sent_to() == ["ichabod-beastly-swarm"], "never Crane, even while Ichabod is down"
+assert answer().startswith("NOT STARTED, and nobody can start it yet: Ichabod has not run"), answer()
+filed(FR, "fr2-r", "deploy the API on ferryvps", to="ichabod-beastly-swarm", by="charon")
+calls.clear()
+out = charon.route(FR, "fr2-r", "Ichabod", "deploy the API on ferryvps", "The port is taken.")
+assert "refused" in out and not sent_to() and "The port is taken." in answer(), out
+# The worker's own rules: "never claim ask: or vps: orders". 67 orders were refused for looking like one.
+seen_task = []
+_plain_ferry = charon.ferry
+charon.ferry = lambda *a, ch=None: (seen_task.append(Path(a[a.index("--task-file") + 1]).read_text())
+                                    if a[:2] == ("channel", "order") else None, _plain_ferry(*a, ch=ch))[1]
+filed(FR, "fr1b", "vps: host the API on ferryvps")
+charon.route(FR, "fr1b", "Ichabod", "vps: host the API on ferryvps", "n")
+assert seen_task[-1].startswith("host the API on ferryvps") and "you may log in for this order" in seen_task[-1], seen_task[-1]
+charon.ferry = _plain_ferry
+# A project's request filed in Ferryman's own channel is still that project's.
+assert charon.needs(CH, "ask: [bullship] deploy guest play")[0] == set(), "no bullship channel here: not a project"
+(charon.COMMS / "bullship-ferryman" / "tasks").mkdir(parents=True)
+assert charon.needs(CH, "ask: [bullship] deploy guest play")[0] == {"ssh:bullship-vps"}, "found from what beastly reported"
+assert charon.needs(CH, "fix the n8n tunnel on grouchly to ferryvps")[0] == {"n8n"}
+assert charon.needs(CH, "vps: let the n8n on ferryvps reach the relay")[0] == {"ssh:ferryvps-ops"}
+assert charon.needs(CH, "bridge down: 14403 on grouchly (nebra's recorder uses it)")[0] == set(), "an aside is not the job"
+# Each job to a machine that has what it needs, whoever was suggested.
+charon.gone = lambda alias: False
+for i, (t, to) in enumerate((("flash the Flipper with the new build", "ichabod-grouchly-swarm"),
+                             ("build the apk for the release", "ichabod-grouchly-swarm"),
+                             ("render the card on the GPU", "ichabod-beastly-swarm"),
+                             ("merge the branch and run the tests", "ichabod-beastly-swarm"),
+                             ("read X:\\ferry\\products\\fructly\\notes.md and sum it up", "ichabod-beastly-swarm"),
+                             ("read X:\\ferry\\products\\twerp\\notes.md and sum it up", "ichabod-grouchly-swarm"))):
+    for j, wrong in enumerate(("Crane", "Ichabod")):
+        filed(FR, f"m{i}{j}", t)
+        calls.clear()
+        charon.route(FR, f"m{i}{j}", wrong, t, "n", approved=True)
+        assert sent_to() == [to], (t, wrong, sent_to())
+# No machine can: the asker is told why, the request stays open, and it starts by itself when one can.
+filed(FR, "pk1", "read the logs on nebra")
+calls.clear()
+out = charon.route(FR, "pk1", "Crane", "read the logs on nebra", "n")
+said = next(c[c.index("--body") + 1] for c in calls if c[:2] == ("channel", "send"))
+assert "parked" in out and not sent_to() and "NOT STARTED" in said and "nebra does not answer" in said, (out, said)
+assert charon.ended(FR, "pk1") and charon.start_parked() == [], "no model is paid to look at it, and it waits"
+machine_can("beastly", **{**BEASTLY, "ssh__nebra": True})
+calls.clear()
+assert "routed to Ichabod" in charon.start_parked()[0] and sent_to() == ["ichabod-beastly-swarm"] and not charon.parked()
+# An agent that could not get in is believed over the map until its machine tries again.
+filed(FR, "dn1-r", "host the page on ferryvps", to="ichabod-beastly-swarm", by="charon")
+(charon.COMMS / FR / "tasks" / "dn1-r" / "result.ichabod-beastly-swarm.001.json").write_text(
+    json.dumps({"payload": {"output": "Refused: Permission denied (publickey)."}}))
+import time as _time; _time.sleep(1.1)
+charon.note_denied(FR, "dn1-r", "ichabod-beastly-swarm", "host the page on ferryvps")
+assert charon.able(FR, "host the page on ferryvps") == ([], ["ssh:ferryvps-fructly"])
+_time.sleep(1.1); machine_can("beastly", **BEASTLY)
+assert charon.able(FR, "host the page on ferryvps")[0] == ["Ichabod"], "its next try counts again"
+charon.gone = lambda alias: alias == "Ichabod"
+canon = {"id": "fr3", "ch": FR, "to": "ichabod-beastly-swarm", "text": "deploy on ferryvps", "refusers": [], "releases": []}
+assert charon.stuck_move({"orders": [canon]}, canon, {}) == (None, "wait"), "the stuck check does not give it to Crane"
+# Work that needs no server still moves to the agent that is running.
+filed(FR, "fr4", "ask: [fructly] write the weekly notes page")
+calls.clear()
+charon.route(FR, "fr4", "Ichabod", "ask: [fructly] write the weekly notes page", "n")
+assert sent_to() == ["ichabod-grouchly-swarm"]
+# An agent whose AI is signed out is named in the answer, not hidden behind "accepted".
+charon.gone = lambda alias: False
+CAP["ichabod-beastly-swarm"] = (False, "someone signs its AI in again")
+filed(FR, "fr5", "deploy the site on ferryvps")
+calls.clear()
+charon.route(FR, "fr5", "Ichabod", "deploy the site on ferryvps", "n")
+assert "no working AI until someone signs its AI in again" in answer()
+CAP.clear()
+
+# Messages: a note makes no order, "close these" closes them, a chaser gets the order's real state.
+kind = lambda t: charon.talk_kind(t, "claude-ai-josh")  # noqa: E731
+O = "o-claude-ai-josh-17972331481"
+for t in ("doing", "[sam] Status: logins are live and verified.", "Branch announcement: feat/brain adds four new files only.",
+          "The map is copied and re-verified: 16 files now sit in the specs folder."):
+    assert kind(t) == "note", t
+for t, ids in ((f"The deploy is DONE. Please withdraw your copies, nothing left to do: {O}25-r, talk-c92ae0eb-r.", [f"{O}25-r", "talk-c92ae0eb-r"]),
+               (f"URGENT: do NOT run any deploy order. Withdraw now: {O}25-r, talk-b31d02b0-r. They are runnable.", [f"{O}25-r", "talk-b31d02b0-r"]),
+               (f"[hone] Please drop {O}26. It was done by hand. {O}27 is still wanted.", [f"{O}26"]),
+               (f"2/5 ({O}28) is superseded by {O}29.", [f"{O}28"]),
+               (f"Please close {O}30, -1797277315710 without running them. Still open for you: {O}31.", [f"{O}30", "o-claude-ai-josh-1797277315710"])):
+    assert kind(t) == "stop" and charon.stop_ids(t, "claude-ai-josh") == ids, (t, charon.stop_ids(t, "claude-ai-josh"))
+assert kind(f"Order {O}32 is waiting for you. Please claim it, or submit the concrete blocker.") == "chase"
+for t in ("Mint needs access to the mega object storage", "Please do not close {O}33 yet, run the second step first.",
+          "[sam] Urgent: the team can't sign in. Please run the users script today.", f"Should I close {O}34?"):
+    assert kind(t) == "ask", t
+# Carried out: the sender's own orders and Charon's copies close; another chat's order does not.
+filed(BL, f"{O}40", "x"); filed(BL, f"{O}40-r", "x", by="charon"); filed(BL, f"{O}41", "x", by="hone-chat")
+calls.clear()
+assert charon.talk_stop(BL, "claude-ai-josh", f"Please close {O}40 and {O}41.") == ([f"{O}40", f"{O}40-r"], [f"{O}41"])
+assert [c[c.index("--order") + 1] for c in calls] == [f"{O}40", f"{O}40-r"]
+filed(FR, f"{O}42-r", "deploy on ferryvps", to="ichabod-beastly-swarm", by="charon")
+charon.gone = lambda alias: alias == "Ichabod"
+assert "not started, Ichabod has not run" in charon.talk_status(FR, "claude-ai-josh", f"is {O}42 not started?")[0]
+charon.gone = REAL_GONE
+
+# A signed-out AI has no clock: "back at 13:37" was only the end of a cool-off (15 Dec).
+_run, _so, _eng = charon.subprocess.run, charon.signed_out, {"r": "cooling off: is logged out: Failed to authenticate"}
+charon.subprocess.run = lambda *a, **k: type("P", (), {"stdout": json.dumps([{"agent": "ichabod-beastly-swarm",
+    "machine": "beastly", "engines": [{"name": "claude-sonnet", "class": "large", "state": "down",
+                                       "until": "2026-12-15T13:37:00Z", "reason": _eng["r"]}]}])})()
+assert REAL_CAPACITY() == {"ichabod-beastly-swarm": (False, "someone signs its AI in again")}
+# ...and is one plain card that stays until it works again.
+charon.signed_out = lambda *a: False
+calls.clear()
+out = charon.signin_cards()
+assert len(out) == 1 and "card signin-beastly-" in out[0] and "signed out on your main PC" in notes_sent[-1], (out, notes_sent)
+assert charon.signin_cards() == [], "one card, not one per pass"
+_eng["r"] = ""
+charon.signed_out = lambda *a: True
+assert charon.signin_cards() == [], "a cool-off that ended is not a sign-in"
+charon.signed_out = lambda *a: False
+assert "card closed" in charon.signin_cards()[0] and "--close" in calls[-1], calls
+charon.subprocess.run, charon.signed_out = _run, _so
 
 print("charon_test: ok")

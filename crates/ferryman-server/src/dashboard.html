@@ -2625,8 +2625,22 @@ pages.stuck = async () => {
   const d = await api("/api/stuck");
   const items = d.stuck || [];
   const head = `<div class="head"><div><h1>Stuck</h1><p>Requests the fleet could not move on its own. Every 5 minutes Ferryman merges copies, moves a request to an agent that can do it, and files missing access. What is left here needs a look; the ones that need you say <b>Unblock</b>.</p></div></div>`;
+  const machine = (m) => {
+    const can = Object.entries(m.can || {});
+    const names = (ok) => can.filter(([, r]) => r.ok === ok).map(([n, r]) => `<span title="${esc(r.saw)}">${esc(n.replace(":", " "))}</span>`).join(", ");
+    const lost = can.filter(([, r]) => !r.ok && r.last_ok).map(([n, r]) => `${n.replace(":", " ")} (last worked ${r.last_ok.slice(0, 16).replace("T", " ")})`);
+    return `
+      <div class="row"><div>
+        <div class="t">${esc(m.machine)} <span class="m">tested ${esc((m.at || "").slice(0, 16).replace("T", " "))} UTC</span></div>
+        <div class="m"><b>Works:</b> ${names(true)}</div>
+        <div class="m"><b>Does not:</b> ${names(false)}</div>
+        ${lost.length ? `<div class="m"><b>Stopped working:</b> ${esc(lost.join("; "))}</div>` : ""}
+      </div></div>`;
+  };
+  const reach = (d.machines || []).length
+    ? `<div class="panel"><h2>What each PC can do</h2><p class="m">Each PC tests this itself, about every 20 minutes. A request only goes to a PC that has what it needs.</p>${d.machines.map(machine).join("")}</div>` : "";
   if (!items.length) {
-    return head + `<div class="panel"><div class="empty">${esc(d.missing || "Nothing is stuck.")}</div></div>`;
+    return head + `<div class="panel"><div class="empty">${esc(d.missing || "Nothing is stuck.")}</div></div>` + reach;
   }
   const needs = items.filter((x) => x.needs_josh);
   const row = (x) => `
@@ -2641,7 +2655,7 @@ pages.stuck = async () => {
       </div>`;
   return head + `
     <div class="panel"><h2>Needs you (${needs.length})</h2>${needs.map(row).join("") || `<div class="empty">Nothing waits on you.</div>`}</div>
-    <div class="panel"><h2>Everything stuck (${items.length}, as of ${esc((d.at || "").slice(0, 16).replace("T", " "))} UTC)</h2>${items.filter((x) => !x.needs_josh).map(row).join("")}</div>`;
+    <div class="panel"><h2>Everything stuck (${items.length}, as of ${esc((d.at || "").slice(0, 16).replace("T", " "))} UTC)</h2>${items.filter((x) => !x.needs_josh).map(row).join("")}</div>` + reach;
 };
 
 pages.roadmaps = async () => {

@@ -5944,6 +5944,8 @@ async fn roadmaps() -> Result<Json<Value>, DashboardError> {
 /// wrote them (Josh, 15 Dec: "Why do I keep having to relay?"). Charon runs on grouchly and
 /// copies the list into the ferryman channel's `head/` folder, which syncs to every machine;
 /// on Charon's own machine `fleet/charon/stuck-requests.json` is read if that copy is missing.
+/// `machines` is what each machine last reported it can reach (scripts/capabilities.py), which is
+/// what Charon routes by.
 async fn stuck() -> Result<Json<Value>, DashboardError> {
     let Some(root) = ferryman_channel::ferry::find_root() else {
         return Ok(Json(
@@ -5956,14 +5958,31 @@ async fn stuck() -> Result<Json<Value>, DashboardError> {
             .join("stuck-requests.json"),
         root.fleet_dir().join("charon").join("stuck-requests.json"),
     ];
-    let Some(text) = paths.iter().find_map(|p| std::fs::read_to_string(p).ok()) else {
-        return Ok(Json(
-            json!({ "stuck": [], "missing": "Charon's stuck check has not written its list yet." }),
-        ));
+    let mut out = match paths.iter().find_map(|p| std::fs::read_to_string(p).ok()) {
+        Some(text) => {
+            serde_json::from_str::<Value>(&text).map_err(|error| internal(error.into()))?
+        }
+        None => {
+            json!({ "stuck": [], "missing": "Charon's stuck check has not written its list yet." })
+        }
     };
-    serde_json::from_str::<Value>(&text)
-        .map(Json)
-        .map_err(|error| internal(error.into()))
+    let mut machines: Vec<Value> = std::fs::read_dir(root.comms_home("ferryman").join("head"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            name.starts_with("capabilities-")
+                && name.ends_with(".json")
+                && !name.contains("sync-conflict")
+        })
+        .filter_map(|e| serde_json::from_str(&std::fs::read_to_string(e.path()).ok()?).ok())
+        .collect();
+    machines.sort_by_key(|m| m["machine"].as_str().unwrap_or_default().to_owned());
+    if let Some(map) = out.as_object_mut() {
+        map.insert("machines".into(), machines.into());
+    }
+    Ok(Json(out))
 }
 
 /// GET /api/roster — the machines in this project's roster, and the engine each

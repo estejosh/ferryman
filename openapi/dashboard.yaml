@@ -1272,7 +1272,7 @@ paths:
     get:
       summary: The requests the fleet could not move on its own, from Charon's stuck check (ferryman channel head/stuck-requests.json, or fleet/charon on Charon's machine); each has signals, cause, what Ferryman did, and Unblock when only Josh can
       responses:
-        '200': {description: at, count, stuck (project, title, kept, copies, signals, cause, unblock, done, since)}
+        '200': {description: at, count, stuck (project, title, kept, copies, signals, cause, unblock, done, since), machines (machine, at, can - what each machine last tested it can reach)}
   /api/board:
     get:
       summary: The Everything board - every roadmap milestone as a card (from <ferry root>/logs/board.json, written nightly by the roadmap check) in Josh's saved order; new cards enter by AI rank, finished milestones move to Done; law (walled) cards carry their title only
