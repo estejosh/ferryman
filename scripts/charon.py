@@ -434,7 +434,8 @@ def hand_over_idle(t=None):
             idle = seen_hours(ch, worker, t)
             if idle is not None and idle < REASSIGN_AFTER_H:
                 continue
-            to = next((a for a in takers if ROUTABLE[a] != worker), None)
+            vps = needs_vps(order_text(ch, tid))
+            to = next((a for a in takers if ROUTABLE[a] != worker and (a == VPS_AGENT or not vps)), None)
             if not to:
                 continue
             new, why = f"{tid}-h"[:120], " ".join(str(review.get("notes") or "").split())[:900]
@@ -1254,6 +1255,21 @@ def other(alias):
     return {"Crane": "Ichabod", "Ichabod": "Crane"}.get(alias, alias)
 
 
+# Only beastly holds the ferryvps logins, so only its worker can do that work.
+VPS_AGENT = "Ichabod"
+VPS_LOGIN = re.compile(r"\bssh\s+ferryvps|\bferryvps-[a-z]+\b(?<!-heartbeat)|\baccess:\s*ferryvps|\bsteward-ctl\b", re.I)
+VPS_HOWTO = re.compile(r"How to reach ferryvps \(from beastly\):.*")
+
+
+def needs_vps(text):
+    """Whether this work can only be done where the ferryvps logins are. 12-15 Dec: Birderlands' deploys kept
+    going to Crane, which has no login there, because "the other agent" was picked without asking if it could.
+    ponytail: keyword match; grouchly's own work that only mentions ferryvps stays free to go to Crane."""
+    text = VPS_HOWTO.sub("", text or "")             # Ferryman's own paragraph is added to any mention of it
+    low = text.lower()
+    return bool(VPS_LOGIN.search(text)) or ("ferryvps" in low and not any(w in low for w in GROUCHLY_WORDS))
+
+
 def route(ch, tid, to, task, note, approved=False):
     """Accepted and queued: re-issue the request as an order to an agent with a queue, then close
     the request with the new order's id and its place in that agent's line.
@@ -1276,9 +1292,15 @@ def route(ch, tid, to, task, note, approved=False):
     dup = same_request(ch, tid)
     if dup:
         return dup
-    if hops(tid) == 1 and ROUTABLE[alias] == order_json(ch, tid).get("assigned_to"):
+    vps = needs_vps(f"{task} {order_text(ch, tid) or ''}")
+    came_back = hops(tid) == 1 and order_json(ch, tid).get("assigned_to")
+    if vps and came_back == ROUTABLE[VPS_AGENT]:
+        return tap(ch, tid, VPS_AGENT, task, f"{VPS_AGENT} sent it back, and only its machine can reach ferryvps. {note}", "")
+    if vps:
+        alias = VPS_AGENT                             # it waits for the machine that can, never goes to one that cannot
+    elif ROUTABLE[alias] == came_back:
         alias = other(alias)                          # it came back from this agent: try the other once
-    if gone(alias) and not gone(other(alias)):
+    if not vps and gone(alias) and not gone(other(alias)):
         note = f"{alias} has not been seen for over {GONE_AFTER_H} hours, so {other(alias)} takes it. {note}"
         alias = other(alias)                          # never queue work behind a worker that is not running
     if alias != "SAM" and (ch == "sem-ferryman" or SAM_RE.search(f"{task} {order_text(ch, tid)}")):
@@ -1875,7 +1897,8 @@ def stuck_move(g, canon, cap):
     if any(f["to"] in OWN_AI for f in g["orders"]) or short_ch(canon.get("ch", "")) in OWN_AI_ONLY:
         return None, "wait"                         # SAM's work runs only on SAM's own AI (15 Dec: two were moved)
     tried = {a for f in g["orders"] for a in f["releases"] + f["refusers"]} | {canon["to"]}
-    left = [(a, i) for a, i in ROUTABLE.items() if i not in tried and i not in OWN_AI]
+    vps = needs_vps(canon.get("text"))
+    left = [(a, i) for a, i in ROUTABLE.items() if i not in tried and i not in OWN_AI and (a == VPS_AGENT or not vps)]
     untried = [(a, i) for a, i in left if not gone(a)]
     if not left:
         return None, "dead"

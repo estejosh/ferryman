@@ -1283,6 +1283,27 @@ g = {"orders": [{"releases": ["ichabod-beastly-swarm"], "refusers": [], "to": "i
 assert charon.stuck_move(g, g["orders"][0], {}) == (None, "gone:Crane"), "the one left is not running: say so"
 g["orders"][0]["releases"].append("ichabod-grouchly-swarm")
 assert charon.stuck_move(g, g["orders"][0], {}) == (None, "dead")
+# 12-15 Dec: ferryvps work went to Crane, whose machine has no login there.
+VPS_T = "access: ferryvps birderlands - deploy 73f3384 with `ssh ferryvps-birderlands`"
+assert charon.needs_vps(VPS_T) and charon.needs_vps("host the voter node on ferryvps")
+assert not charon.needs_vps("fix the n8n tunnel on grouchly to ferryvps") and not charon.needs_vps("build the app")
+assert not charon.needs_vps("restart n8n on grouchly, it reports to ferryvps. " + charon.vps_howto("hone-ferryman", "ferryvps"))
+g = {"orders": [{"releases": [], "refusers": [], "to": "ichabod-beastly-swarm"}]}
+assert charon.stuck_move(g, {"to": "ichabod-beastly-swarm", "ch": ST, "text": VPS_T, "id": "v"}, {}) == (None, "dead"), \
+    "never moved to Crane"
+charon.gone = lambda alias: alias == "Ichabod"
+(charon.COMMS / ST / "tasks" / "vp1").mkdir(parents=True)
+(charon.COMMS / ST / "tasks" / "vp1" / "order.json").write_text(json.dumps({"id": "vp1", "issued_by": "birderlands-chat",
+    "created_at": "2026-12-15T04:00:00Z", "payload": {"task": VPS_T}}))
+_real, _to = charon.ferry, []
+def _peek(*a, ch=None):
+    if a[:2] == ("channel", "order"):
+        _to.append(a[a.index("--to") + 1])
+    return _real(*a, ch=ch)
+charon.ferry = _peek
+charon.route(ST, "vp1", "Crane", VPS_T, "vps work")
+assert _to == ["ichabod-beastly-swarm"], ("waits for beastly even when its worker is quiet", _to)
+charon.ferry = _real
 charon.gone = real_gone
 STUCK_SKIP_GONE = charon.STUCK_SKIP.unlink()
 
