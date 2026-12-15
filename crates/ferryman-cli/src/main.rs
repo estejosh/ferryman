@@ -2870,6 +2870,20 @@ enum HeadAction {
         #[arg(long)]
         answer: String,
     },
+    /// Put a question in plain words for the master, or take it off every list because it is
+    /// over (done, stale, a copy). Only for the agent the master lets answer routine asks; it
+    /// answers nothing, so an order that waits for a yes still waits.
+    Card {
+        /// The question id.
+        #[arg(long)]
+        id: String,
+        /// JSON with `title`, `what`, `yes`, `no` and `advice`, each a sentence or two.
+        #[arg(long, conflicts_with = "close", required_unless_present = "close")]
+        plain_file: Option<PathBuf>,
+        /// Close it, for this reason.
+        #[arg(long)]
+        close: Option<String>,
+    },
     /// Ask the master, once for the whole fleet, to let an agent answer routine asks in their
     /// name in every project, now and future (question 301). Run in the fleet home channel
     /// (`ferryman`); one Approve on "Needs your approval" or the phone is the whole grant.
@@ -14257,6 +14271,28 @@ fn channel(command: Channel) -> Result<()> {
                         }
                     }
                 },
+                Some(HeadAction::Card {
+                    id,
+                    plain_file,
+                    close,
+                }) => {
+                    let agent = ferryman_ops::identity::resolve(agent, &route.attachment)?;
+                    let identity = signing_identity(&route, &agent)?;
+                    let done = match (plain_file, close) {
+                        (_, Some(why)) => {
+                            ferryman_channel::cards::close(&route, &identity, &id, &why)?
+                        }
+                        (Some(path), None) => {
+                            let raw = std::fs::read_to_string(&path)
+                                .with_context(|| format!("read {}", path.display()))?;
+                            let plain = serde_json::from_str(&raw)
+                                .with_context(|| format!("parse {}", path.display()))?;
+                            ferryman_channel::cards::explain(&route, &identity, &id, plain)?
+                        }
+                        (None, None) => anyhow::bail!("give --plain-file or --close"),
+                    };
+                    println!("{}", if done { "written" } else { "already closed" });
+                }
                 Some(HeadAction::Answers { candidate }) => {
                     if route.project_id != "ferryman" {
                         anyhow::bail!(

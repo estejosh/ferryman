@@ -100,7 +100,7 @@ import java.util.Date
 import javax.crypto.Cipher
 
 /** One question waiting for Josh. */
-data class Item(val project: String, val id: String, val title: String, val why: String, val options: List<String>, val kind: String = "") {
+data class Item(val project: String, val id: String, val title: String, val why: String, val options: List<String>, val kind: String = "", val details: String = "") {
     val key get() = "$project/$id"
     val who get() = project.replaceFirstChar { it.uppercase() }
 
@@ -109,6 +109,15 @@ data class Item(val project: String, val id: String, val title: String, val why:
     val suggest get() = parts?.groupValues?.get(1)
     val reason get() = parts?.groupValues?.get(2) ?: why
     val risk get() = riskOf("$title $why")
+
+    /** The plain-words card, one part a line: what it is, what each button does, what Ferryman suggests. */
+    val lines: List<Pair<String?, String>> get() = why.lines().filter { it.isNotBlank() }.map { line ->
+        LABELS.firstOrNull { line.startsWith("$it: ") }?.let { it to line.removePrefix("$it: ") } ?: (null to line)
+    }
+
+    companion object {
+        private val LABELS = listOf("If you approve", "If you decline", "Ferryman suggests")
+    }
 }
 
 /** What approving could cost, in plain words, so a risky question never looks like a harmless one. */
@@ -457,7 +466,7 @@ class MainActivity : AppCompatActivity() {
                 Item(
                     o.optString("project"), o.optString("id"), o.optString("title"), o.optString("why"),
                     (0 until (opts?.length() ?: 0)).map { opts!!.getString(it) }.ifEmpty { listOf("Approve", "Decline") },
-                    o.optString("kind"),
+                    o.optString("kind"), if (o.isNull("details")) "" else o.optString("details"),
                 )
             }
             runOnUiThread {
@@ -496,6 +505,20 @@ class MainActivity : AppCompatActivity() {
             .put("key", item.key).put("project", item.project).put("id", item.id)
             .put("title", item.title).put("why", item.why).put("answer", answer),
     )
+
+    /** What this phone answered through ferryvps and when, so a list made before it landed can't bring the card back. */
+    private fun answered(): Map<String, Long> = try {
+        val o = JSONObject(getSharedPreferences("ferry", MODE_PRIVATE).getString("answered", "{}")!!)
+        o.keys().asSequence().associateWith { o.getLong(it) }
+    } catch (e: Exception) {
+        emptyMap()
+    }
+
+    private fun remember(sent: List<Item>) {
+        val now = System.currentTimeMillis()
+        val kept = answered().filterValues { it > now - 45L * 24 * 3600 * 1000 } + sent.associate { it.key to now }
+        getSharedPreferences("ferry", MODE_PRIVATE).edit().putString("answered", JSONObject(kept).toString()).apply()
+    }
 
     private fun unqueue(key: String) = setQueued(queued().filter { it.getString("key") != key })
 
@@ -539,13 +562,17 @@ class MainActivity : AppCompatActivity() {
                 }
                 return@background
             }
-            val asks = Relay.asks(key)
+            val asks = Relay.asks(key, answered())
             runOnUiThread {
                 relayAsks = asks.associateBy { "${it.project}/${it.id}" }
                 val waiting = queued()
                 val carried = waiting.filter { it.getString("key") in relayAsks }
                 val held = waiting.size - carried.size
-                items = asks.map { Item(it.project, it.id, it.text, "", it.options.ifEmpty { listOf("Approve", "Decline") }, it.kind) }
+                items = asks.map {
+                    val options = it.options.ifEmpty { listOf("Approve", "Decline") }
+                    if (it.title.isEmpty()) Item(it.project, it.id, it.text, "", options, it.kind)
+                    else Item(it.project, it.id, it.title, it.body, options, it.kind, it.text)
+                }
                     .filter { i -> waiting.none { it.getString("key") == i.key } }
                 busy = false; offline = false; error = null; Why.detail = ""; updated = System.currentTimeMillis()
                 if (held > 0) notice = (if (held == 1) "1 answer needs" else "$held answers need") +
@@ -668,6 +695,7 @@ class MainActivity : AppCompatActivity() {
                 }
                 val (sent, kept) = sendEach(known, answer) { Relay.post(bodies[it.key] ?: throw java.io.IOException("not signed in time")) }
                 sent.forEach { unqueue(it.key) }
+                remember(sent)
                 val more = kept.isEmpty() && queued().any { it.getString("key") in relayAsks }
                 runOnUiThread {
                     val gone = (sent + kept).map { it.key }.toSet()
@@ -1460,7 +1488,13 @@ class MainActivity : AppCompatActivity() {
                     item.risk?.let { RiskChip(it) }
                     // Always whole: nobody should approve a sentence that stops half-way.
                     item.suggest?.let { Labelled("They suggest", it, Color.White) }
-                    if (item.reason.isNotBlank()) Labelled(if (item.suggest != null) "Why" else null, item.reason, Body)
+                    if (item.suggest != null) { if (item.reason.isNotBlank()) Labelled("Why", item.reason, Body) }
+                    else item.lines.forEach { (label, words) -> Labelled(label, words, if (label == "Ferryman suggests") Color.White else Body) }
+                    if (item.details.isNotBlank()) {
+                        var more by remember { mutableStateOf(false) }
+                        Link(if (more) "Hide the details" else "Details", colour, 16) { more = !more }
+                        if (more) Text(item.details, fontSize = 14.sp, color = Body, lineHeight = 20.sp)
+                    }
                     if (many) {
                         Link(if (open) "Hide the projects" else "Show the ${item.who}", colour, 16) { open = !open }
                         if (open) Text(group.map { it.who }.distinct().joinToString(", "), fontSize = 15.sp, color = Body, lineHeight = 21.sp)

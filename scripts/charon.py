@@ -230,10 +230,14 @@ def mark_spent(wake, when):
 
 def once(key, **kw):
     """Send a notice only once per key (a day, a month)."""
-    n = notes()
-    if n.get(key):
+    if notes().get(key):
         return
     notify(**kw)
+    mark_note(key)
+
+
+def mark_note(key):
+    n = notes()
     n[key] = now().isoformat()
     NOTES.parent.mkdir(parents=True, exist_ok=True)
     NOTES.write_text(json.dumps(n))
@@ -1584,9 +1588,104 @@ DONE_MARKS = ("kill", "cancel", "retire", "superseded")
 RESTART_RELEASE = re.compile(r"orphaned|died|stale|startup|restart|every engine it was handed", re.I)
 
 
+TOO_BIG = "too big for one run"                              # how a worker's hold on such an order starts
+PART_MARK = "THE WHOLE REQUEST:"
+MAX_PARTS = 8
+
+
+def pause_note(ch, tid, names=None):
+    """Why an order is on hold, or "". Its worker, Charon or a person paused it; nothing runs it
+    until that issuer says otherwise, so the stuck check must not hand it to someone else either."""
+    td = COMMS / ch / "tasks" / tid
+    for n in names if names is not None else os.listdir(td):
+        if n.startswith("interrupt.") and not n.endswith(".acked.json") and "sync-conflict" not in n:
+            try:
+                d = json.loads((td / n).read_text(encoding="utf-8-sig"))
+            except Exception:
+                continue
+            if d.get("action") == "pause":
+                return d.get("note") or "on hold"
+    return ""
+
+
+def file_part(ch, root, n, whole, before):
+    """File part `n` of a request that does not fit in one run. The worker picks the size: it has read
+    the code, and a part that is still too big comes back here."""
+    new = f"{root}-p{n}"[:120]
+    if (COMMS / ch / "tasks" / new).exists():
+        return None
+    o = order_json(ch, root)
+    task = (f"Part {n} of a request that is too big for one run: a run is stopped at about $2 of model use. Do NOT "
+            f"try to do all of it.\n\n1. {before}\n2. Pick the smallest next piece that is useful on its own, do only "
+            "that, run its tests in the foreground, commit and hand in. You are judged on that piece, not on the "
+            "whole.\n3. End your result with one line: `LEFT: ` and what is still to do, or `LEFT: nothing`.\n\n"
+            f"{PART_MARK}\n{whole}")
+    f = scratch(f"{new}.md", task)
+    try:
+        prio = ["--priority", "high"] if o.get("issued_by") in PERSON_CHATS else []
+        ok, out = ferry("channel", "order", "--id", new, "--to", o.get("assigned_to") or ROUTABLE["Crane"],
+                        "--task-file", str(f), "--requires-review", "--agent", "charon", *prio, ch=ch)
+    finally:
+        f.unlink(missing_ok=True)
+    return f"{root}: part {n} filed ({new})" if ok else f"{root}: part {n} could not be filed ({out[-80:]})"
+
+
+def split_big():
+    """Work too big for one run becomes small parts, one after the other (Josh, 15 Dec: 29 runs stopped at
+    the $2 limit, and the same orders were simply run again)."""
+    lines = []
+    for ch in sorted(os.listdir(COMMS)):
+        td = COMMS / ch / "tasks"
+        for tid in os.listdir(td) if td.is_dir() else []:
+            part = re.fullmatch(r"(.+)-p(\d+)", tid)
+            try:
+                names = [n for n in os.listdir(td / tid) if "sync-conflict" not in n]
+            except OSError:
+                continue
+            why = pause_note(ch, tid, names) if any(n.startswith("interrupt.") for n in names) else ""
+            if why.startswith(TOO_BIG) and not killed(td / tid, names):
+                if part:                                 # even one part did not fit: a person cuts it
+                    key = f"split:{ch}/{tid}"
+                    if not notes().get(key):
+                        mark_note(key)
+                        ferry("channel", "send", "--from", "charon", "--to", "claude-ai-josh", "--body",
+                              f"[ash] {tid} in {short_ch(ch)} is one part of a split request and still does not fit in "
+                              "one run. Cut it by hand into smaller orders.", ch="ferryman-ferryman")
+                        lines.append(f"{tid}: a part that is still too big; Ash cuts it")
+                    continue
+                line = file_part(ch, tid, 1, order_text(ch, tid),
+                                 f"An earlier run was cut off. Look first at what it left. {why[len(TOO_BIG):].strip(' :')}")
+                if line and "filed (" in line:
+                    ferry("channel", "interrupt", "--order", tid, "--action", "kill", "--note",
+                          f"Split into smaller orders, starting with {tid}-p1.", "--agent", "charon", ch=ch)
+                if line:
+                    lines.append(line)
+            elif part and any(n.startswith("review.") for n in names) and _accepted(ch, tid):
+                left = re.findall(r"^\W*LEFT:\s*(.+)$", result_text(ch, tid), re.M | re.I)
+                n = int(part.group(2)) + 1
+                # No LEFT line means the worker did not say: the request is not quietly called finished.
+                rest = left[-1].strip(" `*.") if left else "the last part did not say; compare its work with the request"
+                if rest.lower().startswith("nothing") or n > MAX_PARTS:
+                    root, key = part.group(1), f"split-done:{ch}/{part.group(1)}"
+                    who = order_json(ch, root).get("issued_by") or ""
+                    if who in PERSON_CHATS and not notes().get(key):
+                        mark_note(key)
+                        end = "Done" if n <= MAX_PARTS else f"Stopped after {MAX_PARTS} parts, not finished"
+                        ferry("channel", "send", "--from", "charon", "--to", who, "--body",
+                              caller_tag(order_text(ch, root)) + f"{end}: {plain(order_text(ch, root))} (your request "
+                              f"{root}, done in {n - 1} parts). Left: {rest[:600]}", ch=ch)
+                    continue
+                whole = order_text(ch, tid).split(PART_MARK, 1)[-1].strip()
+                line = file_part(ch, part.group(1), n, whole,
+                                 f"Parts 1 to {n - 1} are done and accepted. Still to do, as the last one put it: {rest[:1500]}")
+                if line:
+                    lines.append(line)
+    return lines
+
+
 def _root(tid):
     """The request an order came from: routes add -r, hand-overs -h, stuck moves -s."""
-    while tid[-2:] in ("-r", "-h", "-s"):
+    while tid[-2:] in ("-r", "-h", "-s", "-w"):          # -w: re-filed with checked facts
         tid = tid[:-2]
     return tid
 
@@ -1638,6 +1737,7 @@ def facts(ch, tid):
                      and not RESTART_RELEASE.search(read(n).get("reason") or "")],
         "refusers": [results[-1].split(".")[1]] if refused else [],
         "sendbacks": sum(1 for n in reviews if not read(n).get("accepted")),
+        "paused": pause_note(ch, tid, names),
         "hold": holds[-1] if holds else "", "held": held(names), "said": said,
     }
 
@@ -1709,6 +1809,8 @@ def stuck_cause(g, cap):
     """The cause in plain words, and the one thing that unblocks it: (kind, cause, unblock)."""
     canon = stuck_canonical(g)
     said = " ".join(f["said"] for f in g["orders"])
+    if canon.get("paused"):
+        return ("held", f"on hold on purpose: {canon['paused'][:200]}", "")
     if "master's tap" in canon["hold"] or "master answered" in canon["hold"]:
         return ("tap", f"{canon['to'] or 'its worker'} holds it for your tap as a hardware action",
                 f"approve or reject {canon['id']} on Needs your approval")
@@ -2584,7 +2686,7 @@ def deadlines():
     if (HOME / "stop").exists():
         return {"ran": False, "why": "stopped"}
     with exclusive():
-        lines = access_pass() + check_taps() + carry_answers() + reraise() + hand_over_idle() + stuck_routed() + stuck_requests() + decide_asks() + talk_requests() + daily_health()
+        lines = access_pass() + check_taps() + carry_answers() + reraise() + hand_over_idle() + split_big() + stuck_routed() + stuck_requests() + decide_asks() + talk_requests() + daily_health()
         steps_path = STATE / "deadlines.json"
         try:
             steps = json.loads(steps_path.read_text())

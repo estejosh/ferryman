@@ -1284,4 +1284,39 @@ assert charon.stuck_move(g, g["orders"][0], {}) == (None, "dead")
 charon.gone = real_gone
 STUCK_SKIP_GONE = charon.STUCK_SKIP.unlink()
 
+# Too big for one run: split into parts, never run again whole (15 Dec).
+ORD = charon.COMMS / ST / "tasks"
+
+
+def big(tid, note, text="Build the whole thing"):
+    (ORD / tid).mkdir(parents=True, exist_ok=True)
+    (ORD / tid / "order.json").write_text(json.dumps({"id": tid, "assigned_to": "ichabod-grouchly-swarm",
+        "issued_by": "claude-ai-josh", "created_at": "2026-12-15T04:00:00Z", "payload": {"task": text}}))
+    if note:
+        (ORD / tid / "interrupt.ichabod-grouchly-swarm.json").write_text(json.dumps({"action": "pause", "note": note}))
+
+
+big("b1", "too big for one run: Reached maximum budget ($2). What it got done is on branch x-b1")
+big("b2", "Held by Ash")
+calls.clear()
+out = charon.split_big()
+filed = [c for c in calls if c[:2] == ("channel", "order")]
+assert len(filed) == 1 and "b1-p1" in filed[0] and "--priority" in filed[0], (out, filed)
+assert any(c[:4] == ("channel", "interrupt", "--order", "b1") and "kill" in c for c in calls), calls
+assert charon.stuck_cause({"orders": [charon.facts(ST, "b2")]}, {})[0] == "held", "a hold is not handed to someone else"
+big("b1-p1", "", "Part 1\n" + charon.PART_MARK + "\nBuild the whole thing")
+(ORD / "b1-p1" / "result.w.001.json").write_text(json.dumps({"payload": {"output": "did a\nLEFT: do b"}}))
+(ORD / "b1" / "interrupt.charon.json").write_text('{"action": "kill"}')
+calls.clear()
+assert charon.split_big() == [] and not calls, "the next part waits for the review"
+(ORD / "b1-p1" / "review.r.001.json").write_text('{"accepted": true}')
+assert "part 2 filed" in charon.split_big()[0]
+(ORD / "b1-p1" / "result.w.001.json").write_text(json.dumps({"payload": {"output": "did a\nLEFT: nothing"}}))
+calls.clear()
+assert charon.split_big() == [] and charon.split_big() == [], "nothing left: done"
+assert [c[-1][:5] for c in calls] == ["Done:"], "the filer is told once"
+big("b1-p3", "too big for one run: Reached maximum budget ($2)")
+calls.clear()
+assert "Ash cuts it" in charon.split_big()[0] and charon.split_big() == [], "said once"
+
 print("charon_test: ok")

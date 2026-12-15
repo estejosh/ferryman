@@ -1044,8 +1044,10 @@ paths:
     get:
       summary: Everything across the fleet waiting for the master's Approve or Decline
       description: >
-        In plain words, oldest first: access and head-agent questions, each saying what it
-        does and why.
+        In plain words, oldest first. `title` and `why` are the lead's plain words (what it is,
+        what Approve does, what Decline does, what Ferryman suggests); `details` is what the
+        agent wrote, for a fold. A request the lead has not put in plain words yet, or has
+        closed as done, stale or a copy, is not listed.
       responses:
         '200': {description: the waiting approvals}
         '401': {description: no active session}

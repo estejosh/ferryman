@@ -23,6 +23,7 @@
 
 use crate::Progress;
 use anyhow::{Context, Result, anyhow, bail};
+use ferryman_channel::interrupt::InterruptAction;
 use ferryman_channel::{
     AgentIdentity, ProjectRoute, Recommendation, Review, Task, TaskResult, TaskState,
 };
@@ -896,7 +897,28 @@ struct AgentRun {
     unreachable: bool,
     /// An HTTP engine that took the request and never finished answering it.
     timed_out: bool,
+    /// The order did not fit in one run: the engine hit its spend or turn limit, or could not
+    /// take the prompt. Running it again spends the same money to stop at the same place.
+    too_big: bool,
 }
+
+/// An order that does not fit in one run. Not retried: put on hold for Charon to split.
+#[derive(Debug)]
+struct TooBig {
+    reason: String,
+    branch: String,
+}
+
+impl std::fmt::Display for TooBig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{TOO_BIG}: {}", self.reason)
+    }
+}
+
+impl std::error::Error for TooBig {}
+
+/// How the hold on an order that does not fit in one run starts. Charon looks for it.
+const TOO_BIG: &str = "too big for one run";
 
 /// How a run failed on the engine rather than on the work.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -975,6 +997,9 @@ impl std::error::Error for EngineFault {}
 /// itself did counts: a timeout, a stall, a reply with no tokens, a server error, an
 /// address nothing answers. A CLI that printed a failing test's name has not timed out.
 fn fault_of(config: &AgentConfig, run: &AgentRun) -> Option<(FaultKind, String)> {
+    if run.too_big {
+        return None;
+    }
     let usage = run.usage.or_else(|| engine_usage(&run.stdout));
     let no_tokens = usage.is_none_or(|usage| usage.completion_tokens == 0);
     if run.ok {
@@ -1090,6 +1115,7 @@ async fn run_engine(
                 cost_usd: run.cost_usd,
                 unreachable: run.unreachable,
                 timed_out: run.timed_out,
+                too_big: false,
             })
         }
         None => run_agent(config, workspace, prompt, credentials, heartbeat).await,
@@ -1907,6 +1933,20 @@ fn fold_event_stream(run: &mut AgentRun) {
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_string();
+    // A run cut off at a limit has no `result` text: the reason is in `subtype` and `errors`.
+    // Dropped, it read as a nameless failure and the same order ran again up to five times.
+    let subtype = result.get("subtype").and_then(Value::as_str).unwrap_or("");
+    run.too_big = matches!(subtype, "error_max_budget_usd" | "error_max_turns")
+        || (!run.ok && run.stdout.starts_with("Prompt is too long"));
+    if run.stdout.trim().is_empty() && subtype.starts_with("error") {
+        run.ok = false;
+        let said: Vec<&str> = result
+            .get("errors")
+            .and_then(Value::as_array)
+            .map(|errors| errors.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        run.stdout = format!("{subtype}: {}", said.join("; "));
+    }
     let tail = progress.len().saturating_sub(20);
     for line in &progress[tail..] {
         run.stderr.push_str(line);
@@ -1994,7 +2034,31 @@ const PUBLISHING_NOTICE: &str = "\
 Everything you print to stdout becomes your submitted result, signed with your name and \
 carried to the other machines on this channel. You do not need to submit it yourself and \
 you cannot take it back. Print the deliverable and nothing else - no preamble, no \
-commentary on whether you should submit, no questions.\n\n";
+commentary on whether you should submit, no questions. You get this one run: when you stop, \
+it is over and nothing wakes you later, so never end it waiting on a background build or \
+test - run those in the foreground and finish.\n\n";
+
+/// The most characters of each record that goes into a prompt beside the task itself.
+const PROFILE_CHARS: usize = 12_000;
+const PREVIOUS_CHARS: usize = 24_000;
+const NOTES_CHARS: usize = 12_000;
+const SUBMITTED_CHARS: usize = 60_000;
+
+/// `text` with its middle left out when it is over `max` characters, saying so. The start says
+/// what it is and the end how it came out; on 14 Dec a 900,000-character log from an earlier
+/// attempt was sent whole, four times, and the model died on it each time.
+fn clip_middle(text: &str, max: usize) -> String {
+    let count = text.chars().count();
+    if count <= max {
+        return text.to_string();
+    }
+    let head: String = text.chars().take(max / 3).collect();
+    let tail: String = text.chars().skip(count - (max - max / 3)).collect();
+    format!(
+        "{head}\n\n[... {} characters left out here; the whole text is in the channel ...]\n\n{tail}",
+        count - max
+    )
+}
 
 /// The standing context, if there is any, followed by whatever comes next.
 ///
@@ -2089,7 +2153,10 @@ fn profile_block(route: &ProjectRoute, agent: &str) -> String {
     if check != ferryman_channel::SignatureCheck::Valid {
         return PROFILE_UNVERIFIED_NOTICE.replace("%CHECK%", &format!("{check:?}"));
     }
-    format!("{PROFILE_NOTICE}\n\n{}\n\n", profile.trim_end())
+    format!(
+        "{PROFILE_NOTICE}\n\n{}\n\n",
+        clip_middle(profile.trim_end(), PROFILE_CHARS)
+    )
 }
 
 /// The roster of the OTHER agents on this project, each with what they are
@@ -2319,7 +2386,7 @@ fn work_prompt_with_skills(config: &AgentConfig, task: &Task, skills_text: &str)
         .results
         .iter()
         .find(|r| r.revision == revision)
-        .map(|r| r.payload.to_string())
+        .map(|r| clip_middle(&r.payload.to_string(), PREVIOUS_CHARS))
         .unwrap_or_default();
     with_preamble(
         config,
@@ -2332,7 +2399,10 @@ fn work_prompt_with_skills(config: &AgentConfig, task: &Task, skills_text: &str)
              change and how you will show it is done. Then do the work. Keep everything that \
              was already right. Do not hand in the same work again: if you cannot make the \
              change, say exactly why instead.",
-            sent_back.notes.as_deref().unwrap_or("(no notes given)")
+            clip_middle(
+                sent_back.notes.as_deref().unwrap_or("(no notes given)"),
+                NOTES_CHARS
+            )
         ),
     )
 }
@@ -2350,7 +2420,7 @@ fn review_prompt(config: &AgentConfig, task: &Task, revision: u32, roster: &str)
         .results
         .iter()
         .find(|r| r.revision == revision)
-        .map(|r| r.payload.to_string())
+        .map(|r| clip_middle(&r.payload.to_string(), SUBMITTED_CHARS))
         .unwrap_or_default();
     let evidence = task
         .results
@@ -4491,7 +4561,6 @@ fn stop_for_a_person(
     sent_back: usize,
     report: &dyn Progress,
 ) {
-    let id = &task.order.id;
     let last = task
         .reviews
         .iter()
@@ -4499,14 +4568,35 @@ fn stop_for_a_person(
         .find(|r| !r.accepted)
         .and_then(|r| r.notes.clone())
         .unwrap_or_default();
-    let mut interrupt = ferryman_channel::interrupt::Interrupt {
-        order_id: id.clone(),
-        action: ferryman_channel::interrupt::InterruptAction::Kill,
-        note: format!(
+    stop_order(
+        route,
+        identity,
+        agent,
+        &task.order.id,
+        InterruptAction::Kill,
+        format!(
             "stopped after {sent_back} send-backs (fleet 323: no more rounds; a person settles \
              it). Last review: {}",
             last.chars().take(600).collect::<String>()
         ),
+        report,
+    );
+}
+
+/// End an order (`Kill`) or put it on hold (`Pause`) in this agent's own name, and let go of it.
+fn stop_order(
+    route: &ProjectRoute,
+    identity: &AgentIdentity,
+    agent: &str,
+    id: &str,
+    action: InterruptAction,
+    note: String,
+    report: &dyn Progress,
+) {
+    let mut interrupt = ferryman_channel::interrupt::Interrupt {
+        order_id: id.to_string(),
+        action,
+        note,
         issued_by: agent.to_string(),
         created_at: chrono::Utc::now(),
         signed_by: None,
@@ -4515,7 +4605,9 @@ fn stop_for_a_person(
     identity.sign_interrupt(&mut interrupt);
     match ferryman_channel::interrupt::write_interrupt(route, &interrupt) {
         Ok(_) => report.warn(&format!(
-            "  {id}: sent back {sent_back} times; stopped for a person, not run again"
+            "  {id}: not run again ({}): {}",
+            action.as_str(),
+            interrupt.note
         )),
         Err(error) => report.warn(&format!("  {id}: could not stop it: {error:#}")),
     }
@@ -4608,6 +4700,19 @@ async fn attempt(
         stop_for_a_person(route, identity, &config.agent, task, sent_back, report);
         return false;
     }
+    // Never a third run on an engine that started this revision twice and finished neither,
+    // however they ended - an error, a timeout, or the worker dying under it.
+    let run_key = format!(
+        "{}/{id}/{}",
+        route.project_id,
+        task.latest_revision().unwrap_or(0)
+    );
+    tried.extend(crate::engines::worn_out(
+        &config.agent,
+        &run_key,
+        chrono::Utc::now(),
+    ));
+    let mut unfinished;
     // Engines whose model call failed on this order in this attempt - timed out, stalled,
     // returned no tokens, errored - each with why. Each is marked down and the same order
     // goes straight on, up to `max_engines_per_order` of them.
@@ -4651,7 +4756,9 @@ async fn attempt(
         let mut effective = config.with_engine_effort(&engine, Some(effort));
         // Each order runs for its own budget, not one flat limit for every job.
         effective.timeout = job_budget(routing.as_ref(), config.timeout);
-        match do_work(
+        unfinished =
+            crate::engines::run_started(&config.agent, &engine.name, &run_key, chrono::Utc::now());
+        let done = do_work(
             route,
             &effective,
             identity,
@@ -4659,8 +4766,37 @@ async fn attempt(
             (concurrent, routing.as_ref()),
             report,
         )
-        .await
-        {
+        .await;
+        // Counted as unfinished unless it ended in a result or never really ran.
+        if match &done {
+            Ok(()) => true,
+            Err(error) => {
+                error.downcast_ref::<SharedCheckout>().is_some()
+                    || error
+                        .downcast_ref::<crate::engines::Unavailable>()
+                        .is_some()
+                    || error.downcast_ref::<EngineFault>().is_some_and(|fault| {
+                        !matches!(fault.kind, FaultKind::TimedOut | FaultKind::Stalled)
+                    })
+            }
+        } {
+            crate::engines::run_settled(&config.agent, &engine.name, &run_key);
+        }
+        match done {
+            Err(error) if error.downcast_ref::<TooBig>().is_some() => {
+                if let Some(big) = error.downcast_ref::<TooBig>() {
+                    stop_order(
+                        route,
+                        identity,
+                        &config.agent,
+                        id,
+                        InterruptAction::Pause,
+                        format!("{big}. What it got done is on branch {}", big.branch),
+                        report,
+                    );
+                }
+                return false;
+            }
             // No checkout of its own while others run beside it: not a failure and not
             // the engine's doing. Let go of the claim so a pass that runs it alone (or
             // another machine) takes it, rather than run it in the others' checkout.
@@ -4736,6 +4872,21 @@ async fn attempt(
                 report.warn(&format!(
                     "  {id}: attempt {failures} of {MAX_TASK_ATTEMPTS} failed: {error:#}"
                 ));
+            }
+            // That was this engine's last go at it. With no other engine here to hand it to,
+            // say why in the channel and let go, so it moves on instead of waiting in silence.
+            if unfinished >= crate::engines::MAX_UNFINISHED
+                && next_routed(route, config, task, &tried).is_err()
+            {
+                let why = crate::engines::clip_reason(&format!("{error:#}"));
+                let note = format!(
+                    "failed {unfinished} times here and will not be run a third time: {why}"
+                );
+                if ferryman_channel::release_own_claim(route, id, &config.agent, &note, identity)
+                    .is_err()
+                {
+                    let _ = ferryman_channel::interrupt::abandon_claim(route, id, &config.agent);
+                }
             }
             false
         }
@@ -5389,7 +5540,6 @@ async fn do_work(
 ) -> Result<()> {
     // Whether others run beside this order, and why the smart router chose this engine.
     let (concurrent, routing) = how;
-    use ferryman_channel::interrupt::InterruptAction;
 
     let id = &task.order.id;
     let revision = task.latest_revision().unwrap_or(0) + 1;
@@ -5643,6 +5793,7 @@ async fn do_work(
     // anything is committed or published, and the worktree is left where it is: the
     // next engine is handed the same checkout, with whatever the last one got done.
     if !run.ok
+        && !run.too_big
         && let Some(skip) = unavailable(config, &run)
         && skip.until.is_some()
     {
@@ -5761,6 +5912,16 @@ async fn do_work(
             "the redo of {id} changed nothing since the revision that was sent back (same \
              commit or the same answer); not submitted (fleet 323)"
         )
+    }
+    if run.too_big {
+        return Err(TooBig {
+            reason: engine_failure_detail(&AgentRun {
+                stdout: run.stdout.clone(),
+                ..AgentRun::default()
+            }),
+            branch,
+        }
+        .into());
     }
     if !run.ok {
         // Left claimed on purpose. Marking it failed would need a state this protocol
@@ -9232,6 +9393,34 @@ mod tests {
         );
     }
 
+    /// 14 Dec: one order ran six times on one engine, across worker restarts.
+    #[tokio::test]
+    async fn an_engine_that_started_an_order_twice_and_finished_neither_never_gets_a_third_run() {
+        hermetic_machine();
+        let comms = tempfile::tempdir().unwrap();
+        let spec = TWO_ENGINES.replace("fake://quota", "fake://ok:from the worn engine");
+        let (route, config) = channel_with_order_for_wisp(comms.path(), "t-worn", &spec);
+        let key = format!("{}/t-worn/0", route.project_id);
+        let now = chrono::Utc::now();
+        assert_eq!(crate::engines::run_started("wisp", "broke", &key, now), 1);
+        assert!(crate::engines::worn_out("wisp", &key, now).is_empty());
+        assert_eq!(crate::engines::run_started("wisp", "broke", &key, now), 2);
+
+        assert_eq!(work_once(&route, &config, &crate::Silent).await.unwrap(), 1);
+
+        let task = ferryman_channel::read_task(&route, "t-worn").unwrap();
+        assert_eq!(task.results[0].payload["engine"], "free");
+        // The run that worked leaves nothing counted, and the old count runs out.
+        let later = now + chrono::Duration::days(4);
+        assert!(crate::engines::worn_out("wisp", &key, later).is_empty());
+        assert!(
+            crate::engines::Ledger::load("wisp")
+                .state("free")
+                .unfinished
+                .is_empty()
+        );
+    }
+
     #[tokio::test]
     async fn with_every_engine_out_of_credit_the_worker_holds_off_and_says_why() {
         hermetic_machine();
@@ -11381,8 +11570,24 @@ mod fold_event_stream_tests {
             ..AgentRun::default()
         };
         fold_event_stream(&mut run);
-        assert!(!run.ok);
+        assert!(!run.ok && !run.too_big);
         assert_eq!(run.stdout, "nope");
+        // Claude's own words when `--max-budget-usd` stops it: no `result`, the reason elsewhere.
+        let mut capped = AgentRun {
+            stdout: "{\"type\":\"result\",\"subtype\":\"error_max_budget_usd\",\"is_error\":true,\"errors\":[\"Reached maximum budget ($2)\"]}".into(),
+            ..AgentRun::default()
+        };
+        fold_event_stream(&mut capped);
+        assert!(capped.too_big);
+        assert_eq!(
+            capped.stdout,
+            "error_max_budget_usd: Reached maximum budget ($2)"
+        );
+        let long = "x".repeat(900_000);
+        let cut_down = clip_middle(&format!("START{long}END"), PREVIOUS_CHARS);
+        assert!(cut_down.len() < PREVIOUS_CHARS + 200);
+        assert!(cut_down.starts_with("START") && cut_down.ends_with("END"));
+        assert_eq!(clip_middle("short", 10), "short");
         let mut cut = AgentRun {
             stdout: "{\"type\":\"assistant\"}
 "

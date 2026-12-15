@@ -2274,12 +2274,17 @@ impl Bridge {
                     Vec::new(),
                 ));
             }
-            for question in questions::pending(&route) {
+            for (question, plain) in ferryman_channel::cards::for_master(&route) {
                 let key = format!("q:{project}:{}", question.id);
                 if self.state.posted.contains(&key) {
                     continue;
                 }
                 self.state.posted.push(key);
+                // The lead's plain words, when it wrote them.
+                let text = plain.map_or_else(
+                    || question.text.clone(),
+                    |words| format!("{}\n\n{}", words.title, words.body()),
+                );
                 // A seat or a reviewing head is granted with the master's own key, which the
                 // bridge never holds: it only points at the dashboard, where one tap signs it.
                 let track = Track::Question {
@@ -2295,7 +2300,7 @@ impl Bridge {
 
 {}",
                             dashboard_link(),
-                            excerpt(&question.text, 1500)
+                            excerpt(&text, 1500)
                         ),
                         Vec::new(),
                     ));
@@ -2344,7 +2349,7 @@ impl Bridge {
                 actions.push(tracked(
                     track,
                     home,
-                    format!("{number} - {heading}\n\n{}", excerpt(&question.text, room)),
+                    format!("{number} - {heading}\n\n{}", excerpt(&text, room)),
                     buttons,
                 ));
             }
