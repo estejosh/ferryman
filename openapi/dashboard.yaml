@@ -306,7 +306,7 @@ paths:
         whether a kept key is on disk, whether the signed-in person is the fleet's master, and
         the last ten lines of the custody log (what was signed, for which card, answered by whom).
       responses:
-        '200': {description: '`available`, `unavailable`, `on`, `kept`, `is_master`, `recent`'}
+        '200': {description: '`available`, `unavailable`, `on`, `kept`, `is_master`, `phone_due` (the phone needs renewing as a signer within a week), `recent`'}
         '401': {description: no active session}
   /api/custody/on:
     post:

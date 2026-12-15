@@ -227,6 +227,7 @@ class MainActivity : AppCompatActivity() {
     private var updateReady by mutableStateOf(false)
     private var addressOpen by mutableStateOf(false)
     private var updateLater by mutableStateOf(false)
+    private var gap by mutableStateOf(SignerGap())
     private var history by mutableStateOf<List<Past>>(emptyList())
 
     /** An answer shown as sent but held back for UNDO_MS, so a slip can be taken back. */
@@ -499,7 +500,10 @@ class MainActivity : AppCompatActivity() {
                     o.optString("kind"), if (o.isNull("details")) "" else o.optString("details"),
                 )
             }
+            // A phone that cannot answer every kind of card says so here, not by failing later.
+            val missing = if (Signer.ready(this)) runCatching { Api.signerGap(Vault.base(this), t) }.getOrDefault(SignerGap()) else SignerGap()
             runOnUiThread {
+                gap = missing
                 items = list.filter { it.key !in sending }
                 busy = false; offline = false; error = null; Why.detail = ""; updated = System.currentTimeMillis()
             }
@@ -631,6 +635,24 @@ class MainActivity : AppCompatActivity() {
                     // The computer just answered, so any older "can't reach" is stale.
                     busy = false; offline = false; error = null; Why.detail = ""; relayKey = key
                     notice = "This phone is now a signer. When your computers are off, open Ferry as usual: questions come through ferryvps."
+                }
+            }
+        }
+    }
+
+    /** One fingerprint, and this phone can answer every kind of card, PC on or off (ADR 0039). */
+    private fun closeGap() {
+        val t = token ?: return
+        val g = gap
+        fingerprint("Approve everything from this phone", if (g.keep) "Your main computer keeps your signing key, to finish setups you approve" else "For the next 30 days", null) {
+            busy = true
+            background {
+                if (g.renew) Signer.setKeyList(this, Api.makeSigner(Vault.base(this), t, Signer.signerKey(), Signer.pollKey(), Signer.encryptionKey(this)))
+                if (g.keep) Api.custodyOn(Vault.base(this), t)
+                runOnUiThread {
+                    gap = SignerGap()
+                    notice = "Done. You can answer every kind of card from this phone."
+                    refresh()
                 }
             }
         }
@@ -1444,6 +1466,7 @@ class MainActivity : AppCompatActivity() {
                         }
                     }
                     if (!notifOn) item { Box(side) { NotificationsOff() } }
+                    if (gap.any && !relayMode) item { Box(side) { GapCard() } }
                     if (shown.isEmpty() && !busy && !offline && error == null && updated != null) item { AllDone() }
                     items(cards, key = { it[0].key }) { Box(side.animateItem()) { ApprovalCard(it) } }
                     // Below the questions: answering comes before updating.
@@ -1622,6 +1645,22 @@ class MainActivity : AppCompatActivity() {
                 Button(onClick = {
                     startActivity(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, packageName))
                 }) { Text("Turn on") }
+            }
+        }
+    }
+
+    @Composable
+    private fun GapCard() {
+        Surface(color = Color(0xFF3B2A12), shape = RoundedCornerShape(16.dp), modifier = Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(16.dp)) {
+                Text(
+                    if (gap.keep) "Let this phone approve everything, even project setups and even when your computer is off. " +
+                        "Your main computer keeps your signing key so it can finish the setups you approve here."
+                    else "This phone's permission to approve needs renewing. One touch, and it is good for 30 days.",
+                    color = Color.White, fontSize = 15.sp, lineHeight = 21.sp,
+                )
+                Spacer(Modifier.height(8.dp))
+                Button(onClick = { closeGap() }, enabled = !busy) { Text("Turn on") }
             }
         }
     }

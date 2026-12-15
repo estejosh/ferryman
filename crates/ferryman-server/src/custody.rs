@@ -417,6 +417,41 @@ fn phone_of(root: &Root, master: &AgentIdentity) -> Option<RelayKey> {
         .find(|k| k.role == ROLE_PHONE && k.name == name)
 }
 
+/// Whether the master's phone should be renewed as a signer: within a week it could no longer
+/// answer (or it never could) in the fleet home or in a project that knows it. The app then
+/// asks for one fingerprint, so no card is left that only the PC can answer (ADR 0039).
+#[must_use]
+pub fn phone_due(root: &Root, master: &AgentIdentity) -> bool {
+    let Some(phone) = phone_of(root, master) else {
+        return false;
+    };
+    let soon = Utc::now() + chrono::Duration::days(7);
+    let lacks = |route: &ProjectRoute| {
+        !delegation::authority(
+            &route.communications,
+            &route.project_id,
+            master.name(),
+            &phone.name,
+            delegation::IMPROVE,
+            soon,
+        )
+        .allowed()
+    };
+    lacks(&fleethome::route(root))
+        || root
+            .projects()
+            .iter()
+            .filter_map(|entry| entry.route(root).ok().map(|(route, _)| route))
+            .filter(|route| route.agents.iter().any(|a| a.name == phone.name))
+            .filter(|route| {
+                ferryman_channel::ferry::master_of(&route.communications)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|m| m.eq_ignore_ascii_case(master.name()))
+            })
+            .any(|route| lacks(&route))
+}
+
 /// Put the master's phone on `route`'s roster and delegate it `scopes` for 30 days, unless
 /// it may already answer there. Returns whether it signed.
 ///

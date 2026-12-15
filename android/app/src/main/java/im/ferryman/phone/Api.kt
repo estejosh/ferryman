@@ -110,6 +110,16 @@ object Api {
             session(token),
         ).getJSONObject("key_list")
 
+    /**
+     * What is missing before this phone can answer every kind of card, PC on or off: renewing
+     * it as a signer, and the main computer keeping the key that finishes project setups.
+     */
+    fun signerGap(base: String, token: String): SignerGap = signerGap(call("$base/api/custody", null, session(token)))
+
+    fun custodyOn(base: String, token: String) {
+        call("$base/api/custody/on", JSONObject(), session(token))
+    }
+
     /** Admit a browser (phone-josh-web) to the relay key list; the master's signature is the computer's. */
     fun addBrowser(base: String, token: String, signerKey: String, encryptionKey: String): JSONObject =
         call("$base/api/phone/web", JSONObject().put("signer_key", signerKey).put("encryption_key", encryptionKey), session(token))

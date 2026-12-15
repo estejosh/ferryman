@@ -2362,6 +2362,7 @@ async fn custody_get(
         "on": crate::custody::is_on(),
         "kept": crate::custody::kept(&root),
         "is_master": is_master,
+        "phone_due": is_master && crate::custody::phone_due(&root, &current),
         "recent": recent,
     })))
 }
@@ -11650,6 +11651,14 @@ mod tests {
         let made = phone_signer(&root, &josh, &beastly, &"cd".repeat(32), &body).unwrap();
         assert_eq!(made["projects"], 1);
         assert_eq!(made["name"], "phone-josh");
+        // The fleet home's cards (set up a project) are the phone's to answer too. A phone
+        // paired without that permission is due: the app asks for one fingerprint to renew.
+        assert!(!crate::custody::phone_due(&root, &josh));
+        let fleet_grant = fleet.communications.join("delegations/phone-josh.json");
+        std::fs::remove_file(&fleet_grant).unwrap();
+        assert!(crate::custody::phone_due(&root, &josh));
+        let made = phone_signer(&root, &josh, &beastly, &"cd".repeat(32), &body).unwrap();
+        assert!(fleet_grant.exists() && !crate::custody::phone_due(&root, &josh));
         // In josh's project the phone may release; in eve's it is not even on the roster.
         let now = Utc::now();
         assert!(matches!(
