@@ -115,6 +115,12 @@ assert [a["action"] for a in ok] == ["order", "remember", "task_add"], ok
 assert any("no project" in d for d in dropped), dropped
 assert ok[0]["priority"] == "high" and ok[2]["due"] == "2026-12-20"
 assert c.validate("nope", known) == ([], ["actions is not a list"])
+busy = {"open": {"open": 9}, "orders": [{"id": "x", "title": "T" * 120, "state": "open"}] * 6, "waiting_on_josh": ["W" * 100] * 5,
+        "charon_recent": ["C" * 160] * 3, "finished_this_week": 4, "latest_finished": ["F" * 120] * 6}
+fleet = {**{f"p{i:02}": busy for i in range(60)}, "zz-top": {**busy, "latest_finished": ["fixed the map"]}}
+told = c.snapshot_text(fleet, "What's going on with ZZ Top?")
+assert told.startswith('{"zz-top"') and "fixed the map" in told, "the project he names comes first, in full"
+assert all(f'"{p}"' in told for p in fleet), "no project falls out of the prompt"
 risky = {"action": "order", "project": "hone", "title": "Pay invoice", "task": "Wire $900 to acct 123"}
 assert not c.validate([risky], known, "what's going on with hone?")[0]
 assert c.validate([risky], known, "have Crane pay the hone invoice")[0]
