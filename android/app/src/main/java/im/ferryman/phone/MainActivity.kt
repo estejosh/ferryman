@@ -9,8 +9,6 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
-import android.webkit.WebView
-import android.webkit.WebViewClient
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
@@ -61,6 +59,7 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.DateRange
 import androidx.compose.material.icons.filled.Email
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Send
@@ -91,7 +90,6 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.delay
 import org.json.JSONArray
@@ -145,7 +143,6 @@ sealed interface Screen {
     data object Pair : Screen
     data object Locked : Screen
     data object Home : Screen
-    data object Dashboard : Screen
     data object Board : Screen
     data object Stuck : Screen
     data object Allowance : Screen
@@ -187,7 +184,6 @@ private const val SUPPORT = "support@ferryman.im"
 private const val NO_INTERNET = "Your phone has no internet. Check Wi-Fi or mobile data, then try again."
 private const val AWAY = "Your home computer isn't reachable right now, so Ferry is using ferryvps. Answers apply when it's back."
 private const val OFFLINE = "Can't reach your computer. Check it is switched on, and that Tailscale is on in this phone."
-private const val REFUSED = "Your computer answered but couldn't show your projects. Try again in a few minutes; if it keeps happening, tell Ash."
 
 /**
  * Why the last connection failed, in plain words, plus the exact error under "Details"
@@ -227,6 +223,7 @@ class MainActivity : AppCompatActivity() {
     private var updateReady by mutableStateOf(false)
     private var addressOpen by mutableStateOf(false)
     private var updateLater by mutableStateOf(false)
+    private var updating by mutableStateOf(false)
     private var gap by mutableStateOf(SignerGap())
     private var history by mutableStateOf<List<Past>>(emptyList())
 
@@ -257,14 +254,12 @@ class MainActivity : AppCompatActivity() {
     private val recorder by lazy { Recorder(this) }
     private val player by lazy { Player(this) { playingKey = it } }
 
-    /** Where the next fingerprint leads: back to the board when Ferry locked itself there. */
-    private var next: Screen = Screen.Home
     private val board by lazy {
         BoardModel(
             BoardStore.of(this), { Vault.base(this) }, { token },
             why = { if (noInternet()) NO_INTERNET else if (it is java.io.IOException) Why.of(it) else "Ferry couldn't read the board. Try again." },
             lock = {
-                token = null; next = Screen.Board
+                token = null; tab = 2
                 notice = "For your safety Ferry locked itself. Your fingerprint takes you back to your board."
                 screen = Screen.Locked
             },
@@ -278,6 +273,9 @@ class MainActivity : AppCompatActivity() {
         // Re-checked each time: the person may have just turned them on in Settings.
         notifOn = NotificationManagerCompat.from(this).areNotificationsEnabled()
         resumed = true
+        Updater.showing = true
+        updating = false
+        checkVersion()
     }
 
     override fun onPause() {
@@ -302,10 +300,7 @@ class MainActivity : AppCompatActivity() {
         // Ask for notifications only once the phone is set up (it means nothing before), and
         // before a fingerprint prompt: the permission dialog would cancel one.
         if (!opened(intent) && !askNotifications()) start()
-        Thread {
-            val base = Vault.ensureBase(this)
-            if (base.isNotEmpty()) updateReady = try { Api.latestVersion(base) > BuildConfig.VERSION_CODE } catch (e: Exception) { false }
-        }.start()
+        Vault.tag(this)
         setContent { MaterialTheme(colorScheme = FerryColors) { App() } }
     }
 
@@ -374,6 +369,9 @@ class MainActivity : AppCompatActivity() {
 
     override fun onStop() {
         super.onStop()
+        Updater.showing = false
+        // Out of sight: the moment a new version can go in without interrupting him.
+        if (updateReady && held == null) ApprovalsWorker.schedule(this)
         // Leaving the app sends a held answer now rather than losing it.
         if (held != null) { main.removeCallbacks(send); send.run() }
     }
@@ -471,7 +469,7 @@ class MainActivity : AppCompatActivity() {
                     if (down && !Signer.ready(this)) runOnUiThread { savedBoard = BoardStore.of(this).lastAt() > 0 }
                     if (!down || !Signer.ready(this)) throw e
                     relayKey = Signer.openKey(this)
-                    runOnUiThread { relayMode = true; notice = AWAY; screen = next; next = Screen.Home; refresh() }
+                    runOnUiThread { relayMode = true; notice = AWAY; screen = Screen.Home; refresh() }
                     return@background
                 }
                 // Opened now, inside this fingerprint's 30 seconds: if beastly drops out later
@@ -483,8 +481,7 @@ class MainActivity : AppCompatActivity() {
                     token = t
                     notice = null
                     savedBoard = false
-                    screen = next
-                    next = Screen.Home
+                    screen = Screen.Home
                     refresh()
                 }
             }
@@ -882,15 +879,27 @@ class MainActivity : AppCompatActivity() {
         Scaffold(
             containerColor = Navy, contentWindowInsets = WindowInsets(0, 0, 0, 0),
             bottomBar = {
-                NavigationBar(containerColor = Panel) {
-                    NavigationBarItem(tab == 0, { tab = 0 }, { Icon(Icons.Filled.Email, null) }, label = { Text("Chat") })
-                    NavigationBarItem(tab == 1, { tab = 1 }, { Icon(Icons.Filled.Check, null) },
-                        label = { Text(if (items.isEmpty()) "Approvals" else "Approvals (${Groups.group(items).size})") })
+                Column {
+                    // On every tab, so a new version is never missed (15 Dec).
+                    if (updateReady && !updateLater) UpdateCard()
+                    NavigationBar(containerColor = Panel) {
+                        NavigationBarItem(tab == 0, { tab = 0 }, { Icon(Icons.Filled.Email, null) }, label = { Text("Chat") })
+                        // Josh, 15 Dec: the board one tap away, in the app, never a web page.
+                        NavigationBarItem(tab == 2, { tab = 2 }, { Icon(Icons.Filled.DateRange, null) }, label = { Text("Board") })
+                        NavigationBarItem(tab == 1, { tab = 1 }, { Icon(Icons.Filled.Check, null) },
+                            label = { Text(if (items.isEmpty()) "Approvals" else "Approvals (${Groups.group(items).size})") })
+                    }
                 }
             },
         ) { pad ->
             Box(Modifier.fillMaxSize().padding(bottom = pad.calculateBottomPadding())) {
-                if (tab == 1) HomeScreen() else ChatScreen(
+                if (tab == 2) {
+                    val prefs = getSharedPreferences("ferry", MODE_PRIVATE)
+                    BoardScreen(
+                        board, back = null, openWithFinger = { tab = 2; relayMode = false; relayKey = null; notice = null; screen = Screen.Locked; unlock() },
+                        hintSeen = prefs.getBoolean("board_hint", false), sawHint = { prefs.edit().putBoolean("board_hint", true).apply() },
+                    )
+                } else if (tab == 1) HomeScreen() else ChatScreen(
                     chatLines, relayKey != null, chatNote, playingKey, recording,
                     ChatActions(
                         unlock = { chatUnlock() }, poll = { chatRefresh() }, send = { chatSend(it) }, record = { chatRecord(it) },
@@ -944,13 +953,22 @@ class MainActivity : AppCompatActivity() {
         )
     }
 
+    /** Whether beastly has a newer build: asked every time the app comes to the front. */
+    private fun checkVersion() = Thread {
+        val base = Vault.ensureBase(this)
+        if (base.isNotEmpty()) {
+            val newer = try { Api.latestVersion(base) > BuildConfig.VERSION_CODE } catch (e: Exception) { false }
+            runOnUiThread { updateReady = newer }
+        }
+    }.start()
+
     private fun update() {
         if (!packageManager.canRequestPackageInstalls()) {
             // Android asks once whether Ferry may install its own updates.
             startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:$packageName")))
             return
         }
-        updateLater = true
+        updating = true
         background { Updater.check(this) }
     }
 
@@ -985,11 +1003,11 @@ class MainActivity : AppCompatActivity() {
                 val prefs = getSharedPreferences("ferry", MODE_PRIVATE)
                 BoardScreen(
                     board, back = { screen = if (token == null && !relayMode) Screen.Locked else Screen.Home },
-                    openWithFinger = { next = Screen.Board; relayMode = false; relayKey = null; notice = null; screen = Screen.Locked; unlock() },
+                    openWithFinger = { tab = 2; relayMode = false; relayKey = null; notice = null; screen = Screen.Locked; unlock() },
                     hintSeen = prefs.getBoolean("board_hint", false), sawHint = { prefs.edit().putBoolean("board_hint", true).apply() },
                 )
-            } else if (screen == Screen.Dashboard || screen == Screen.Stuck) {
-                key(screen) { DashboardScreen(if (screen == Screen.Stuck) "#stuck" else "") }
+            } else if (screen == Screen.Stuck) {
+                StuckScreen()
             } else {
                 // A column of readable width on a tablet or an unfolded phone, not lines a foot long.
                 Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
@@ -1469,8 +1487,6 @@ class MainActivity : AppCompatActivity() {
                                 Box {
                                     IconButton(onClick = { menu = true }) { Icon(Icons.Filled.MoreVert, "Menu", tint = Color.White) }
                                     DropdownMenu(menu, { menu = false }) {
-                                        DropdownMenuItem({ Text("Your board: what matters most") }, { menu = false; screen = Screen.Board })
-                                        DropdownMenuItem({ Text("See how your projects are doing") }, { menu = false; screen = Screen.Dashboard })
                                         DropdownMenuItem({ Text("Stuck: what the fleet could not move") }, { menu = false; screen = Screen.Stuck })
                                         DropdownMenuItem({ Text("Leftover AI allowance") }, { menu = false; screen = Screen.Allowance })
                                         // X25519 needs Android 12; older phones keep the computer-only path.
@@ -1502,7 +1518,6 @@ class MainActivity : AppCompatActivity() {
                     if (shown.isEmpty() && !busy && !offline && error == null && updated != null) item { AllDone() }
                     items(cards, key = { it[0].key }) { Box(side.animateItem()) { ApprovalCard(it) } }
                     // Below the questions: answering comes before updating.
-                    if (updateReady && !updateLater) item { Box(side) { UpdateCard() } }
                     if (shown.isNotEmpty()) item {
                         Text(
                             "Approve asks for your fingerprint (or your phone PIN). Send back asks them to change it and try again. " +
@@ -1510,13 +1525,6 @@ class MainActivity : AppCompatActivity() {
                                 "it shares a secret, spends money, deletes something or reaches outside.",
                             fontSize = 15.sp, color = Body, lineHeight = 21.sp, modifier = side.padding(horizontal = 4.dp),
                         )
-                    }
-                    // Josh's board: drag milestones into the order he wants; Ferryman works in that order.
-                    item {
-                        Button(
-                            onClick = { screen = Screen.Board }, modifier = side.fillMaxWidth().height(52.dp),
-                            shape = RoundedCornerShape(16.dp),
-                        ) { Text("Your board: what matters most", fontSize = 16.sp) }
                     }
                     // Josh, 15 Dec: "Why do I keep having to relay?" What the fleet could not move, and what unblocks it.
                     item {
@@ -1526,15 +1534,6 @@ class MainActivity : AppCompatActivity() {
                             colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White),
                             border = androidx.compose.foundation.BorderStroke(1.dp, Color(0xFF2C3E57)),
                         ) { Text("Stuck: what the fleet could not move", fontSize = 16.sp) }
-                    }
-                    // How the projects are doing lives on the full dashboard; make it findable.
-                    item {
-                        OutlinedButton(
-                            onClick = { screen = Screen.Dashboard }, modifier = side.fillMaxWidth().height(52.dp),
-                            shape = RoundedCornerShape(16.dp),
-                            colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White),
-                            border = androidx.compose.foundation.BorderStroke(1.dp, Color(0xFF2C3E57)),
-                        ) { Text("See how your projects are doing", fontSize = 16.sp) }
                     }
                     if (history.isNotEmpty()) {
                         item {
@@ -1702,9 +1701,11 @@ class MainActivity : AppCompatActivity() {
         // One slim line at the top: seen at once, and it barely moves the questions.
         Surface(color = Color(0xFF1E3A5F), shape = RoundedCornerShape(16.dp), modifier = Modifier.fillMaxWidth()) {
             Row(Modifier.padding(start = 16.dp, end = 6.dp, top = 6.dp, bottom = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text("New version ready (1 minute)", Modifier.weight(1f), color = Color.White, fontSize = 15.sp)
-                TextButton(onClick = { updateLater = true }) { Text("Later", color = Body) }
-                Button(onClick = { update() }) { Text("Update") }
+                Text(if (updating) "Getting the new version..." else "New version ready (1 minute)", Modifier.weight(1f).padding(vertical = 10.dp), color = Color.White, fontSize = 15.sp)
+                if (!updating) {
+                    TextButton(onClick = { updateLater = true }) { Text("Later", color = Body) }
+                    Button(onClick = { update() }) { Text("Update") }
+                }
             }
         }
     }
@@ -1786,103 +1787,54 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    /** What the fleet could not move by itself, and what unblocks it: in the app (Josh, 15 Dec). */
     @Composable
-    private fun DashboardScreen(page: String = "") {
+    private fun StuckScreen() {
         BackHandler { screen = Screen.Home }
-        var loading by remember { mutableStateOf(true) }
-        var failed by remember { mutableStateOf(false) }
-        var refused by remember { mutableStateOf(false) }
-        var web by remember { mutableStateOf<WebView?>(null) }
-        Column(Modifier.fillMaxSize().safeDrawingPadding()) {
-            Row(Modifier.fillMaxWidth().padding(4.dp), verticalAlignment = Alignment.CenterVertically) {
-                TextButton(onClick = { screen = Screen.Home }) { Text("< Back to questions", fontSize = 16.sp) }
-            }
-            if (loading && !failed) LinearProgressIndicator(Modifier.fillMaxWidth())
-            if (failed) Column(Modifier.padding(16.dp).verticalScroll(rememberScrollState())) {
-                ErrorBox(if (refused) REFUSED else if (noInternet()) NO_INTERNET else OFFLINE) {
-                    failed = false; refused = false; loading = true; web?.reload()
-                }
-                // 11 Dec: when beastly is down, show what the dashboard said the last time it answered.
-                // ponytail: the phone's own snapshot of the page text; serve it from the relay if
-                // a phone that never saw the dashboard needs it.
-                val prefs = getSharedPreferences("ferry", MODE_PRIVATE)
-                val at = prefs.getLong("dash_at", 0L)
-                Text(
-                    "Your approvals still work through the relay.",
-                    Modifier.padding(top = 12.dp), color = Color.White, fontSize = 15.sp,
-                )
-                if (at > 0) {
-                    val whenSeen = java.text.SimpleDateFormat("EEE HH:mm", java.util.Locale.getDefault()).format(java.util.Date(at))
-                    Text(
-                        "How your projects looked when your computer last answered ($whenSeen):",
-                        Modifier.padding(top = 12.dp, bottom = 4.dp), color = Color.White, fontSize = 15.sp,
-                    )
-                    Text(prefs.getString("dash_text", "") ?: "", color = Body, fontSize = 13.sp, lineHeight = 18.sp)
-                }
-            }
-            val t = token
-            AndroidView(
-                factory = { ctx ->
-                    WebView(ctx).apply {
-                        setBackgroundColor(android.graphics.Color.parseColor("#0B1320"))
-                        settings.javaScriptEnabled = true
-                        settings.domStorageEnabled = true
-                        var injected = false
-                        webViewClient = object : WebViewClient() {
-                            override fun onReceivedError(view: WebView, req: android.webkit.WebResourceRequest, err: android.webkit.WebResourceError) {
-                                if (req.isForMainFrame) {
-                                    Why.detail = "WebView ${err.errorCode}: ${err.description}"
-                                    failed = true; loading = false
-                                }
-                            }
-
-                            // 10 Dec: a refusal from the computer showed Chrome's raw error page.
-                            override fun onReceivedHttpError(view: WebView, req: android.webkit.WebResourceRequest, res: android.webkit.WebResourceResponse) {
-                                if (req.isForMainFrame && res.statusCode >= 400) {
-                                    Why.detail = "Dashboard answered ${res.statusCode}: ${res.reasonPhrase}"
-                                    refused = true; failed = true; loading = false
-                                }
-                            }
-
-                            override fun onReceivedSslError(view: WebView, handler: android.webkit.SslErrorHandler, err: android.net.http.SslError) {
-                                Why.detail = "WebView certificate: ${err}"
-                                handler.cancel()
-                                failed = true; loading = false
-                            }
-
-                            override fun onPageFinished(view: WebView, url: String) {
-                                if (injected) loading = false
-                                if (injected && !failed) view.postDelayed({
-                                    if (!failed) view.evaluateJavascript("document.body ? document.body.innerText.slice(0, 4000) : ''") { js ->
-                                        val text = runCatching { JSONArray("[$js]").getString(0) }.getOrDefault("").trim()
-                                        if (text.isNotEmpty()) getSharedPreferences("ferry", MODE_PRIVATE).edit()
-                                            .putString("dash_text", text).putLong("dash_at", System.currentTimeMillis()).apply()
+        var data by remember { mutableStateOf<JSONObject?>(null) }
+        var why by remember { mutableStateOf<String?>(null) }
+        var tries by remember { mutableIntStateOf(0) }
+        LaunchedEffect(tries) {
+            why = null
+            val t = token ?: run { why = "Open Ferry with your fingerprint to see this."; return@LaunchedEffect }
+            Thread {
+                val (d, w) = try { Api.stuck(Vault.base(this@MainActivity), t) to null } catch (e: Api.Refused) { null to e.message } catch (e: Exception) { null to (if (noInternet()) NO_INTERNET else Why.of(e)) }
+                runOnUiThread { data = d; why = w }
+            }.start()
+        }
+        Column(Modifier.fillMaxSize().safeDrawingPadding().verticalScroll(rememberScrollState())) {
+            TextButton(onClick = { screen = Screen.Home }, modifier = Modifier.padding(4.dp)) { Text("< Back", fontSize = 16.sp) }
+            Column(Modifier.padding(horizontal = 20.dp, vertical = 4.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text("Stuck", fontSize = 28.sp, fontFamily = Display, fontWeight = FontWeight.Bold, color = Color.White)
+                Text("What the fleet could not move by itself. Ferryman checks every 5 minutes and fixes what it can.", fontSize = 15.sp, color = Body, lineHeight = 21.sp)
+                val d = data
+                when {
+                    why != null -> ErrorBox(why!!) { tries++ }
+                    d == null -> CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.dp)
+                    else -> {
+                        val all = d.optJSONArray("stuck") ?: JSONArray()
+                        val rows = (0 until all.length()).map { all.getJSONObject(it) }.sortedByDescending { it.optBoolean("needs_josh") }
+                        if (rows.isEmpty()) Text(d.optString("missing").ifBlank { "Nothing is stuck." }, color = Body, fontSize = 16.sp)
+                        val mine = rows.count { it.optBoolean("needs_josh") }
+                        if (rows.isNotEmpty()) Text(if (mine == 0) "Nothing here needs you." else if (mine == 1) "1 needs you." else "$mine need you.", color = Color.White, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
+                        rows.forEach { x ->
+                            Surface(color = Panel, shape = RoundedCornerShape(14.dp), modifier = Modifier.fillMaxWidth()) {
+                                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Text(x.optString("project"), Modifier.weight(1f), color = tint(x.optString("project")), fontSize = 15.sp, fontWeight = FontWeight.Bold)
+                                        if (x.optBoolean("needs_josh")) Text("Needs you", color = Color(0xFFFBBF24), fontSize = 13.sp, fontWeight = FontWeight.Bold)
                                     }
-                                }, 3000)
-                                if (!injected && t != null) {
-                                    injected = true
-                                    view.evaluateJavascript(
-                                        "sessionStorage.setItem('ferryman.dashboard.token', ${JSONObject.quote(t)}); location.reload();",
-                                        null,
-                                    )
+                                    Text(x.optString("title"), color = Color.White, fontSize = 16.sp, lineHeight = 22.sp)
+                                    x.optString("cause").takeIf { it.isNotBlank() }?.let { Text("Why: $it.", color = Body, fontSize = 14.sp, lineHeight = 20.sp) }
+                                    x.optString("unblock").takeIf { it.isNotBlank() }?.let { Text("Unblock: $it.", color = Body, fontSize = 14.sp, lineHeight = 20.sp) }
                                 }
                             }
                         }
-                        // A web view cannot save files: hand downloads (test builds) to the phone's browser.
-                        setDownloadListener { url, _, _, _, _ ->
-                            runCatching {
-                                ctx.startActivity(
-                                    android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(url)),
-                                )
-                            }
-                        }
-                        loadUrl(Vault.base(ctx) + page)
-                        web = this
+                        OutlinedButton(onClick = { data = null; tries++ }, modifier = Modifier.fillMaxWidth().height(48.dp)) { Text("Check again") }
                     }
-                },
-                // Hidden, not removed, while the error shows: Try again reloads the same page.
-                modifier = Modifier.fillMaxSize().then(if (failed) Modifier.height(0.dp) else Modifier),
-            )
+                }
+                Spacer(Modifier.height(24.dp))
+            }
         }
     }
 

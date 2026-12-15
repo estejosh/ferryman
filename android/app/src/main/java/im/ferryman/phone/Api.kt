@@ -12,6 +12,9 @@ object Api {
     /** The computer address of the last call, for the Details line. */
     @Volatile var lastAddress: String = ""
 
+    /** "<device id>/<build>": lets the computer show which build each phone runs (Josh, 15 Dec). */
+    @Volatile var app: String = ""
+
     /** No usable computer address: said plainly, and an IOException so the relay can take over. */
     class NoAddress : java.io.IOException(Address.MISSING)
 
@@ -20,6 +23,7 @@ object Api {
             connectTimeout = timeout
             readTimeout = 60_000
             headers.forEach { (k, v) -> setRequestProperty(k, v) }
+            if (app.isNotEmpty()) setRequestProperty("x-ferry-app", app)
         }
 
     private fun call(url: String, body: JSONObject?, headers: Map<String, String>, method: String? = null): JSONObject =
@@ -131,6 +135,9 @@ object Api {
 
     /** The leftover-allowance reading; null when the computer has none yet. */
     fun allowance(base: String, token: String): Allowance? = Allowance.parse(call("$base/api/allowance", null, session(token)))
+
+    /** What the fleet could not move by itself (Charon's stuck check). */
+    fun stuck(base: String, token: String): JSONObject = call("$base/api/stuck", null, session(token))
 
     /** Every project's milestones in Josh's order. */
     fun board(base: String, token: String): JSONObject = call("$base/api/board", null, session(token))
