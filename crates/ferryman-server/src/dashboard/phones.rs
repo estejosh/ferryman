@@ -106,7 +106,10 @@ mod tests {
         let mut devices = json!([{ "id": "abc123" }, { "id": "other" }]);
         describe(dir.path(), &mut devices);
         assert_eq!(devices[0]["build"], 72);
-        assert!(devices[0]["board_at"].is_string(), "kept from the earlier call");
+        assert!(
+            devices[0]["board_at"].is_string(),
+            "kept from the earlier call"
+        );
         assert!(devices[1].get("build").is_none());
     }
 }

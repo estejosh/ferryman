@@ -115,8 +115,6 @@ data class Item(val project: String, val id: String, val title: String, val why:
     }
 
     companion object {
-        /** On screen now: an update waits rather than closing the app under his thumb. */
-        @Volatile var showing = false
         private val LABELS = listOf("If you approve", "If you decline", "Ferryman suggests")
     }
 }
@@ -275,7 +273,7 @@ class MainActivity : AppCompatActivity() {
         // Re-checked each time: the person may have just turned them on in Settings.
         notifOn = NotificationManagerCompat.from(this).areNotificationsEnabled()
         resumed = true
-        showing = true
+        Updater.showing = true
         updating = false
         checkVersion()
     }
@@ -371,7 +369,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onStop() {
         super.onStop()
-        showing = false
+        Updater.showing = false
         // Out of sight: the moment a new version can go in without interrupting him.
         if (updateReady && held == null) ApprovalsWorker.schedule(this)
         // Leaving the app sends a held answer now rather than losing it.

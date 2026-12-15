@@ -17,6 +17,9 @@ import java.io.File
  * on Ferry is its own installer and updates go through without a tap.
  */
 object Updater {
+    /** Ferry is on screen: an update waits rather than closing it under his thumb. */
+    @Volatile var showing = false
+
     fun check(c: Context) {
         val base = Vault.ensureBase(c)
         // beastly first; the relay keeps a copy for when the home machines are off (ADR 0039).
@@ -76,7 +79,7 @@ class InstallResult : BroadcastReceiver() {
         @Suppress("DEPRECATION")
         val confirm = intent.getParcelableExtra<Intent>(Intent.EXTRA_INTENT) ?: return
         // Open in front of him: Android's one question, straight away (15 Dec: a notification was missed).
-        if (MainActivity.showing) runCatching { c.startActivity(confirm.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)); return }
+        if (Updater.showing) runCatching { c.startActivity(confirm.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)); return }
         Updater.notify(c, "Ferry update ready", "Tap to install the new version.", confirm)
     }
 }

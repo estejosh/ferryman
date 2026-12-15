@@ -26,7 +26,7 @@ class ApprovalsWorker(ctx: Context, params: WorkerParameters) : Worker(ctx, para
         val c = applicationContext
         Vault.tag(c)
         // Never in the middle of using it: installing closes the app.
-        if (!MainActivity.showing) try {
+        if (!Updater.showing) try {
             Updater.check(c)
         } catch (e: Exception) { /* next time */ }
         val header = Vault.notifyHeader(c) ?: return Result.success()
