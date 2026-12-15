@@ -1551,7 +1551,12 @@ def route(ch, tid, to, task, note, approved=False):
                                   "Fix that and file it again with a line starting 'What changed:'.",
                          "refused: the only agent that can do it sent it back")
         must, better = needs(ch, full)
-        if left and alias not in left or must or better:
+        if not ok:                                    # the parts are on two PCs: the one with most of them starts
+            maps = can_map()
+            alias = max(MACHINE, key=lambda a: (sum(can(MACHINE[a], n, maps) for n in must), a == alias))
+            rest = ", ".join(sorted(n for n in must if not can(MACHINE[alias], n, maps)))
+            note = f"No one PC has all of this. Do your part; the other PC has {rest}, so hand that part back by name. {note}"
+        elif left and alias not in left or must or better:
             alias = left[0] if left else alias
         elif gone(alias) and left and not gone(left[0]):
             note = f"{alias} has not been seen for over {GONE_AFTER_H} hours, so {left[0]} takes it. {note}"

@@ -1498,6 +1498,13 @@ for i, (t, to) in enumerate((("flash the Flipper with the new build", "ichabod-g
         calls.clear()
         charon.route(FR, f"m{i}{j}", wrong, t, "n", approved=True)
         assert sent_to() == [to], (t, wrong, sent_to())
+# Two boards on two PCs: the PC with more of it starts, and is told where the rest is.
+machine_can("beastly", **{**BEASTLY, "usb__sensecap": True})
+filed(FR, "two1", "flash the Heltec and the Flipper, then pair the SenseCAP")
+calls.clear()
+charon.route(FR, "two1", "Ichabod", "flash the Heltec and the Flipper, then pair the SenseCAP", "n")
+assert sent_to() == ["ichabod-grouchly-swarm"], sent_to()
+machine_can("beastly", **BEASTLY)
 # No machine can: the asker is told why, the request stays open, and it starts by itself when one can.
 filed(FR, "pk1", "read the logs on nebra")
 calls.clear()
