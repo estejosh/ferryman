@@ -7,6 +7,31 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class PlainTest {
+    private fun list(made: String, asks: String, settled: String = "") =
+        JSONObject("""{"machine":"m","made_at":"$made","asks":[$asks],"settled":[$settled]}""")
+    private val q1 = """{"project":"demo","id":"q1","kind":"ask","text":"versionCode 145","options":["approve"],"asked_at":"2026-12-15T01:00:00Z",
+        "plain":{"title":"Demo: send it?","what":"","yes":"Phones update.","no":"Nothing changes.","advice":"Approve."}}"""
+
+    @Test fun anAnsweredCardStaysGone() {
+        val early = list("2026-12-15T02:00:00Z", q1)
+        assertEquals("Demo: send it?", Relay.join(listOf(early), emptyMap()).single().title)
+        // The other computer already knows: its newer or older list settles it.
+        assertTrue(Relay.join(listOf(early, list("2026-12-15T01:30:00Z", "", "\"demo/q1\"")), emptyMap()).isEmpty())
+        // Answered on this phone: a list from before the answer landed cannot bring it back...
+        val at = mapOf("demo/q1" to java.time.Instant.parse("2026-12-15T01:59:00Z").toEpochMilli())
+        assertTrue(Relay.join(listOf(early), at).isEmpty())
+        // ...but one made well after still has it: the answer never counted, so it is asked again.
+        assertEquals(1, Relay.join(listOf(list("2026-12-15T03:00:00.123456Z", q1)), at).size)
+    }
+
+    @Test fun aPlainCardReadsAsLabelledParts() {
+        val body = Relay.join(listOf(list("2026-12-15T02:00:00Z", q1)), emptyMap()).single().body
+        assertEquals(
+            listOf("If you approve" to "Phones update.", "If you decline" to "Nothing changes.", "Ferryman suggests" to "Approve."),
+            Item("demo", "q1", "t", body, emptyList()).lines,
+        )
+    }
+
     @Test fun serverErrorLineIsShownAsASentence() {
         assertEquals("Question already answered.", Api.plain(409, """{"error":"question already answered"}"""))
     }

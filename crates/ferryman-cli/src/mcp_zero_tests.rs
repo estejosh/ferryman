@@ -571,3 +571,18 @@ fn chats_sharing_one_seat_each_see_only_what_is_for_them() {
     assert_eq!(mcp_agent::caller_tag(" [Mint] x").as_deref(), Some("mint"));
     assert_eq!(mcp_agent::tag_for("mint", "[fructly] x"), "[fructly] x");
 }
+
+#[test]
+fn the_stuck_list_shows_as_one_line_and_an_empty_one_not_at_all() {
+    let dir = tempfile::tempdir().unwrap();
+    let f = dir.path().join("stuck-requests.json");
+    assert_eq!(mcp_agent::stuck_line(Some(&f)), None, "no file");
+    std::fs::write(&f, r#"{"count": 0, "stuck": []}"#).unwrap();
+    assert_eq!(mcp_agent::stuck_line(Some(&f)), None, "nothing stuck");
+    std::fs::write(&f, r#"{"count": 3, "stuck": []}"#).unwrap();
+    assert!(
+        mcp_agent::stuck_line(Some(&f))
+            .unwrap()
+            .starts_with("stuck: 3 ")
+    );
+}

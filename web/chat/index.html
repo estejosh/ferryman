@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Ferryman chat</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icons/icon-192.png">
+<link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+<meta name="theme-color" content="#0b1d33">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Ferryman">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<script type="importmap">
+{"imports": {
+  "@noble/curves/": "./vendor/@noble/curves/",
+  "@noble/ciphers/": "./vendor/@noble/ciphers/",
+  "@noble/hashes/": "./vendor/@noble/hashes/"
+}}
+</script>
+<style>
+  :root { color-scheme: light dark; --bg:#f4f6f9; --fg:#14202e; --me:#0b5cad; --mefg:#fff; --them:#fff; --line:#d5dbe3; --mute:#5b6878; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#0b1d33; --fg:#e8eef6; --me:#2a6fc0; --them:#16304e; --line:#27425f; --mute:#93a4b8; } }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body { font: 16px/1.4 system-ui, sans-serif; background: var(--bg); color: var(--fg); display: flex; flex-direction: column; padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left); }
+  header { padding: .6rem 1rem; border-bottom: 1px solid var(--line); display: flex; justify-content: space-between; align-items: center; }
+  header h1 { font-size: 1.05rem; margin: 0; }
+  header small { color: var(--mute); }
+  main { flex: 1; overflow-y: auto; padding: 1rem; display: flex; flex-direction: column; gap: .5rem; }
+  .row { display: flex; } .row.josh { justify-content: flex-end; }
+  .bubble { max-width: 82%; padding: .5rem .75rem; border-radius: 1rem; background: var(--them); border: 1px solid var(--line); white-space: pre-wrap; overflow-wrap: anywhere; }
+  .josh .bubble { background: var(--me); color: var(--mefg); border-color: var(--me); }
+  .meta { font-size: .72rem; color: var(--mute); margin-top: .15rem; } .josh .meta { text-align: right; }
+  .note { color: var(--mute); font-style: italic; }
+  audio { max-width: 100%; margin-top: .3rem; }
+  form { display: flex; gap: .5rem; padding: .6rem 1rem; border-top: 1px solid var(--line); }
+  textarea { flex: 1; resize: none; font: inherit; padding: .5rem; border-radius: .6rem; border: 1px solid var(--line); background: var(--them); color: var(--fg); }
+  button { font: inherit; padding: .5rem .9rem; border-radius: .6rem; border: 1px solid var(--line); background: var(--them); color: var(--fg); }
+  button.go { background: var(--me); color: var(--mefg); border-color: var(--me); }
+  button.rec { background: #b3261e; color: #fff; border-color: #b3261e; }
+  .card { margin: auto; max-width: 28rem; padding: 1.2rem; }
+  .code { font-size: 2.2rem; letter-spacing: .15em; font-weight: 600; margin: .5rem 0; }
+  .blob { width: 100%; font: .75rem ui-monospace, monospace; word-break: break-all; }
+  .err { color: #b3261e; }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<header><h1>Ferryman chat</h1><small id="status"></small></header>
+<main id="main"></main>
+<form id="form" hidden>
+  <button type="button" id="mic" aria-label="Record a voice note">Voice</button>
+  <textarea id="text" rows="1" placeholder="Write to your concierge"></textarea>
+  <button class="go" id="send">Send</button>
+</form>
+<script type="module" src="app.js"></script>
+</body>
+</html>

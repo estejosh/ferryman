@@ -163,6 +163,39 @@ pub fn pending_interrupts(
     Ok(out)
 }
 
+/// Whether an order is on hold: an issuer's latest signed word on it is `pause`. An issuer has
+/// one interrupt file per order, so sending anything else (a `steer`) lifts its own pause.
+///
+/// Acknowledging a pause used to end it: the worker let go, the ack stopped the interrupt being
+/// pending, and the next pass claimed the order again - the bug a kill had (15 Dec: seven held
+/// deploys were kept from running only by empty engines).
+#[must_use]
+pub fn paused(route: &ProjectRoute, order_id: &str) -> bool {
+    let Ok(entries) = std::fs::read_dir(crate::task_dir(route, order_id)) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(issued_by) = name
+            .strip_prefix("interrupt.")
+            .filter(|rest| !rest.ends_with(".acked.json"))
+            .and_then(|rest| rest.strip_suffix(".json"))
+        else {
+            return false;
+        };
+        std::fs::read_to_string(entry.path())
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Interrupt>(&raw).ok())
+            .is_some_and(|found| {
+                found.action == InterruptAction::Pause
+                    && found.order_id == order_id
+                    && found.issued_by == issued_by
+                    && crate::verify_interrupt(&found, &route.agents)
+                        == crate::SignatureCheck::Valid
+            })
+    })
+}
+
 /// Acknowledge an interrupt so it is not applied again on the next poll.
 pub fn acknowledge(
     route: &ProjectRoute,
@@ -543,6 +576,32 @@ mod tests {
         );
     }
 
+    /// A pause holds after its worker acknowledged it, until the same issuer says otherwise.
+    #[test]
+    fn an_acknowledged_pause_still_holds_the_order_until_it_is_lifted() {
+        let dir = tempfile::tempdir().unwrap();
+        let (route, identity) = route_with_order(dir.path(), "t-held");
+        let say = |action| {
+            let mut interrupt = Interrupt {
+                order_id: "t-held".into(),
+                action,
+                note: "hold it".into(),
+                issued_by: "orchestrator".into(),
+                created_at: Utc::now(),
+                signed_by: None,
+                signature: None,
+            };
+            identity.sign_interrupt(&mut interrupt);
+            write_interrupt(&route, &interrupt).unwrap();
+        };
+        say(InterruptAction::Pause);
+        acknowledge(&route, "t-held", "orchestrator", "claw").unwrap();
+        assert!(paused(&route, "t-held"));
+        assert!(crate::work_for(&route, "claw").unwrap().is_empty());
+        say(InterruptAction::Steer);
+        assert_eq!(crate::work_for(&route, "claw").unwrap().len(), 1);
+    }
+
     /// A kill that lands before anyone claims is just as final as one that interrupts a run.
     #[test]
     fn a_kill_on_an_unclaimed_order_is_final_too() {
@@ -581,9 +640,9 @@ mod tests {
     }
 
     /// Pause and kill are different promises. Pause says come back to this; kill says
-    /// never. They used to do the same thing, which meant kill was only ever a pause.
+    /// never. A paused order is not handed out, but it is not over: lifting it brings it back.
     #[test]
-    fn a_pause_leaves_the_order_claimable_and_a_kill_does_not() {
+    fn a_pause_holds_the_order_without_ending_it() {
         let dir = tempfile::tempdir().unwrap();
         let (route, identity) = route_with_order(dir.path(), "t-paused");
         let mut interrupt = Interrupt {
@@ -597,11 +656,21 @@ mod tests {
         };
         identity.sign_interrupt(&mut interrupt);
         write_interrupt(&route, &interrupt).unwrap();
-        assert_eq!(
-            crate::work_for(&route, "claw").unwrap().len(),
-            1,
-            "a paused order is meant to be picked up again"
-        );
+        assert!(crate::work_for(&route, "claw").unwrap().is_empty());
+        let task = crate::read_task(&route, "t-paused").unwrap();
+        assert!(!matches!(task.state(), crate::TaskState::Killed { .. }));
+
+        let mut lift = Interrupt {
+            action: InterruptAction::Steer,
+            note: "carry on".into(),
+            created_at: Utc::now(),
+            signed_by: None,
+            signature: None,
+            ..interrupt
+        };
+        identity.sign_interrupt(&mut lift);
+        write_interrupt(&route, &lift).unwrap();
+        assert_eq!(crate::work_for(&route, "claw").unwrap().len(), 1);
     }
 
     /// A finished order is never run again: a killed order refuses a new claim.

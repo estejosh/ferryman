@@ -878,6 +878,19 @@ fn message_text(message: &Message) -> String {
 
 /// The operator's directives file, from `FERRYMAN_DIRECTIVES`. Unset means no directives
 /// feed the digest: nothing about any fleet is named in code.
+/// The seats Josh's own chats use.
+pub const PERSON_SEATS: &[&str] = &["claude-ai-josh", "hone-chat"];
+
+/// "stuck: N ..." from Charon's stuck list, when it lists any.
+#[must_use]
+pub fn stuck_line(path: Option<&Path>) -> Option<String> {
+    let v: Value = serde_json::from_slice(&std::fs::read(path?).ok()?).ok()?;
+    let n = v["count"].as_u64().filter(|n| *n > 0)?;
+    Some(format!(
+        "stuck: {n} request(s) the fleet could not move on its own (fleet/charon/stuck-requests.json)"
+    ))
+}
+
 fn directive_file() -> Option<PathBuf> {
     std::env::var_os("FERRYMAN_DIRECTIVES").map(PathBuf::from)
 }
@@ -1599,6 +1612,17 @@ impl Agent {
         if let Some((line, digest)) = self.digest() {
             reply.text = format!("{line}. {}", reply.text);
             reply.data["digest"] = digest;
+        }
+        // Josh, 15 Dec: "Why do I keep having to relay?" His chats see the fleet's stuck list first.
+        if crate::mcp_agent::PERSON_SEATS.contains(&self.me.as_str())
+            && let Some(line) = stuck_line(
+                ferryman_channel::ferry::find_root()
+                    .map(|r| r.fleet_dir().join("charon").join("stuck-requests.json"))
+                    .as_deref(),
+            )
+        {
+            reply.text = format!("{line}. {}", reply.text);
+            reply.data["stuck"] = json!(line);
         }
         Ok(reply)
     }

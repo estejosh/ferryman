@@ -18,6 +18,7 @@ pub mod anchor;
 pub mod ask;
 pub mod automerge;
 pub mod capability;
+pub mod cards;
 pub mod charon;
 pub mod compaction;
 pub mod contract;
@@ -2265,6 +2266,16 @@ pub fn work_among(route: &ProjectRoute, agent: &str, tasks: Vec<Task>) -> Result
         }
         // An order whose dependencies are not yet done must not be offered.
         if !dependencies_satisfied(route, &task.order)? {
+            continue;
+        }
+        // On hold: offered only to a holder that has not let go of it yet, so that it can.
+        if interrupt::paused(route, &task.order.id)
+            && (!task
+                .claims
+                .iter()
+                .any(|claim| claim.agent.eq_ignore_ascii_case(agent))
+                || interrupt::pending_interrupts(route, &task.order.id, agent)?.is_empty())
+        {
             continue;
         }
         // Account admin runs at most once: with any result in, it waits for the master.

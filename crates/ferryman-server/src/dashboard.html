@@ -314,7 +314,7 @@ textarea.notes:focus{border-color:var(--accent-dim)}
 .kb-bar{display:flex;gap:8px;align-items:center;margin-bottom:12px}
 #kb-undo[hidden]{display:none}
 .kb-bar input{font-size:16px;min-height:44px;flex:1 1 auto;min-width:0;max-width:340px}
-.kb-bar select{max-width:40%}
+.kb-bar select{max-width:34%}
 .kb-bar select{min-height:44px;font-size:15px}
 .kb-menu{position:relative}
 .kb-menu summary{white-space:nowrap;list-style:none;min-height:44px;min-width:44px;display:flex;align-items:center;justify-content:center;padding:0 12px;border:1px solid var(--line);border-radius:var(--radius);cursor:pointer;color:var(--dim);font-size:14px}
@@ -342,6 +342,10 @@ textarea.notes:focus{border-color:var(--accent-dim)}
 .kb-card:focus-visible,.kb-more:focus-visible,.kb-menu summary:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
 .kb-card.ghost{opacity:.35}
 .kb-pj{font-weight:700;font-size:15px;color:var(--text);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;display:flex;align-items:center;gap:7px}
+.kb-ask{opacity:1;font-weight:500}
+.kb-head{display:flex;align-items:center;justify-content:space-between;gap:4px 8px;min-width:0;flex-wrap:wrap}
+.kb-kind{flex:none;display:inline-flex;align-items:center;gap:5px;font-size:12px;font-weight:600;color:var(--text);background:var(--panel-2);border:1px solid var(--line-2);border-radius:999px;padding:3px 9px 3px 7px;white-space:nowrap}
+.kb-kind svg{width:14px;height:14px;fill:none;stroke:currentColor;stroke-width:2.2;stroke-linecap:round;stroke-linejoin:round}
 .kb-dot{flex:none;width:12px;height:12px;border-radius:50%;background:var(--pc,var(--line-2))}
 .kb-ti{font-size:14px;color:var(--text);opacity:.86;margin:3px 0 6px;line-height:1.4;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;overflow-wrap:anywhere}
 .kb-meta{font-size:13px;color:var(--faint);display:flex;gap:6px;flex-wrap:wrap}
@@ -372,8 +376,11 @@ textarea.notes:focus{border-color:var(--accent-dim)}
   .kb-lanes{grid-auto-columns:100%;gap:16px}
   .kb-col{max-height:none}
   .kb-list{overflow:visible}
-  .kb-bar input{max-width:none}
+  .kb-bar{flex-wrap:wrap}
+  .kb-bar input{max-width:none;flex:1 1 100%}
+  .kb-bar select{flex:1 1 0;max-width:none;min-width:0}
 }
+.kb-col .kb-head{flex-direction:column;align-items:flex-start}
 </style>
 </head>
 <body>
@@ -495,6 +502,7 @@ textarea.notes:focus{border-color:var(--accent-dim)}
       <button data-page="review">Needs review <span class="pill num" id="count-review">0</span></button>
       <button data-page="agents">Agents <span class="pill num" id="count-agents">0</span></button>
       <button data-page="roadmaps">Roadmaps</button>
+      <button data-page="stuck">Stuck</button>
       <button data-page="release">Release</button>
       <button data-page="chat">Conversation</button>
       <button data-page="teammates">Teammates</button>
@@ -1266,7 +1274,8 @@ async function approvalsPanel(side = "") {
   const row = (a) => `
     <div class="row ask">
       <div class="ask-text"><b>${esc(a.title)}</b>
-        ${a.why ? `<div style="margin-top:4px">${esc(a.why)}</div>` : ""}
+        ${a.why ? `<div style="margin-top:4px;white-space:pre-line">${esc(a.why)}</div>` : ""}
+        ${a.details ? `<details class="s" style="margin-top:6px"><summary>Details</summary><div style="white-space:pre-wrap;margin-top:4px">${esc(a.details)}</div></details>` : ""}
         <div class="s" style="color:var(--dim);margin-top:4px">Project: ${esc(a.project)}. Asked by ${esc(a.asked_by)}, ${esc(new Date(a.asked_at).toLocaleString())}.</div></div>
       <div class="ask-buttons">${(a.options || []).map((o) => `<button class="btn${/^approve$/i.test(o) ? " primary" : ""}" data-approve-project="${esc(a.project)}" data-approve-id="${esc(a.id)}" data-approve-answer="${esc(o)}">${esc(o)}</button>`).join("")}</div>
     </div>`;
@@ -2001,7 +2010,7 @@ async function wireDevices() {
   let list = [];
   try { list = (await api("/api/auth/devices")).devices || []; } catch (_) { return; }
   box.innerHTML = list.length ? `Paired phones: ${list.map((d) =>
-    `${esc(d.label)} (${esc(String(d.paired_at).slice(0, 10))}) <button class="btn" data-unpair="${esc(d.id)}">Unpair</button>`).join(" ")}` : "";
+    `${esc(d.label)} (${esc(String(d.paired_at).slice(0, 10))}${d.build ? `, app version ${esc(d.build)}, heard ${esc(ago(d.seen_at))}` : ""}) <button class="btn" data-unpair="${esc(d.id)}">Unpair</button>`).join(" ")}` : "";
   for (const btn of box.querySelectorAll("[data-unpair]")) {
     btn.addEventListener("click", async () => {
       btn.disabled = true;
@@ -2612,6 +2621,43 @@ pages.learnings = async () => {
     </div>`;
 };
 
+pages.stuck = async () => {
+  const d = await api("/api/stuck");
+  const items = d.stuck || [];
+  const head = `<div class="head"><div><h1>Stuck</h1><p>Requests the fleet could not move on its own. Every 5 minutes Ferryman merges copies, moves a request to an agent that can do it, and files missing access. What is left here needs a look; the ones that need you say <b>Unblock</b>.</p></div></div>`;
+  const machine = (m) => {
+    const can = Object.entries(m.can || {});
+    const names = (ok) => can.filter(([, r]) => r.ok === ok).map(([n, r]) => `<span title="${esc(r.saw)}">${esc(n.replace(":", " "))}</span>`).join(", ");
+    const lost = can.filter(([, r]) => !r.ok && r.last_ok).map(([n, r]) => `${n.replace(":", " ")} (last worked ${r.last_ok.slice(0, 16).replace("T", " ")})`);
+    return `
+      <div class="row"><div>
+        <div class="t">${esc(m.machine)} <span class="m">tested ${esc((m.at || "").slice(0, 16).replace("T", " "))} UTC</span></div>
+        <div class="m"><b>Works:</b> ${names(true)}</div>
+        <div class="m"><b>Does not:</b> ${names(false)}</div>
+        ${lost.length ? `<div class="m"><b>Stopped working:</b> ${esc(lost.join("; "))}</div>` : ""}
+      </div></div>`;
+  };
+  const reach = (d.machines || []).length
+    ? `<div class="panel"><h2>What each PC can do</h2><p class="m">Each PC tests this itself, about every 20 minutes. A request only goes to a PC that has what it needs.</p>${d.machines.map(machine).join("")}</div>` : "";
+  if (!items.length) {
+    return head + `<div class="panel"><div class="empty">${esc(d.missing || "Nothing is stuck.")}</div></div>` + reach;
+  }
+  const needs = items.filter((x) => x.needs_josh);
+  const row = (x) => `
+      <div class="row">
+        <div>
+          <div class="t">${esc(x.project)}: ${esc(x.title)} ${x.needs_josh ? `<span class="badge warn">needs you</span>` : ""}</div>
+          <div class="m">${esc((x.signals || []).join("; "))}. ${esc(x.cause)}.</div>
+          ${x.unblock ? `<div class="m"><b>Unblock:</b> ${esc(x.unblock)}</div>` : ""}
+          ${(x.done || []).length ? `<div class="m">Done: ${esc(x.done.join("; "))}</div>` : ""}
+          <div class="m" title="${esc((x.copies || []).join(", "))}">Order ${esc(x.kept)}</div>
+        </div>
+      </div>`;
+  return head + `
+    <div class="panel"><h2>Needs you (${needs.length})</h2>${needs.map(row).join("") || `<div class="empty">Nothing waits on you.</div>`}</div>
+    <div class="panel"><h2>Everything stuck (${items.length}, as of ${esc((d.at || "").slice(0, 16).replace("T", " "))} UTC)</h2>${items.filter((x) => !x.needs_josh).map(row).join("")}</div>` + reach;
+};
+
 pages.roadmaps = async () => {
   const d = await api("/api/roadmaps");
   const items = d.projects || [];
@@ -2788,7 +2834,7 @@ function wireGpu() {
 /* ---------- Board: every project's milestones, in Josh's order ---------- */
 // Josh's order is saved on the computer (PUT /api/board/order), so the PC, the phone and
 // Telegram all show the same board, and Ferryman reads it as his priority.
-const KB = { data: null, byId: {}, order: {}, shownIds: {}, hist: [], topic: "All", q: "", openProj: {}, msg: "",
+const KB = { data: null, byId: {}, order: {}, shownIds: {}, hist: [], topic: "All", kind: "All", q: "", openProj: {}, msg: "",
   ai: localStorage.getItem("ferryman.board.ai") === "1" };
 const KB_EMPTY = { "Waiting on you": "Nothing needs you right now.", "Doing": "Nothing in progress.",
   "Next": "Nothing lined up.", "Ideas": "No ideas yet.", "Done": "Nothing finished yet." };
@@ -2799,11 +2845,33 @@ function kbTake(d) {
   (d.cards || []).forEach((x) => { KB.byId[x.id] = x; (KB.order[x.column] ||= []).push(x.id); });
 }
 const kbName = (x) => x.project_short || x.project;
+// What a card asks for, at a glance (Josh, 14 Dec): one plain word and a simple icon, set
+// nightly by board.py from what waits on him or the next step. Icons are drawn here (24x24).
+const KB_KINDS = {
+  try: ["Try it", "M8 5v14l11-7z"],
+  key: ["Give a key", "M14 10a4 4 0 1 0-4 4l-6 6v-3h3v-3h3l1-1"],
+  approve: ["Approve", "M5 12l5 5L20 7"],
+  money: ["Spend", "M12 3v18M16 7h-5a2.5 2.5 0 0 0 0 5h2a2.5 2.5 0 0 1 0 5H8"],
+  legal: ["Legal OK", "M12 4v16M5 8h14M5 8l-3 7h6zM19 8l-3 7h6zM8 20h8"],
+  sign: ["Sign off", "M3 21h18M5 17l11-11 3 3-11 11H5z"],
+  server: ["Server", "M4 4h16v6H4zM4 14h16v6H4zM8 7h.01M8 17h.01"],
+  decide: ["Decide", "M12 21v-7M12 14L6 8M12 14l6-6M4 4h4M16 4h4"],
+  review: ["Check it", "M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12zM12 9a3 3 0 1 0 0 6 3 3 0 0 0 0-6z"],
+  setup: ["Set up", "M3 6h6l2 2h10v12H3z"],
+  write: ["Write", "M5 6h14M5 11h14M5 16h9"],
+  fix: ["Fix", "M12 3l10 18H2zM12 10v4M12 17v.5"],
+  build: ["Build", "M12 3l8 4v10l-8 4-8-4V7zM12 21V11M4 7l8 4 8-4"],
+  law: ["Private", "M6 11h12v10H6zM8 11V7a4 4 0 0 1 8 0v4"],
+};
+function kbKind(x) {
+  const [label, d] = KB_KINDS[x.kind] || KB_KINDS.build;
+  return `<span class="kb-kind" title="What it needs"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="${d}"/></svg>${esc(label)}</span>`;
+}
 // "M1a Get seated" -> "Get seated": milestone codes mean nothing to a reader (judges, 14 Dec).
 const kbTitle = (x) => String(x.title || "").replace(/^\s*(M\d+[a-z]?|P\d+|Phase \d+|Step \d+|Gate \d+)\s*[.:)\-–]?\s+/i, "") || x.title;
 const kbColor = (x) => /^#[0-9a-f]{6}$/i.test(x.color || "") ? x.color : "";
 function kbMatch(x) {
-  return (KB.topic === "All" || x.topic === KB.topic) && (!KB.q || `${x.project} ${x.title}`.toLowerCase().includes(KB.q));
+  return (KB.topic === "All" || x.topic === KB.topic) && (KB.kind === "All" || (x.kind || "build") === KB.kind) && (!KB.q || `${x.project} ${x.title}`.toLowerCase().includes(KB.q));
 }
 // Lateness only where it matters (Waiting on you, Doing), said calmly; no colour alarm.
 function kbDue(x) {
@@ -2817,13 +2885,15 @@ function kbDue(x) {
 function kbCard(x) {
   const style = kbColor(x) ? ` style="--pc:${kbColor(x)}"` : "";
   const ai = KB.ai ? `<span class="ai" title="Where the AI would put it in its column">AI #${esc(x.suggested_rank)}</span>` : "";
-  const head = `<div class="kb-pj"><i class="kb-dot" aria-hidden="true"></i>${esc(kbName(x))}</div>`;
+  const head = `<div class="kb-head"><div class="kb-pj"><i class="kb-dot" aria-hidden="true"></i>${esc(kbName(x))}</div>${kbKind(x)}</div>`;
   if (x.walled) return `<div class="kb-card" tabindex="0" data-kb-id="${esc(x.id)}"${style}>${head}<div class="kb-ti">Law project: kept private</div><div class="kb-meta">${ai}</div></div>`;
   const parts = [];
   if (x.pct != null) parts.push(`<span>${x.pct}% done</span>`);
   const due = kbDue(x);
   if (due) parts.push(due);
   const meta = parts.join('<span aria-hidden="true">·</span>');
+  // Waiting on you: the card says what Josh is asked to do, in place of the milestone name and dates.
+  if (x.ask) return `<div class="kb-card" tabindex="0" data-kb-id="${esc(x.id)}"${style}>${head}<div class="kb-ti kb-ask">${esc(x.ask)}</div>${ai ? `<div class="kb-meta">${ai}</div>` : ""}</div>`;
   return `<div class="kb-card" tabindex="0" data-kb-id="${esc(x.id)}"${style}>${head}<div class="kb-ti">${esc(kbTitle(x))}</div><div class="kb-meta">${meta}${ai}</div></div>`;
 }
 // Ideas shows each project's next two milestones; the rest fold under "Show all for <project>".
@@ -2861,6 +2931,7 @@ pages.board = async () => {
     <div id="kb-board">
       <div class="kb-bar">
         <input id="kb-q" type="search" placeholder="Search" aria-label="Search the board" value="${esc(KB.q)}">
+        <select id="kb-kind" aria-label="Show one kind of ask"><option value="All">Every kind</option>${Object.entries(KB_KINDS).filter(([k]) => d.cards.some((x) => (x.kind || "build") === k)).map(([k, [label]]) => `<option value="${k}"${k === KB.kind ? " selected" : ""}>${esc(label)}</option>`).join("")}</select>
         <select id="kb-topic" aria-label="Show a topic">${topics.map((t) => `<option value="${esc(t)}"${t === KB.topic ? " selected" : ""}>${t === "All" ? "All topics" : esc(t)}</option>`).join("")}</select>
         <button class="btn" type="button" id="kb-undo" ${KB.hist.length ? "" : "hidden"}>Undo</button>
         <details class="kb-menu" id="kb-menu"><summary aria-label="More options">More</summary><div class="kb-pop">
@@ -2919,7 +2990,7 @@ function kbShow(id) {
   const x = KB.byId[id];
   if (!x) return;
   $("#kb-dlg").style.setProperty("--pc", kbColor(x) || "var(--line-2)");
-  $("#kb-dp").textContent = kbName(x);
+  $("#kb-dp").innerHTML = `<div class="kb-head"><span>${esc(kbName(x))}</span>${kbKind(x)}</div>`;
   $("#kb-dt").textContent = x.walled ? "Law project" : kbTitle(x);
   if (x.walled) {
     $("#kb-db").innerHTML = "<p>Law projects show only their name here. Their client work stays private.</p>";
@@ -2955,6 +3026,7 @@ function wireBoard() {
   $("#kb-dlg").addEventListener("click", (e) => { if (e.target === $("#kb-dlg")) $("#kb-dlg").close(); });
   $("#kb-q").addEventListener("input", (e) => { KB.q = e.target.value.trim().toLowerCase(); kbRedraw(); });
   $("#kb-topic").addEventListener("change", (e) => { KB.topic = e.target.value; kbRedraw(); });
+  $("#kb-kind").addEventListener("change", (e) => { KB.kind = e.target.value; kbRedraw(); });
   $("#kb-tabs").addEventListener("click", (e) => {
     const t = e.target.closest("[data-kb-tab]");
     const col = t && $(`#kb-lanes .kb-col[aria-label="${CSS.escape(t.dataset.kbTab)}"]`);
