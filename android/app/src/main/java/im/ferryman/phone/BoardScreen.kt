@@ -638,7 +638,8 @@ private fun Details(c: BoardCard, board: Board, columns: List<String>, onMove: (
         if (c.walled) {
             Text("Law projects show only their name here. Their client work stays private.", Modifier.padding(top = 14.dp), fontSize = 16.sp, lineHeight = 22.sp, color = Body)
         } else {
-            Text(c.title, Modifier.padding(top = 10.dp), fontSize = 18.sp, lineHeight = 25.sp, color = Color.White)
+            Text(c.says, Modifier.padding(top = 10.dp), fontSize = 18.sp, lineHeight = 25.sp, color = Color.White)
+            if (c.ask.isNotBlank()) Text("Part of: ${c.title}", Modifier.padding(top = 4.dp), fontSize = 15.sp, lineHeight = 21.sp, color = Muted)
             val due = c.due(column)
             Text(
                 (c.pct?.let { "$it% done, ${c.done} of ${c.total} steps" } ?: "No steps written yet") + if (due.isEmpty()) "" else "  ·  $due",
@@ -650,7 +651,7 @@ private fun Details(c: BoardCard, board: Board, columns: List<String>, onMove: (
                 )
             }
             if (c.waiting.isNotEmpty()) {
-                Section("Waiting on you")
+                Section("Waiting on you, in full")
                 c.waiting.forEach { StepLine(it, false, Accent) }
             }
             c.steps.firstOrNull { !it.done }?.takeIf { it.text !in c.waiting }?.let { Section("Next step"); Text(it.text, fontSize = 16.sp, lineHeight = 22.sp, color = Body) }
