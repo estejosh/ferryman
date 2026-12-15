@@ -920,6 +920,21 @@ GENERAL = ("\n\nYou are the general for these items: they were not ended in time
            "Each request must get answer, route, reject or tap.")
 
 
+def read_verdicts(text):
+    """The verdict list in a model's reply. The reply may hold other brackets, such as a project name
+    written as [ferryman], so each "[" is tried and only a list of verdicts counts. The last one wins."""
+    found, i = [], text.find("[")
+    while i >= 0:
+        try:
+            got, end = json.JSONDecoder().raw_decode(text, i)
+        except ValueError:
+            got, end = None, i + 1
+        if isinstance(got, list) and got and all(isinstance(v, dict) and "id" in v and "verdict" in v for v in got):
+            found = got
+        i = text.find("[", end)
+    return found
+
+
 def decide(dossiers, budget, model="sonnet", general=False):
     token = subprocess.run(["ferry", "channel", "secret", "get", "BEASTLY_CHARON"], cwd=REPO, env=ENV,
                            capture_output=True, text=True, timeout=60).stdout.strip()
@@ -954,8 +969,7 @@ def decide(dossiers, budget, model="sonnet", general=False):
     out = json.loads(p.stdout or "{}")
     cost = float(out.get("total_cost_usd") or 0)
     text = (out.get("result") or "").strip()
-    m = re.search(r"\[.*\]", text, re.S)
-    verdicts = json.loads(m.group(0)) if m else []
+    verdicts = read_verdicts(text)
     err = "" if verdicts else (out.get("subtype") or p.stderr[-200:] or "no verdicts").strip()
     return cost, verdicts, err
 
