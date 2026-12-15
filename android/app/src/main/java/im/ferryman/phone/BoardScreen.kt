@@ -30,6 +30,7 @@ import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.*
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
+import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -428,6 +429,14 @@ fun BoardScreen(m: BoardModel, back: (() -> Unit)?, openWithFinger: () -> Unit, 
                         ) {
                             HorizontalPager(pager, Modifier.fillMaxSize(), userScrollEnabled = drag == null, key = { columns.getOrElse(it) { "" } }) { page ->
                                 val lines = rows(page)
+                                // At the top, stay at the top when another card becomes first: the list would
+                                // follow the old first card down and hide the new one.
+                                remember(lines.firstOrNull()?.key) {
+                                    Snapshot.withoutReadObservation {
+                                        val l = lists[page]
+                                        if (l.firstVisibleItemIndex == 0 && l.firstVisibleItemScrollOffset == 0) l.requestScrollToItem(0)
+                                    }
+                                }
                                 LazyColumn(
                                     Modifier.fillMaxSize(), lists[page], userScrollEnabled = drag == null,
                                     contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 12.dp, bottom = 96.dp),
