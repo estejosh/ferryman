@@ -54,6 +54,8 @@ charon.notify = lambda text, *a, **k: notes_sent.append(text)
 CAP = {}
 REAL_CAPACITY = charon.capacity
 charon.capacity = lambda: CAP                     # no ferry binary: engine capacity is stubbed
+REAL_TITLE = charon.card_title
+charon.card_title = lambda ch, qid: "A card in plain words"   # only a card he can read is nagged about
 
 
 def request(tid, text, created="2026-12-04T13:00:00Z", files=()):
@@ -1341,6 +1343,7 @@ def card_ferry(*args, ch=None):
 
 import shutil  # noqa: E402
 shutil.rmtree(charon.COMMS)
+charon.card_title = REAL_TITLE
 PC = "demo-ferryman"
 for tid, extra in (("o-1", {}), ("o-1-r", {}), ("o-2", {"review.x.001.json": '{"accepted": true}'}),
                    ("o-3", {"interrupt.charon.json": '{"action": "pause", "note": "later"}'})):
@@ -1380,6 +1383,7 @@ charon.cards()
 assert state("tap-o-1") == "" and "Crane" in asked[1][1], "the second reader said no; the writer was told why last time"
 replies[:] = [[good], [{"key": good["key"], "ok": True, "why": ""}]]
 charon.cards()
+assert charon.card_title(PC, "tap-o-1") == good["title"] and charon.card_title(PC, "hw-o-3") == ""
 assert state("tap-o-1") == "plain" and good["title"] in notes_sent[-1], notes_sent
 calls.clear()
 assert charon.cards() == [] and not calls, "nothing left to do, and nothing comes back"
