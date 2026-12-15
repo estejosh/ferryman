@@ -200,7 +200,7 @@ def land(project, ws, url, entry, dry):
         if entry["approval"]["at"] < week_ago():
             return "old conflict", f"approved over a week ago and clashes with {branch}{' in ' + clash if clash else ''}; a head decides if it is still wanted"
         if dry:
-            return "conflict", clash or out[-160:]
+            return "conflict", clash or "the patch does not fit any more"
         return "conflict", back_to_author(ws, entry, f"{branch} has changed since, and the two clash"
                                           + (f" in {clash}" if clash else "") + f". Redo the change on top of today's {branch} and hand it in again.")
     files = git("diff", "--name-only", f"origin/{branch}", "HEAD")[1].splitlines()
