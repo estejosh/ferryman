@@ -31,6 +31,9 @@ fn offer() -> Offer {
 /// What the golden files hold where the test owner's public key goes, so no key-shaped
 /// literal sits in the repository for a secret scanner to trip on.
 const OWNER_KEY_PLACEHOLDER: &str = "{{OWNER_KEY}}";
+/// The invite is base64 of the signed offer, which carries the owner key, so the raw key
+/// replace above does not reach it: mask the whole token too.
+const INVITE_PLACEHOLDER: &str = "{{INVITE}}";
 
 /// Compare with `src/suggestions/golden/<name>`; `UPDATE_GOLDEN=1 cargo test` rewrites them.
 /// The offer's owner key is swapped for a placeholder on both the write and the compare side.
@@ -39,7 +42,9 @@ fn golden(offer: &Offer, name: &str, actual: &str) {
         !offer.owner_key.is_empty(),
         "the offer has no owner key to mask"
     );
-    let actual = actual.replace(&offer.owner_key, OWNER_KEY_PLACEHOLDER);
+    let actual = actual
+        .replace(&Invite::new(offer).encode(), INVITE_PLACEHOLDER)
+        .replace(&offer.owner_key, OWNER_KEY_PLACEHOLDER);
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("src/suggestions/golden")
         .join(name);
