@@ -47,6 +47,9 @@ STUCK_OPEN_H, STUCK_CLAIMED_H, STUCK_AGAIN_H = 2, 6, 24
 TAP_FRESH_H = 24
 VOICE_MAX_S = 120
 GONE = ("kill", "cancel", "retire", "superseded")
+RISKY = re.compile(r"\b(pay|payment|purchase|buy|refund|invoice|wire|transfer|spend|merge|release|publish|"
+                   r"delete|wipe|force-?push|secret|token|password|credential|api key|private key|"
+                   r"e-?mail|send (?:a |an )?(?:mail|message|text))\b", re.I)
 DEFAULT_LIMITS = {"per_day_usd": 8.0, "per_wake_usd": 0.40}
 PROMPT = Path(__file__).with_name("concierge-prompt.md")
 
@@ -558,6 +561,9 @@ def _check(a, known, josh_text, ids):
             return f"order: no project '{proj}'"
         if not title or not task:
             return "order: needs a title and a task"
+        risky = RISKY.findall(f"{title} {task}")
+        if risky and not RISKY.search(josh_text or ""):
+            return f"order: '{risky[0]}' work Josh did not ask for in his own words"
         to = _s(a, "to", 60)
         if to and not re.fullmatch(r"[\w.-]{1,60}", to):
             return f"order: bad recipient '{to}'"
