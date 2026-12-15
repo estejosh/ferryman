@@ -1263,6 +1263,16 @@ _b = charon.stuck_brief([{"done": [], "cause": "c1", "unblock": "", "project": "
                          for k in ("2", "1")] + [{"done": ["moved"], "cause": "c2", "unblock": "", "project": "p",
                                                   "kept": "3", "title": "t", "since": "3"}])
 assert _b.startswith("[ash] 2 requests") and "oldest: p 1," in _b and "c2" not in _b, _b
+_g = {"orders": [{"to": "sam-own-ai", "releases": ["sam-own-ai"], "refusers": []}]}
+assert charon.stuck_move(_g, {"to": "sam-own-ai", "ch": ST}, {}) == (None, "wait"), "SAM's work stays on SAM's AI"
+assert charon.RESTART_RELEASE.search("every engine it was handed to failed (claude-haiku)")
+_td = charon.COMMS / ST / "trajectories" / "x1"; _td.mkdir(parents=True, exist_ok=True)
+(_td / "agent-x.001.json").write_text('{"ok": false, "output": "Failed to authenticate: this login reached its time limit"}')
+assert charon.signed_out("agent-x") and not charon.signed_out("agent-y")
+(_td / "agent-x.002.json").write_text('{"ok": true, "output": "done"}')
+import os as _os; _os.utime(_td / "agent-x.001.json", (charon.now().timestamp() - 60,) * 2)
+_os.utime(_td / "agent-x.002.json", (charon.now().timestamp(),) * 2)
+assert not charon.signed_out("agent-x"), "a later good run means it is signed in"
 (charon.STATE / "stuck-brief.json").unlink(missing_ok=True)
 assert charon.stuck_brief([]) == "" and charon.state_brief("x") and not charon.state_brief("x")
 assert charon._soon((NOW + charon.dt.timedelta(hours=2)).strftime("%Y-%m-%d %H:%M UTC"), NOW) and not charon._soon("unknown", NOW)

@@ -1450,6 +1450,25 @@ def is_worker(agent):
 EMPTY = re.compile(r"balance|out of credits|used all your .* points", re.I)      # money or points, not a clock
 
 
+def signed_out(ident, hours=12):
+    """Whether this agent's newest runs (last `hours`) ended in an expired sign-in: `ferry engines` can only say
+    "unknown" for a subscription engine, so work was moved to an agent that could not log in (15 Dec)."""
+    runs = []
+    for f in COMMS.glob(f"*-ferryman/trajectories/*/{ident}.*.json"):
+        m = f.stat().st_mtime
+        if now().timestamp() - m < hours * 3600:
+            runs.append((m, f))
+    for _, f in sorted(runs, reverse=True)[:3]:
+        try:
+            r = json.loads(f.read_text(encoding="utf-8-sig"))
+        except Exception:
+            continue
+        if r.get("ok") or "Failed to authenticate" not in str(r.get("output")):
+            return False
+        return True
+    return False
+
+
 def capacity():
     """Each queue agent's engines that can do real work now, and when the first comes back if none can:
     {identity: (True, None) | (False, "Mon 00:00 UTC") | (None, None) when unknown}. Read from
@@ -1469,7 +1488,7 @@ def capacity():
         if any(e.get("state") == "up" for e in real):
             out[m.get("agent")] = (True, None)
         elif any(e.get("state") in (None, "unknown") for e in real):
-            out[m.get("agent")] = (None, None)      # another machine's engines read "unknown" here: not "out" (15 Dec)
+            out[m.get("agent")] = ((False, "someone signs its AI in again") if signed_out(m.get("agent")) else (None, None))  # another machine's engines read "unknown" here: not "out" (15 Dec)
         else:
             # An empty balance has no end time: selfheal re-marks it "20 more minutes" for as long as it is
             # empty, so it always read as "back soon" and 47 requests waited on it in silence (15 Dec).
@@ -1557,11 +1576,12 @@ STUCK_IDLE_H = {"default": 6}          # an open request with no new file this l
 REFILE_H = 48                          # copies filed this close together are one request
 STUCK_RATIO = 0.85                     # how alike two titles are to be one request
 STUCK_FILE = HOME / "stuck-requests.json"
+OWN_AI_ONLY = {"sem", "sam"}      # channels whose orders never go to Josh's engines
 STUCK_SKIP = HOME / "stuck-skip.json"  # ["regex", ...]: requests a thread or Josh is handling by hand
 NO_ACCESS = re.compile(r"permission denied|publickey|no access|not seated|cannot reach|could not reach|"
                        r"no ssh|host key|unauthori[sz]ed|forbidden|no deploy user", re.I)
 DONE_MARKS = ("kill", "cancel", "retire", "superseded")
-RESTART_RELEASE = re.compile(r"orphaned|died|stale|startup|restart", re.I)
+RESTART_RELEASE = re.compile(r"orphaned|died|stale|startup|restart|every engine it was handed", re.I)
 
 
 def _root(tid):
@@ -1748,6 +1768,8 @@ def stuck_move(g, canon, cap):
     """Rung 2: hand the kept copy to an agent that has not let it go and can work now.
     (line, "moved") | (None, "dead") when every agent let it go | (None, "gone:<alias>") when the one left is not
     running | (None, "wait") when the others' engines are out."""
+    if any(f["to"] in OWN_AI for f in g["orders"]) or short_ch(canon.get("ch", "")) in OWN_AI_ONLY:
+        return None, "wait"                         # SAM's work runs only on SAM's own AI (15 Dec: two were moved)
     tried = {a for f in g["orders"] for a in f["releases"] + f["refusers"]} | {canon["to"]}
     left = [(a, i) for a, i in ROUTABLE.items() if i not in tried and i not in OWN_AI]
     untried = [(a, i) for a, i in left if not gone(a)]
@@ -1867,6 +1889,8 @@ def stuck_requests(since=None, act_on=True):
                     did.append(line)
                     line_moved = True
                     st.update(moved=t.isoformat(), rung=2)
+                elif kind == "engine" and " UTC" in str(cap.get(canon["to"], (None, None))[1]):
+                    cause += "; it waits for that engine"        # its holder never refused it: not Josh's
                 elif why == "dead":
                     cause += "; every agent has let it go"
                     unblock = unblock or "say which agent should do it, or drop it"
