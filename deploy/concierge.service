@@ -1,0 +1,12 @@
+[Unit]
+Description=Concierge: Josh's chief of staff for the Ferryman phone app chat (answers, watch list, brief, drafts, voice)
+After=network-online.target
+
+[Service]
+ExecStart=/usr/bin/python3 %h/.local/share/concierge/concierge.py
+Environment=FERRYMAN_AS=concierge
+Restart=on-failure
+RestartSec=30
+
+[Install]
+WantedBy=default.target

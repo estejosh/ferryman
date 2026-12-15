@@ -13,7 +13,7 @@ android {
         targetSdk = 35
         // build.sh passes the build number; the app updates itself when beastly has a higher one.
         versionCode = (System.getenv("FERRY_PHONE_VERSION") ?: "2").toInt()
-        versionName = "0.$versionCode"
+        versionName = "1.0.$versionCode"
     }
     // Signed with the key build.sh keeps outside the repo, so an update installs over the
     // last one instead of asking Josh to uninstall (which would unpair the phone).

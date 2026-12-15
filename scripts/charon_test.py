@@ -52,7 +52,10 @@ charon.ferry = fake_ferry
 notes_sent = []
 charon.notify = lambda text, *a, **k: notes_sent.append(text)
 CAP = {}
+REAL_CAPACITY = charon.capacity
 charon.capacity = lambda: CAP                     # no ferry binary: engine capacity is stubbed
+REAL_TITLE = charon.card_title
+charon.card_title = lambda ch, qid: "A card in plain words"   # only a card he can read is nagged about
 
 
 def request(tid, text, created="2026-12-04T13:00:00Z", files=()):
@@ -1247,6 +1250,33 @@ calls.clear(); notes_sent.clear()
 charon.stuck_requests()
 assert not notes_sent, "Josh is told at most once a day per request"
 assert not any(c[:2] == ("channel", "order") and "d1-r-s" in c for c in calls), "moved once only"
+# An empty balance is not a clock: selfheal's rolling "out until" must not read as "back soon" (15 Dec).
+_run, _eng = charon.subprocess.run, lambda reason: charon.json.dumps([{"agent": "x", "engines": [
+    {"class": "large", "paid": "prepaid", "state": "exhausted", "until": "2026-12-15T04:20:42Z", "reason": reason}]}])
+try:
+    for reason, back in (("selfheal: balance -0.00 USD, under 20% of 19.09", "someone tops it up"),
+                         ("Your workspace is out of credits.", "someone tops it up"),
+                         ("daily budget of $10.00 spent", "2026-12-15 04:20 UTC")):
+        charon.subprocess.run = lambda *a, **k: type("P", (), {"stdout": _eng(reason)})()
+        assert REAL_CAPACITY() == {"x": (False, back)}, (reason, REAL_CAPACITY())
+finally:
+    charon.subprocess.run = _run
+_b = charon.stuck_brief([{"done": [], "cause": "c1", "unblock": "", "project": "p", "kept": k, "title": "t", "since": k}
+                         for k in ("2", "1")] + [{"done": ["moved"], "cause": "c2", "unblock": "", "project": "p",
+                                                  "kept": "3", "title": "t", "since": "3"}])
+assert _b.startswith("[ash] 2 requests") and "oldest: p 1," in _b and "c2" not in _b, _b
+_g = {"orders": [{"to": "sam-own-ai", "releases": ["sam-own-ai"], "refusers": []}]}
+assert charon.stuck_move(_g, {"to": "sam-own-ai", "ch": ST}, {}) == (None, "wait"), "SAM's work stays on SAM's AI"
+assert charon.RESTART_RELEASE.search("every engine it was handed to failed (claude-haiku)")
+_td = charon.COMMS / ST / "trajectories" / "x1"; _td.mkdir(parents=True, exist_ok=True)
+(_td / "agent-x.001.json").write_text('{"ok": false, "output": "Failed to authenticate: this login reached its time limit"}')
+assert charon.signed_out("agent-x") and not charon.signed_out("agent-y")
+(_td / "agent-x.002.json").write_text('{"ok": true, "output": "done"}')
+import os as _os; _os.utime(_td / "agent-x.001.json", (charon.now().timestamp() - 60,) * 2)
+_os.utime(_td / "agent-x.002.json", (charon.now().timestamp(),) * 2)
+assert not charon.signed_out("agent-x"), "a later good run means it is signed in"
+(charon.STATE / "stuck-brief.json").unlink(missing_ok=True)
+assert charon.stuck_brief([]) == "" and charon.state_brief("x") and not charon.state_brief("x")
 assert charon._soon((NOW + charon.dt.timedelta(hours=2)).strftime("%Y-%m-%d %H:%M UTC"), NOW) and not charon._soon("unknown", NOW)
 charon.gone = lambda alias: alias == "Crane"
 g = {"orders": [{"releases": ["ichabod-beastly-swarm"], "refusers": [], "to": "ichabod-beastly-swarm"}]}
@@ -1255,5 +1285,125 @@ g["orders"][0]["releases"].append("ichabod-grouchly-swarm")
 assert charon.stuck_move(g, g["orders"][0], {}) == (None, "dead")
 charon.gone = real_gone
 STUCK_SKIP_GONE = charon.STUCK_SKIP.unlink()
+
+# Too big for one run: split into parts, never run again whole (15 Dec).
+ORD = charon.COMMS / ST / "tasks"
+
+
+def big(tid, note, text="Build the whole thing"):
+    (ORD / tid).mkdir(parents=True, exist_ok=True)
+    (ORD / tid / "order.json").write_text(json.dumps({"id": tid, "assigned_to": "ichabod-grouchly-swarm",
+        "issued_by": "claude-ai-josh", "created_at": "2026-12-15T04:00:00Z", "payload": {"task": text}}))
+    if note:
+        (ORD / tid / "interrupt.ichabod-grouchly-swarm.json").write_text(json.dumps({"action": "pause", "note": note}))
+
+
+big("b1", "too big for one run: Reached maximum budget ($2). What it got done is on branch x-b1")
+big("b2", "Held by Ash")
+calls.clear()
+out = charon.split_big()
+filed = [c for c in calls if c[:2] == ("channel", "order")]
+assert len(filed) == 1 and "b1-p1" in filed[0] and "--priority" in filed[0], (out, filed)
+assert any(c[:4] == ("channel", "interrupt", "--order", "b1") and "kill" in c for c in calls), calls
+assert charon.stuck_cause({"orders": [charon.facts(ST, "b2")]}, {})[0] == "held", "a hold is not handed to someone else"
+big("b1-p1", "", "Part 1\n" + charon.PART_MARK + "\nBuild the whole thing")
+(ORD / "b1-p1" / "result.w.001.json").write_text(json.dumps({"payload": {"output": "did a\nLEFT: do b"}}))
+(ORD / "b1" / "interrupt.charon.json").write_text('{"action": "kill"}')
+calls.clear()
+assert charon.split_big() == [] and not calls, "the next part waits for the review"
+(ORD / "b1-p1" / "review.r.001.json").write_text('{"accepted": true}')
+assert "part 2 filed" in charon.split_big()[0]
+(ORD / "b1-p1" / "result.w.001.json").write_text(json.dumps({"payload": {"output": "did a\nLEFT: nothing"}}))
+calls.clear()
+assert charon.split_big() == [] and charon.split_big() == [], "nothing left: done"
+assert [c[-1][:5] for c in calls] == ["Done:"], "the filer is told once"
+big("b1-p3", "too big for one run: Reached maximum budget ($2)")
+calls.clear()
+assert "Ash cuts it" in charon.split_big()[0] and charon.split_big() == [], "said once"
+
+# ---- cards: closed when over, shown only in plain words a second reader understood (15 Dec)
+def ask_card(ch, qid, text, kind="ask", tid=None, at="2026-12-15T01:00:00Z"):
+    d = charon.COMMS / ch / "questions"
+    d.mkdir(parents=True, exist_ok=True)
+    (d / f"{qid}.json").write_text(json.dumps({"id": qid, "kind": kind, "text": text, "asked_at": at,
+                                               "options": ["approve", "reject"], "order_id": tid, "asked_by": "w"}))
+
+
+def card_ferry(*args, ch=None):
+    calls.append(args)
+    if args[:3] == ("channel", "head", "card"):
+        d = charon.COMMS / ch / "cards"
+        d.mkdir(exist_ok=True)
+        qid = args[args.index("--id") + 1]
+        card = {"closed": args[args.index("--close") + 1]} if "--close" in args else \
+            {"plain": json.loads(Path(args[args.index("--plain-file") + 1]).read_text())}
+        (d / f"{qid}.json").write_text(json.dumps(card))
+    return True, "written"
+
+
+import shutil  # noqa: E402
+shutil.rmtree(charon.COMMS)
+charon.card_title = REAL_TITLE
+PC = "demo-ferryman"
+for tid, extra in (("o-1", {}), ("o-1-r", {}), ("o-2", {"review.x.001.json": '{"accepted": true}'}),
+                   ("o-3", {"interrupt.charon.json": '{"action": "pause", "note": "later"}'})):
+    d = charon.COMMS / PC / "tasks" / tid
+    d.mkdir(parents=True)
+    (d / "order.json").write_text(json.dumps({"id": tid, "payload": {"task": "ship it"}}))
+    for n, body in extra.items():
+        (d / n).write_text(body)
+ask_card(PC, "tap-o-1", "Ship o-1 at 9f3ab12c", tid="o-1")
+ask_card(PC, "tap-o-1-r", "Ship o-1 again", tid="o-1-r", at="2026-12-15T02:00:00Z")
+ask_card(PC, "tap-o-2", "Already done", tid="o-2")
+ask_card(PC, "hw-o-3", "On hold", tid="o-3")
+ask_card(PC, "engine-hold-build-2026-w51", "no engine", kind="engine-policy")
+ask_card("convergent-ferryman", "ask-9", "client words")
+charon.ferry = card_ferry
+good = {"key": f"{PC}/tap-o-1", "title": "Demo: send the new version to players?", "what": "It adds a camera zoom.",
+        "yes": "Every phone updates itself.", "no": "Nothing changes.", "advice": "Approve. It passed every test.", "needs": "his own taste"}
+replies, asked = [], []
+
+
+def fake_claude(system, prompt, model, budget):
+    asked.append((model, prompt))
+    return 0.01, replies.pop(0), ""
+
+
+charon.ask_claude = fake_claude
+notes_sent.clear()
+calls.clear()
+replies[:] = [[{**good, "what": "Crane merges 9f3ab12c."}]]
+charon.cards()
+state = lambda q, ch=PC: charon.card_state(charon.COMMS / ch / "questions", q)  # noqa: E731
+assert [state(q) for q in ("tap-o-1-r", "tap-o-2", "engine-hold-build-2026-w51")] == ["closed"] * 3
+assert state("tap-o-1") == "" and state("hw-o-3") == "", "jargon is not shown; a held order is not asked about"
+assert state("ask-9", "convergent-ferryman") == "plain" and "client words" not in asked[0][1], "no model reads client cards"
+replies[:] = [[good], [{"key": good["key"], "ok": False, "why": "what is a camera zoom for"}]]
+charon.cards()
+assert state("tap-o-1") == "" and "Crane" in asked[1][1], "the second reader said no; the writer was told why last time"
+replies[:] = [[good], [{"key": good["key"], "ok": True, "why": ""}]]
+charon.cards()
+assert charon.card_title(PC, "tap-o-1") == good["title"] and charon.card_title(PC, "hw-o-3") == ""
+assert state("tap-o-1") == "plain" and good["title"] in notes_sent[-1], notes_sent
+calls.clear()
+assert charon.cards() == [] and not calls, "nothing left to do, and nothing comes back"
+
+# Routine work is settled without him, only when two readers agree, never a real hardware tap.
+for tid in ("o-7", "o-8", "o-9"):
+    d = charon.COMMS / PC / "tasks" / tid
+    d.mkdir(parents=True)
+    (d / "order.json").write_text(json.dumps({"id": tid, "payload": {"task": "read the logs"}}))
+ask_card(PC, "hw-o-7", "Hardware: read\nit would touch hardware (sudo, as root). Nothing", tid="o-7")
+ask_card(PC, "hw-o-8", "Hardware: read\nit would touch hardware (sudo, heltec). Nothing", tid="o-8")
+ask_card(PC, "left-o-9", "Read it", tid="o-9")
+calm = [{**good, "key": f"{PC}/{q}", "needs": "nothing"} for q in ("hw-o-7", "hw-o-8", "left-o-9")]
+fine = [{"key": c["key"], "ok": True} for c in calm]
+replies[:] = [calm, [{"key": calm[0]["key"], "josh": True}], fine]
+charon.cards()
+assert state("hw-o-7") == state("hw-o-8") == state("left-o-9") == "plain", "a doubt goes to Josh"
+(charon.COMMS / PC / "cards" / "hw-o-7.json").unlink()
+replies[:] = [calm[:1], [{"key": calm[0]["key"], "josh": False}]]
+calls.clear()
+assert charon.cards() == ["hw-o-7: decided for Josh (routine)"] and calls[0][:3] == ("channel", "head", "decide"), calls
 
 print("charon_test: ok")

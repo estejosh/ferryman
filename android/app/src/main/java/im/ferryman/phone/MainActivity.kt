@@ -61,6 +61,7 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Email
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Send
 import androidx.compose.material.icons.filled.Settings
@@ -100,7 +101,7 @@ import java.util.Date
 import javax.crypto.Cipher
 
 /** One question waiting for Josh. */
-data class Item(val project: String, val id: String, val title: String, val why: String, val options: List<String>, val kind: String = "") {
+data class Item(val project: String, val id: String, val title: String, val why: String, val options: List<String>, val kind: String = "", val details: String = "") {
     val key get() = "$project/$id"
     val who get() = project.replaceFirstChar { it.uppercase() }
 
@@ -109,6 +110,15 @@ data class Item(val project: String, val id: String, val title: String, val why:
     val suggest get() = parts?.groupValues?.get(1)
     val reason get() = parts?.groupValues?.get(2) ?: why
     val risk get() = riskOf("$title $why")
+
+    /** The plain-words card, one part a line: what it is, what each button does, what Ferryman suggests. */
+    val lines: List<Pair<String?, String>> get() = why.lines().filter { it.isNotBlank() }.map { line ->
+        LABELS.firstOrNull { line.startsWith("$it: ") }?.let { it to line.removePrefix("$it: ") } ?: (null to line)
+    }
+
+    companion object {
+        private val LABELS = listOf("If you approve", "If you decline", "Ferryman suggests")
+    }
 }
 
 /** What approving could cost, in plain words, so a risky question never looks like a harmless one. */
@@ -170,6 +180,8 @@ private fun greeting() = when (Calendar.getInstance().get(Calendar.HOUR_OF_DAY))
 }
 
 private const val UNDO_MS = 10000L
+private const val CHAT_OPEN_MS = 30 * 60 * 1000L
+private const val MIC = 2
 private const val TAILSCALE = "com.tailscale.ipn"
 private const val SUPPORT = "support@ferryman.im"
 private const val NO_INTERNET = "Your phone has no internet. Check Wi-Fi or mobile data, then try again."
@@ -215,6 +227,7 @@ class MainActivity : AppCompatActivity() {
     private var updateReady by mutableStateOf(false)
     private var addressOpen by mutableStateOf(false)
     private var updateLater by mutableStateOf(false)
+    private var gap by mutableStateOf(SignerGap())
     private var history by mutableStateOf<List<Past>>(emptyList())
 
     /** An answer shown as sent but held back for UNDO_MS, so a slip can be taken back. */
@@ -227,6 +240,22 @@ class MainActivity : AppCompatActivity() {
     private var relayMode by mutableStateOf(false)
     private var relayAsks: Map<String, Relay.Ask> = emptyMap()
     private var relayKey: ByteArray? = null
+        set(v) { field = v; ChatKey.key = v }
+
+    // Chat (the concierge): 0 = Chat, 1 = Approvals. Chat opens first.
+    private var tab by mutableIntStateOf(0)
+    private var chatHome: List<ChatLine> = emptyList()
+    private var chatLines by mutableStateOf<List<ChatLine>>(emptyList())
+    private var chatAsks: List<Relay.Ask> = emptyList()
+    private var chatNote by mutableStateOf<String?>(null)
+    private var chatAt = 0L
+    private var chatBusy = false
+    private var browserOpen by mutableStateOf(false)
+    private var resumed = false
+    private var recording by mutableStateOf(false)
+    private var playingKey by mutableStateOf<String?>(null)
+    private val recorder by lazy { Recorder(this) }
+    private val player by lazy { Player(this) { playingKey = it } }
 
     /** Where the next fingerprint leads: back to the board when Ferry locked itself there. */
     private var next: Screen = Screen.Home
@@ -248,6 +277,14 @@ class MainActivity : AppCompatActivity() {
         super.onResume()
         // Re-checked each time: the person may have just turned them on in Settings.
         notifOn = NotificationManagerCompat.from(this).areNotificationsEnabled()
+        resumed = true
+    }
+
+    override fun onPause() {
+        super.onPause()
+        resumed = false
+        if (recording) chatRecord(false)
+        player.stop()
     }
     private val send = Runnable { held?.let { (batch, answer) -> held = null; deliver(batch, answer) } }
 
@@ -259,6 +296,7 @@ class MainActivity : AppCompatActivity() {
         )
         super.onCreate(savedInstanceState)
         history = loadHistory()
+        tab = intent?.getIntExtra("tab", 0) ?: 0
         ApprovalsWorker.schedule(this)
         screen = if (Vault.paired(this)) Screen.Locked else Screen.Pair
         // Ask for notifications only once the phone is set up (it means nothing before), and
@@ -273,11 +311,13 @@ class MainActivity : AppCompatActivity() {
 
     override fun onRequestPermissionsResult(code: Int, perms: Array<out String>, results: IntArray) {
         super.onRequestPermissionsResult(code, perms, results)
-        start()
+        if (code == MIC) chatNote = if (results.firstOrNull() == PackageManager.PERMISSION_GRANTED) "Microphone allowed. Hold the button to talk." else "Voice notes need the microphone. Allow it in Settings."
+        else start()
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        tab = intent.getIntExtra("tab", 0)
         if (!opened(intent)) { if (token != null) refresh() else start() }
     }
 
@@ -478,10 +518,13 @@ class MainActivity : AppCompatActivity() {
                 Item(
                     o.optString("project"), o.optString("id"), o.optString("title"), o.optString("why"),
                     (0 until (opts?.length() ?: 0)).map { opts!!.getString(it) }.ifEmpty { listOf("Approve", "Decline") },
-                    o.optString("kind"),
+                    o.optString("kind"), if (o.isNull("details")) "" else o.optString("details"),
                 )
             }
+            // A phone that cannot answer every kind of card says so here, not by failing later.
+            val missing = if (Signer.ready(this)) runCatching { Api.signerGap(Vault.base(this), t) }.getOrDefault(SignerGap()) else SignerGap()
             runOnUiThread {
+                gap = missing
                 items = list.filter { it.key !in sending }
                 busy = false; offline = false; error = null; Why.detail = ""; updated = System.currentTimeMillis()
             }
@@ -517,6 +560,20 @@ class MainActivity : AppCompatActivity() {
             .put("key", item.key).put("project", item.project).put("id", item.id)
             .put("title", item.title).put("why", item.why).put("answer", answer),
     )
+
+    /** What this phone answered through ferryvps and when, so a list made before it landed can't bring the card back. */
+    private fun answered(): Map<String, Long> = try {
+        val o = JSONObject(getSharedPreferences("ferry", MODE_PRIVATE).getString("answered", "{}")!!)
+        o.keys().asSequence().associateWith { o.getLong(it) }
+    } catch (e: Exception) {
+        emptyMap()
+    }
+
+    private fun remember(sent: List<Item>) {
+        val now = System.currentTimeMillis()
+        val kept = answered().filterValues { it > now - 45L * 24 * 3600 * 1000 } + sent.associate { it.key to now }
+        getSharedPreferences("ferry", MODE_PRIVATE).edit().putString("answered", JSONObject(kept).toString()).apply()
+    }
 
     private fun unqueue(key: String) = setQueued(queued().filter { it.getString("key") != key })
 
@@ -560,13 +617,17 @@ class MainActivity : AppCompatActivity() {
                 }
                 return@background
             }
-            val asks = Relay.asks(key)
+            val asks = Relay.asks(key, answered())
             runOnUiThread {
                 relayAsks = asks.associateBy { "${it.project}/${it.id}" }
                 val waiting = queued()
                 val carried = waiting.filter { it.getString("key") in relayAsks }
                 val held = waiting.size - carried.size
-                items = asks.map { Item(it.project, it.id, it.text, "", it.options.ifEmpty { listOf("Approve", "Decline") }, it.kind) }
+                items = asks.map {
+                    val options = it.options.ifEmpty { listOf("Approve", "Decline") }
+                    if (it.title.isEmpty()) Item(it.project, it.id, it.text, "", options, it.kind)
+                    else Item(it.project, it.id, it.title, it.body, options, it.kind, it.text)
+                }
                     .filter { i -> waiting.none { it.getString("key") == i.key } }
                 busy = false; offline = false; error = null; Why.detail = ""; updated = System.currentTimeMillis()
                 if (held > 0) notice = (if (held == 1) "1 answer needs" else "$held answers need") +
@@ -595,6 +656,24 @@ class MainActivity : AppCompatActivity() {
                     // The computer just answered, so any older "can't reach" is stale.
                     busy = false; offline = false; error = null; Why.detail = ""; relayKey = key
                     notice = "This phone is now a signer. When your computers are off, open Ferry as usual: questions come through ferryvps."
+                }
+            }
+        }
+    }
+
+    /** One fingerprint, and this phone can answer every kind of card, PC on or off (ADR 0039). */
+    private fun closeGap() {
+        val t = token ?: return
+        val g = gap
+        fingerprint("Approve everything from this phone", if (g.keep) "Your main computer keeps your signing key, to finish setups you approve" else "For the next 30 days", null) {
+            busy = true
+            background {
+                if (g.renew) Signer.setKeyList(this, Api.makeSigner(Vault.base(this), t, Signer.signerKey(), Signer.pollKey(), Signer.encryptionKey(this)))
+                if (g.keep) Api.custodyOn(Vault.base(this), t)
+                runOnUiThread {
+                    gap = SignerGap()
+                    notice = "Done. You can answer every kind of card from this phone."
+                    refresh()
                 }
             }
         }
@@ -689,6 +768,7 @@ class MainActivity : AppCompatActivity() {
                 }
                 val (sent, kept) = sendEach(known, answer) { Relay.post(bodies[it.key] ?: throw java.io.IOException("not signed in time")) }
                 sent.forEach { unqueue(it.key) }
+                remember(sent)
                 val more = kept.isEmpty() && queued().any { it.getString("key") in relayAsks }
                 runOnUiThread {
                     val gone = (sent + kept).map { it.key }.toSet()
@@ -717,6 +797,153 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    // ---------- chat ----------
+
+    private fun chatUnlocked() = System.currentTimeMillis() - chatAt < CHAT_OPEN_MS
+
+    private fun chatUnlock() = fingerprint("Open your chat", null, null) { chatRefresh() }
+
+    /** Read the relay (lists, outbox) and show the conversation. Off the main thread. */
+    private fun chatRefresh() {
+        val key = relayKey ?: return
+        if (chatBusy || !resumed) return
+        chatBusy = true
+        Thread {
+            try {
+                Outbox.flush(this)
+                val (asks, lines) = Relay.fetch(key, answered())
+                chatHome = lines
+                // Nothing new to buzz about for what Josh is looking at now.
+                lines.filter { !it.mine }.maxOfOrNull { it.at }?.let { getSharedPreferences("ferry", MODE_PRIVATE).edit().putString("chat_notified", it).apply() }
+                val shown = Chat.show(listOf(lines), Outbox.lines(this))
+                runOnUiThread {
+                    chatLines = shown; chatAsks = asks; chatNote = null
+                    relayAsks = relayAsks + asks.associateBy { "${it.project}/${it.id}" }
+                }
+            } catch (e: Exception) {
+                runOnUiThread { chatNote = "Can't reach the relay. Trying again." }
+            } finally {
+                chatBusy = false
+            }
+        }.start()
+    }
+
+    private fun chatSend(text: String, audio: ByteArray? = null, secs: Int = 0) {
+        Thread {
+            try {
+                val env = Chat.envelope(Chat.newId(), text, Seal.nowRfc3339(), Signer.POLL_NAME, audio, secs, audio != null) { Signer.sign(it, poll = true) }
+                Outbox.save(this, env)
+                if (Outbox.post(this, env)) Outbox.save(this, env, posted = true)
+                val shown = Chat.show(listOf(chatHome), Outbox.lines(this))
+                runOnUiThread { chatLines = shown; chatNote = null }
+            } catch (e: Exception) {
+                runOnUiThread { chatNote = "Couldn't send that. Try again." }
+            }
+        }.start()
+    }
+
+    private fun chatRecord(on: Boolean) {
+        if (on) {
+            if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), MIC); return
+            }
+            player.stop()
+            recording = recorder.start()
+            if (!recording) chatNote = "The microphone is busy. Try again."
+        } else if (recording) {
+            recording = false
+            val got = recorder.stop()
+            when {
+                got == null -> chatNote = "Hold the button while you speak."
+                Chat.voiceTooLong(got.second) || got.first.size > Chat.MAX_AUDIO_BYTES -> chatNote = Chat.TOO_LONG
+                else -> chatSend("", got.first, got.second)
+            }
+        }
+    }
+
+    private fun chatPlay(l: ChatLine) {
+        val a = l.audio ?: return
+        try { player.toggle(l.key, a) } catch (e: Exception) { chatNote = "Couldn't play that voice note." }
+    }
+
+    private fun askFor(b: ChatButton): Item? =
+        items.firstOrNull { it.project == b.project && it.id == b.question }
+            ?: chatAsks.firstOrNull { it.project == b.project && it.id == b.question }
+                ?.let { Item(it.project, it.id, it.text, "", it.options.ifEmpty { listOf("Approve", "Decline") }, it.kind) }
+
+    /** A button is an answer to an existing ask: the same path, the same fingerprint. */
+    private fun chatPress(b: ChatButton) {
+        val item = askFor(b) ?: run { chatNote = "That question isn't waiting any more."; return }
+        answer(listOf(item), b.answer)
+    }
+
+    @Composable
+    private fun HomeTabs() {
+        Scaffold(
+            containerColor = Navy, contentWindowInsets = WindowInsets(0, 0, 0, 0),
+            bottomBar = {
+                NavigationBar(containerColor = Panel) {
+                    NavigationBarItem(tab == 0, { tab = 0 }, { Icon(Icons.Filled.Email, null) }, label = { Text("Chat") })
+                    NavigationBarItem(tab == 1, { tab = 1 }, { Icon(Icons.Filled.Check, null) },
+                        label = { Text(if (items.isEmpty()) "Approvals" else "Approvals (${Groups.group(items).size})") })
+                }
+            },
+        ) { pad ->
+            Box(Modifier.fillMaxSize().padding(bottom = pad.calculateBottomPadding())) {
+                if (tab == 1) HomeScreen() else ChatScreen(
+                    chatLines, relayKey != null, chatNote, playingKey, recording,
+                    ChatActions(
+                        unlock = { chatUnlock() }, poll = { chatRefresh() }, send = { chatSend(it) }, record = { chatRecord(it) },
+                        play = { chatPlay(it) }, press = { chatPress(it) }, buttonOpen = { askFor(it) != null }, unlocked = { chatUnlocked() },
+                    ),
+                ) { held?.let { (batch, a) -> UndoBar(Groups.merged(batch), a) } }
+            }
+        }
+    }
+
+    private fun addBrowser(signer: String, x: String) {
+        val t = token ?: run { notice = "Your home computer isn't reachable. Try again when it is."; return }
+        fingerprint("Add this browser", "Code ${Chat.webCode(signer, x)}. Only approve if it matches your browser.", null) {
+            busy = true
+            background {
+                Api.addBrowser(Vault.base(this), t, signer, x)
+                runOnUiThread { busy = false; browserOpen = false; notice = "The browser is added. It can now chat with your concierge." }
+            }
+        }
+    }
+
+    private fun removeBrowser() {
+        val t = token ?: run { notice = "Your home computer isn't reachable. Try again when it is."; return }
+        fingerprint("Remove the browser", null, null) {
+            busy = true
+            background {
+                Api.removeBrowser(Vault.base(this), t)
+                runOnUiThread { busy = false; browserOpen = false; notice = "The browser is removed." }
+            }
+        }
+    }
+
+    @Composable
+    private fun BrowserDialog() {
+        var text by remember { mutableStateOf("") }
+        val ticket = Chat.parseWebTicket(text)
+        AlertDialog(
+            onDismissRequest = { browserOpen = false },
+            title = { Text("Add a browser") },
+            text = {
+                Column {
+                    Text("In your browser, open the chat page and copy the text it shows. Paste it here, check that the code matches the one in the browser, then approve.", fontSize = 15.sp)
+                    OutlinedTextField(text, { text = it }, Modifier.fillMaxWidth().padding(top = 8.dp), placeholder = { Text("Paste the text from the browser") }, maxLines = 4)
+                    if (text.isNotBlank() && ticket == null) Text("That isn't the text from the browser's chat page.", color = Bad, fontSize = 14.sp, modifier = Modifier.padding(top = 8.dp))
+                    ticket?.let { (s, x) -> Text(Chat.webCode(s, x), fontSize = 32.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(top = 12.dp)) }
+                    TextButton({ removeBrowser() }) { Text("Remove the browser", color = Bad) }
+                }
+            },
+            confirmButton = { TextButton({ ticket?.let { (s, x) -> addBrowser(s, x) } }, enabled = ticket != null) { Text("Approve") } },
+            dismissButton = { TextButton({ browserOpen = false }) { Text("Cancel") } },
+        )
+    }
+
     private fun update() {
         if (!packageManager.canRequestPackageInstalls()) {
             // Android asks once whether Ferry may install its own updates.
@@ -732,6 +959,7 @@ class MainActivity : AppCompatActivity() {
         Signer.forget(this)
         board.forget()
         savedBoard = false
+        relayKey = null
         relayMode = false
         token = null
         items = emptyList()
@@ -770,12 +998,13 @@ class MainActivity : AppCompatActivity() {
                             Screen.Pair -> PairScreen()
                             Screen.Locked -> LockedScreen()
                             Screen.Allowance -> AllowanceScreen()
-                            else -> HomeScreen()
+                            else -> HomeTabs()
                         }
                     }
                 }
             }
             if (addressOpen) AddressDialog { addressOpen = false }
+            if (browserOpen) BrowserDialog()
         }
     }
 
@@ -1249,6 +1478,7 @@ class MainActivity : AppCompatActivity() {
                                             { Text(if (Signer.ready(this@MainActivity)) "Renew this phone as a signer" else "Make this phone a signer (approve with computers off)") },
                                             { menu = false; makeSigner() },
                                         )
+                                        if (!relayMode) DropdownMenuItem({ Text("Add a browser") }, { menu = false; browserOpen = true })
                                         DropdownMenuItem({ Text("Check for a new version") }, { menu = false; updateLater = false; update() })
                                         DropdownMenuItem({ Text("Computer address") }, { menu = false; addressOpen = true })
                                         DropdownMenuItem({ Text("Get help ($SUPPORT)") }, { menu = false; getHelp() })
@@ -1268,6 +1498,7 @@ class MainActivity : AppCompatActivity() {
                         }
                     }
                     if (!notifOn) item { Box(side) { NotificationsOff() } }
+                    if (gap.any && !relayMode) item { Box(side) { GapCard() } }
                     if (shown.isEmpty() && !busy && !offline && error == null && updated != null) item { AllDone() }
                     items(cards, key = { it[0].key }) { Box(side.animateItem()) { ApprovalCard(it) } }
                     // Below the questions: answering comes before updating.
@@ -1451,6 +1682,22 @@ class MainActivity : AppCompatActivity() {
     }
 
     @Composable
+    private fun GapCard() {
+        Surface(color = Color(0xFF3B2A12), shape = RoundedCornerShape(16.dp), modifier = Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(16.dp)) {
+                Text(
+                    if (gap.keep) "Let this phone approve everything, even project setups and even when your computer is off. " +
+                        "Your main computer keeps your signing key so it can finish the setups you approve here."
+                    else "This phone's permission to approve needs renewing. One touch, and it is good for 30 days.",
+                    color = Color.White, fontSize = 15.sp, lineHeight = 21.sp,
+                )
+                Spacer(Modifier.height(8.dp))
+                Button(onClick = { closeGap() }, enabled = !busy) { Text("Turn on") }
+            }
+        }
+    }
+
+    @Composable
     private fun UpdateCard() {
         // One slim line at the top: seen at once, and it barely moves the questions.
         Surface(color = Color(0xFF1E3A5F), shape = RoundedCornerShape(16.dp), modifier = Modifier.fillMaxWidth()) {
@@ -1492,7 +1739,13 @@ class MainActivity : AppCompatActivity() {
                     item.risk?.let { RiskChip(it) }
                     // Always whole: nobody should approve a sentence that stops half-way.
                     item.suggest?.let { Labelled("They suggest", it, Color.White) }
-                    if (item.reason.isNotBlank()) Labelled(if (item.suggest != null) "Why" else null, item.reason, Body)
+                    if (item.suggest != null) { if (item.reason.isNotBlank()) Labelled("Why", item.reason, Body) }
+                    else item.lines.forEach { (label, words) -> Labelled(label, words, if (label == "Ferryman suggests") Color.White else Body) }
+                    if (item.details.isNotBlank()) {
+                        var more by remember { mutableStateOf(false) }
+                        Link(if (more) "Hide the details" else "Details", colour, 16) { more = !more }
+                        if (more) Text(item.details, fontSize = 14.sp, color = Body, lineHeight = 20.sp)
+                    }
                     if (many) {
                         Link(if (open) "Hide the projects" else "Show the ${item.who}", colour, 16) { open = !open }
                         if (open) Text(group.map { it.who }.distinct().joinToString(", "), fontSize = 15.sp, color = Body, lineHeight = 21.sp)
@@ -1721,6 +1974,7 @@ class MainActivity : AppCompatActivity() {
             object : BiometricPrompt.AuthenticationCallback() {
                 override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
                     lastFingerprint = System.currentTimeMillis()
+                    chatAt = lastFingerprint
                     if (cipher == null) then(null) else result.cryptoObject?.cipher?.let(then)
                 }
 

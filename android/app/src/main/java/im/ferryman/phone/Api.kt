@@ -22,7 +22,7 @@ object Api {
             headers.forEach { (k, v) -> setRequestProperty(k, v) }
         }
 
-    private fun call(url: String, body: JSONObject?, headers: Map<String, String>, method: String = "POST"): JSONObject =
+    private fun call(url: String, body: JSONObject?, headers: Map<String, String>, method: String? = null): JSONObject =
         try {
             callOnce(url, body, headers, method)
         } catch (e: java.net.UnknownHostException) {
@@ -31,10 +31,11 @@ object Api {
             callOnce(url, body, headers, method)
         }
 
-    private fun callOnce(url: String, body: JSONObject?, headers: Map<String, String>, method: String): JSONObject {
+    private fun callOnce(url: String, body: JSONObject?, headers: Map<String, String>, method: String? = null): JSONObject {
         val conn = open(url, headers)
+        if (method != null) conn.requestMethod = method
         if (body != null) {
-            conn.requestMethod = method
+            conn.requestMethod = method ?: "POST"
             conn.doOutput = true
             conn.setRequestProperty("Content-Type", "application/json")
             conn.outputStream.use { it.write(body.toString().toByteArray()) }
@@ -108,6 +109,25 @@ object Api {
             JSONObject().put("signer_key", signerKey).put("poll_key", pollKey).put("encryption_key", encryptionKey),
             session(token),
         ).getJSONObject("key_list")
+
+    /**
+     * What is missing before this phone can answer every kind of card, PC on or off: renewing
+     * it as a signer, and the main computer keeping the key that finishes project setups.
+     */
+    fun signerGap(base: String, token: String): SignerGap = signerGap(call("$base/api/custody", null, session(token)))
+
+    fun custodyOn(base: String, token: String) {
+        call("$base/api/custody/on", JSONObject(), session(token))
+    }
+
+    /** Admit a browser (phone-josh-web) to the relay key list; the master's signature is the computer's. */
+    fun addBrowser(base: String, token: String, signerKey: String, encryptionKey: String): JSONObject =
+        call("$base/api/phone/web", JSONObject().put("signer_key", signerKey).put("encryption_key", encryptionKey), session(token))
+
+    /** Take the browser off the key list again. */
+    fun removeBrowser(base: String, token: String) {
+        call("$base/api/phone/web", null, session(token), "DELETE")
+    }
 
     /** The leftover-allowance reading; null when the computer has none yet. */
     fun allowance(base: String, token: String): Allowance? = Allowance.parse(call("$base/api/allowance", null, session(token)))

@@ -497,6 +497,10 @@ pub fn router(state: DashboardState) -> Router {
         .route("/api/team/invite", post(invite_teammate))
         .route("/api/questions/{id}/answer", post(answer_question))
         .route("/api/phone/signer", post(make_phone_signer))
+        .route(
+            "/api/phone/web",
+            post(admit_phone_web).delete(revoke_phone_web),
+        )
         .route("/api/custody", get(custody_get))
         .route("/api/custody/on", post(custody_on))
         .route("/api/custody/off", post(custody_off))
@@ -2358,6 +2362,7 @@ async fn custody_get(
         "on": crate::custody::is_on(),
         "kept": crate::custody::kept(&root),
         "is_master": is_master,
+        "phone_due": is_master && crate::custody::phone_due(&root, &current),
         "recent": recent,
     })))
 }
@@ -2386,6 +2391,106 @@ async fn custody_off(
     let root = custody_root()?;
     let was = crate::custody::turn_off(&root).map_err(internal)?;
     Ok(Json(json!({ "on": false, "was_on": was })))
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct WebBody {
+    signer_key: String,
+    encryption_key: String,
+}
+
+/// POST /api/phone/web - admit a browser to the concierge chat (Concierge app 3/3). The
+/// master, signed in from the phone with a fingerprint, sends the browser's P-256 signing
+/// key and X25519 key; this puts them on the relay key list as `phone-<master>-web`, role
+/// delegate, and re-signs the list. The browser is on no project's roster and holds no
+/// delegation, so it can only chat: home refuses any answer it sends.
+async fn admit_phone_web(
+    State(state): State<DashboardState>,
+    headers: HeaderMap,
+    Json(body): Json<WebBody>,
+) -> Result<Json<Value>, DashboardError> {
+    let current = session_identity(&state, &headers)?;
+    phone_web(&custody_root()?, &current, Some(&body)).map(Json)
+}
+
+/// DELETE /api/phone/web - take the browser off the relay key list.
+async fn revoke_phone_web(
+    State(state): State<DashboardState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, DashboardError> {
+    let current = session_identity(&state, &headers)?;
+    phone_web(&custody_root()?, &current, None).map(Json)
+}
+
+/// The work of [`admit_phone_web`] (`Some`) and [`revoke_phone_web`] (`None`): the held key
+/// list, with this master's browser entry replaced or removed, signed again by the master.
+/// One browser at a time: admitting another replaces it.
+fn phone_web(
+    root: &ferryman_channel::ferry::Root,
+    current: &AgentIdentity,
+    body: Option<&WebBody>,
+) -> Result<Value, DashboardError> {
+    use ferryman_channel::relay::{KeyList, ROLE_PHONE, RelayKey, key_list_holds, sign_key_list};
+    let bad = |why: &str| (StatusCode::BAD_REQUEST, why.to_string());
+    if let Some(body) = body {
+        if !ferryman_channel::delegation::is_phone_key(&body.signer_key) {
+            return Err(bad("the browser's signing key must be a P-256 point (hex)"));
+        }
+        if body.encryption_key.len() != 64
+            || !body.encryption_key.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Err(bad("the encryption key must be 32 bytes of hex"));
+        }
+    }
+    let fleet = ferryman_channel::fleethome::route(root);
+    if !ferryman_channel::master::read_master(&fleet)
+        .ok()
+        .flatten()
+        .is_some_and(|m| m.master.eq_ignore_ascii_case(current.name()))
+    {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "only the fleet's master admits a browser".to_string(),
+        ));
+    }
+    let master_key = current.public_key_hex();
+    let path = root.fleet_dir().join(crate::relay_sync::KEY_LIST_FILE);
+    let Some(held) = std::fs::read(&path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<KeyList>(&bytes).ok())
+        .filter(|list| key_list_holds(list, current.name(), &master_key))
+    else {
+        return Err((
+            StatusCode::CONFLICT,
+            "make the phone a signer first: there is no key list signed by you yet".to_string(),
+        ));
+    };
+    let phone = ferryman_channel::canonical_agent_name(&format!("phone-{}", current.name()));
+    let web = format!("{phone}-web");
+    let mut keys: Vec<RelayKey> = held.keys.into_iter().filter(|k| k.name != web).collect();
+    if let Some(body) = body {
+        if keys
+            .iter()
+            .any(|k| k.public_key.eq_ignore_ascii_case(&body.signer_key))
+        {
+            return Err(bad("that key is already on the list under another name"));
+        }
+        keys.push(RelayKey {
+            name: web.clone(),
+            public_key: body.signer_key.clone(),
+            role: ROLE_PHONE.into(),
+            encryption_key: Some(body.encryption_key.to_ascii_lowercase()),
+        });
+    }
+    let list = sign_key_list(current, keys);
+    if !key_list_holds(&list, current.name(), &master_key) {
+        return Err(bad("a name on the list is not one the relay takes"));
+    }
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, serde_json::to_vec_pretty(&list).unwrap_or_default())
+        .and_then(|()| std::fs::rename(&tmp, &path))
+        .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, format!("{error:#}")))?;
+    Ok(json!({ "name": web, "admitted": body.is_some(), "key_list": list }))
 }
 
 /// The work of [`make_phone_signer`], apart from finding this machine's keys.
@@ -2438,10 +2543,12 @@ fn phone_signer(
         .filter(|list| ferryman_channel::relay::key_list_holds(list, current.name(), &master_key))
     {
         let me = keys[0].name.clone();
+        // An admitted browser (the concierge PWA) stays admitted when the phone renews.
+        let web = format!("{phone}-web");
         keys.extend(
             held.keys
                 .into_iter()
-                .filter(|k| k.role == ROLE_HOME && k.name != me),
+                .filter(|k| (k.role == ROLE_HOME && k.name != me) || k.name == web),
         );
     }
     keys.push(RelayKey {
@@ -3025,12 +3132,19 @@ async fn approvals(State(state): State<DashboardState>) -> Json<Value> {
     {
         routes.push((*state.route).clone());
     }
+    let mut plain = std::collections::HashMap::new();
     let pending: Vec<_> = routes
         .iter()
         .flat_map(|route| {
-            ferryman_channel::questions::pending(route)
+            ferryman_channel::cards::for_master(route)
                 .into_iter()
-                .map(|question| (route.project_id.clone(), question))
+                .map(|(question, words)| {
+                    if let Some(words) = words {
+                        plain.insert((route.project_id.clone(), question.id.clone()), words);
+                    }
+                    (route.project_id.clone(), question)
+                })
+                .collect::<Vec<_>>()
         })
         .collect();
     {
@@ -3054,6 +3168,12 @@ async fn approvals(State(state): State<DashboardState>) -> Json<Value> {
                     )
                 }
             };
+            // The lead's plain words come first; what the agent wrote stays one tap away.
+            let words = plain.remove(&(project.clone(), question.id.clone()));
+            let (title, why) = match &words {
+                Some(words) => (words.title.clone(), words.body()),
+                None => (title, why),
+            };
             items.push((
                 question.asked_at,
                 json!({
@@ -3072,6 +3192,7 @@ async fn approvals(State(state): State<DashboardState>) -> Json<Value> {
                     },
                     "kind": question.kind,
                     "older": older,
+                    "details": words.is_some().then_some(&question.text),
                 }),
             ));
         }
@@ -11530,6 +11651,14 @@ mod tests {
         let made = phone_signer(&root, &josh, &beastly, &"cd".repeat(32), &body).unwrap();
         assert_eq!(made["projects"], 1);
         assert_eq!(made["name"], "phone-josh");
+        // The fleet home's cards (set up a project) are the phone's to answer too. A phone
+        // paired without that permission is due: the app asks for one fingerprint to renew.
+        assert!(!crate::custody::phone_due(&root, &josh));
+        let fleet_grant = fleet.communications.join("delegations/phone-josh.json");
+        std::fs::remove_file(&fleet_grant).unwrap();
+        assert!(crate::custody::phone_due(&root, &josh));
+        let made = phone_signer(&root, &josh, &beastly, &"cd".repeat(32), &body).unwrap();
+        assert!(fleet_grant.exists() && !crate::custody::phone_due(&root, &josh));
         // In josh's project the phone may release; in eve's it is not even on the roster.
         let now = Utc::now();
         assert!(matches!(
@@ -11587,5 +11716,51 @@ mod tests {
             after.keys[1].public_key, body.signer_key,
             "the old phone stays on the list"
         );
+
+        // A browser for the concierge chat: on the relay list only, kept when the phone
+        // renews, taken off on revoke. Only the master admits one.
+        let browser = WebBody {
+            signer_key: point(7),
+            encryption_key: "ef".repeat(32),
+        };
+        assert_eq!(
+            phone_web(&root, &eve, Some(&browser)).unwrap_err().0,
+            StatusCode::FORBIDDEN
+        );
+        let same_key = WebBody {
+            signer_key: body.signer_key.clone(),
+            ..browser.clone()
+        };
+        assert_eq!(
+            phone_web(&root, &josh, Some(&same_key)).unwrap_err().0,
+            StatusCode::BAD_REQUEST
+        );
+        let admitted = phone_web(&root, &josh, Some(&browser)).unwrap();
+        assert_eq!(admitted["name"], "phone-josh-web");
+        let web_on = |list: &relay::KeyList| {
+            list.keys
+                .iter()
+                .any(|k| k.name == "phone-josh-web" && k.role == relay::ROLE_PHONE)
+        };
+        let held = || -> relay::KeyList {
+            serde_json::from_slice(&std::fs::read(&list_file).unwrap()).unwrap()
+        };
+        assert!(web_on(&held()) && relay::key_list_holds(&held(), "josh", &josh.public_key_hex()));
+        assert!(
+            !channel("demo")
+                .join("agents")
+                .join("phone-josh-web.json")
+                .exists(),
+            "no project knows the browser"
+        );
+        phone_signer(&root, &josh, &beastly, &"cd".repeat(32), &body).unwrap();
+        assert!(web_on(&held()), "a phone renewal keeps the browser");
+        phone_web(&root, &josh, None).unwrap();
+        assert!(!web_on(&held()));
+        assert!(relay::key_list_holds(
+            &held(),
+            "josh",
+            &josh.public_key_hex()
+        ));
     }
 }

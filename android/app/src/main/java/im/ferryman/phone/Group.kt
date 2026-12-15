@@ -39,7 +39,7 @@ object Groups {
         return Item(
             "${projects(group)} projects", first.id,
             say(text.substringBefore('\n'), group), say(text.substringAfter('\n', ""), group).trim(),
-            first.options, first.kind,
+            first.options, first.kind, first.details,
         )
     }
 

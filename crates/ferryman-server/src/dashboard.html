@@ -1274,7 +1274,8 @@ async function approvalsPanel(side = "") {
   const row = (a) => `
     <div class="row ask">
       <div class="ask-text"><b>${esc(a.title)}</b>
-        ${a.why ? `<div style="margin-top:4px">${esc(a.why)}</div>` : ""}
+        ${a.why ? `<div style="margin-top:4px;white-space:pre-line">${esc(a.why)}</div>` : ""}
+        ${a.details ? `<details class="s" style="margin-top:6px"><summary>Details</summary><div style="white-space:pre-wrap;margin-top:4px">${esc(a.details)}</div></details>` : ""}
         <div class="s" style="color:var(--dim);margin-top:4px">Project: ${esc(a.project)}. Asked by ${esc(a.asked_by)}, ${esc(new Date(a.asked_at).toLocaleString())}.</div></div>
       <div class="ask-buttons">${(a.options || []).map((o) => `<button class="btn${/^approve$/i.test(o) ? " primary" : ""}" data-approve-project="${esc(a.project)}" data-approve-id="${esc(a.id)}" data-approve-answer="${esc(o)}">${esc(o)}</button>`).join("")}</div>
     </div>`;
