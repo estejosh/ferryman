@@ -52,6 +52,7 @@ charon.ferry = fake_ferry
 notes_sent = []
 charon.notify = lambda text, *a, **k: notes_sent.append(text)
 CAP = {}
+REAL_CAPACITY = charon.capacity
 charon.capacity = lambda: CAP                     # no ferry binary: engine capacity is stubbed
 
 
@@ -1247,6 +1248,23 @@ calls.clear(); notes_sent.clear()
 charon.stuck_requests()
 assert not notes_sent, "Josh is told at most once a day per request"
 assert not any(c[:2] == ("channel", "order") and "d1-r-s" in c for c in calls), "moved once only"
+# An empty balance is not a clock: selfheal's rolling "out until" must not read as "back soon" (15 Dec).
+_run, _eng = charon.subprocess.run, lambda reason: charon.json.dumps([{"agent": "x", "engines": [
+    {"class": "large", "paid": "prepaid", "state": "exhausted", "until": "2026-12-15T04:20:42Z", "reason": reason}]}])
+try:
+    for reason, back in (("selfheal: balance -0.00 USD, under 20% of 19.09", "someone tops it up"),
+                         ("Your workspace is out of credits.", "someone tops it up"),
+                         ("daily budget of $10.00 spent", "2026-12-15 04:20 UTC")):
+        charon.subprocess.run = lambda *a, **k: type("P", (), {"stdout": _eng(reason)})()
+        assert REAL_CAPACITY() == {"x": (False, back)}, (reason, REAL_CAPACITY())
+finally:
+    charon.subprocess.run = _run
+_b = charon.stuck_brief([{"done": [], "cause": "c1", "unblock": "", "project": "p", "kept": k, "title": "t", "since": k}
+                         for k in ("2", "1")] + [{"done": ["moved"], "cause": "c2", "unblock": "", "project": "p",
+                                                  "kept": "3", "title": "t", "since": "3"}])
+assert _b.startswith("[ash] 2 requests") and "oldest: p 1," in _b and "c2" not in _b, _b
+(charon.STATE / "stuck-brief.json").unlink(missing_ok=True)
+assert charon.stuck_brief([]) == "" and charon.state_brief("x") and not charon.state_brief("x")
 assert charon._soon((NOW + charon.dt.timedelta(hours=2)).strftime("%Y-%m-%d %H:%M UTC"), NOW) and not charon._soon("unknown", NOW)
 charon.gone = lambda alias: alias == "Crane"
 g = {"orders": [{"releases": ["ichabod-beastly-swarm"], "refusers": [], "to": "ichabod-beastly-swarm"}]}

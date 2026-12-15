@@ -1447,6 +1447,9 @@ def is_worker(agent):
     return (agent or "").lower().startswith(WORKER_PREFIXES)
 
 
+EMPTY = re.compile(r"balance|out of credits|used all your .* points", re.I)      # money or points, not a clock
+
+
 def capacity():
     """Each queue agent's engines that can do real work now, and when the first comes back if none can:
     {identity: (True, None) | (False, "Mon 00:00 UTC") | (None, None) when unknown}. Read from
@@ -1468,8 +1471,10 @@ def capacity():
         elif any(e.get("state") in (None, "unknown") for e in real):
             out[m.get("agent")] = (None, None)      # another machine's engines read "unknown" here: not "out" (15 Dec)
         else:
-            back = sorted(e["until"] for e in real if e.get("until"))
-            out[m.get("agent")] = (False, back[0][:16].replace("T", " ") + " UTC" if back else "unknown")
+            # An empty balance has no end time: selfheal re-marks it "20 more minutes" for as long as it is
+            # empty, so it always read as "back soon" and 47 requests waited on it in silence (15 Dec).
+            back = sorted(e["until"] for e in real if e.get("until") and not EMPTY.search(e.get("reason") or ""))
+            out[m.get("agent")] = (False, back[0][:16].replace("T", " ") + " UTC" if back else "someone tops it up")
     return out
 
 
@@ -1795,6 +1800,35 @@ def _soon(back, t, hours=12):
     return bool(when) and (when - t).total_seconds() < hours * 3600
 
 
+def stuck_brief(rows, top=8):
+    """The lead's short list in chat (Josh, 15 Dec: "I'm getting tired of being the in-between"): what the
+    check could not move, grouped by cause and biggest first, each with one order to act on."""
+    by = {}
+    for r in rows:
+        if not r["done"] and "a thread is handling it" not in r["cause"]:
+            by.setdefault(r["cause"], []).append(r)
+    if not by:
+        return ""
+    parts = [f"{len(rs)} x {c}" + (f" -> {rs[0]['unblock']}" if rs[0]["unblock"] else "")
+             + f" (oldest: {rs[0]['project']} {rs[0]['kept']}, {rs[0]['title'][:50]})"
+             for c, rs in sorted(((c, sorted(rs, key=lambda r: r["since"])) for c, rs in by.items()),
+                                 key=lambda kv: -len(kv[1]))[:top]]
+    return f"[ash] {sum(map(len, by.values()))} requests need you to act, not Josh: " + " | ".join(parts)
+
+
+def state_brief(text, every_h=6):
+    """Whether Ash's list is due: at most every `every_h` hours."""
+    path = STATE / "stuck-brief.json"
+    try:
+        last = _iso(json.loads(path.read_text())["at"])
+    except Exception:
+        last = None
+    if last and (now() - last).total_seconds() < every_h * 3600:
+        return False
+    path.write_text(json.dumps({"at": now().isoformat(), "text": text}))
+    return True
+
+
 def stuck_requests(since=None, act_on=True):
     """The pass: find, climb one rung per stuck group, write the list, alert Josh once a day per group."""
     t, cap = now(), capacity()
@@ -1864,6 +1898,9 @@ def stuck_requests(since=None, act_on=True):
         tmp = shared / "stuck-requests.json.tmp"
         tmp.write_text(STUCK_FILE.read_text(encoding="utf-8"), encoding="utf-8")
         tmp.replace(shared / "stuck-requests.json")
+    ash = stuck_brief(rows)
+    if act_on and ash and state_brief(ash):
+        ferry("channel", "send", "--from", "charon", "--to", "claude-ai-josh", "--body", ash, ch="ferryman-ferryman")
     if alerts:
         # One line per cause, not per request: on 15 Dec 124 of 198 waited on the same two empty engine lines.
         by = {}
