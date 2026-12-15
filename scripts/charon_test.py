@@ -1220,6 +1220,7 @@ assert sorted(groups["a1"]["roots"]) == ["a1", "a2", "a3"], groups["a1"]["roots"
 assert "d1" in groups and "e1" in groups and "w1" not in groups, sorted(groups)
 assert not charon.stuck_signals(groups["e1"]), "a finished request is not stuck"
 assert charon.stuck_canonical(groups["a1"])["id"] == "a1-r", "the held, routed copy is kept"
+CAP.clear(); CAP["ichabod-beastly-swarm"] = (False, "Mon 00:00 UTC")   # its engines are out: move it
 real_gone = charon.gone
 charon.gone = lambda alias: False
 calls.clear(); notes_sent.clear()

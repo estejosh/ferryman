@@ -1800,7 +1800,7 @@ def stuck_requests(since=None, act_on=True):
                 if line:
                     did.append(line)
                     st["access"] = t.isoformat()
-            elif kind in ("bounced", "idle") and not st.get("moved"):
+            elif kind in ("bounced", "idle", "engine") and not st.get("moved"):
                 line = stuck_move(g, canon, cap)
                 if line:
                     did.append(line)
@@ -1810,7 +1810,7 @@ def stuck_requests(since=None, act_on=True):
                     unblock = unblock or "say which agent should do it, or drop it"
             # Rung 3: still stuck after the rungs it could climb, or only Josh can unblock it.
             moved = _iso(st.get("moved"))
-            due = (kind in ("tap", "engine") or "no other agent" in cause
+            due = (kind == "tap" or "no other agent" in cause
                    or (moved and (t - moved).total_seconds() > STUCK_IDLE_H["default"] * 3600))
             if due and st.get("told") != f"{t:%Y-%m-%d}":
                 st["told"] = f"{t:%Y-%m-%d}"
