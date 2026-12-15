@@ -101,7 +101,7 @@ class ApprovalsWorker(ctx: Context, params: WorkerParameters) : Worker(ctx, para
     private fun conciergeNew(c: Context, nm: NotificationManager) {
         val key = ChatKey.key ?: return
         val prefs = c.getSharedPreferences("ferry", Context.MODE_PRIVATE)
-        val lines = Relay.fetch(key).second.filter { !it.mine }
+        val lines = Relay.fetch(key, emptyMap()).second.filter { !it.mine }
         val since = prefs.getString("chat_notified", null)
         val newest = lines.maxOfOrNull { it.at } ?: return
         prefs.edit().putString("chat_notified", newest).apply()

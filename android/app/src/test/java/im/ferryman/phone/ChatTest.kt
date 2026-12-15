@@ -46,7 +46,7 @@ class ChatTest {
 
     @Test fun anAskListWithoutChatStillParses() {
         val list = JSONObject("""{"made_at":"2026-12-14T00:00:00+00:00","asks":[{"project":"p","id":"q1","kind":"approval","text":"Go?","options":["Approve","Decline"],"asked_at":"t"}]}""")
-        assertEquals(1, Relay.parseAsks(list).size)
+        assertEquals(1, Relay.join(listOf(list), emptyMap()).size)
         assertTrue(Chat.parseLines(list).isEmpty())
     }
 

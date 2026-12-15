@@ -780,6 +780,52 @@ pub struct EngineState {
     pub alerted_at: Option<DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub alert_question: Option<String>,
+    /// Runs started on this engine that did not end in a result, by `project/order/revision`.
+    /// On disk, so a run that died with its worker counts too. See [`worn_out`].
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub unfinished: BTreeMap<String, (u32, DateTime<Utc>)>,
+}
+
+/// Runs of one order revision an engine may start without finishing one. Never a third: on
+/// 14 Dec orders ran up to six times on the same engine, $2 a time, and finished nothing.
+pub const MAX_UNFINISHED: u32 = 2;
+/// How long an unfinished run is remembered.
+const UNFINISHED_DAYS: i64 = 3;
+
+/// A run of `order` starts on `engine`. Returns how many are now unfinished.
+pub fn run_started(agent: &str, engine: &str, order: &str, now: DateTime<Utc>) -> u32 {
+    let mut count = 1;
+    update(agent, |ledger| {
+        let runs = &mut ledger.entry(engine).unfinished;
+        runs.retain(|_, (_, at)| (now - *at).num_days() < UNFINISHED_DAYS);
+        let run = runs.entry(order.to_string()).or_insert((0, now));
+        *run = (run.0 + 1, now);
+        count = run.0;
+    });
+    count
+}
+
+/// The run ended in a result, or never really ran (no credit, nothing answered).
+pub fn run_settled(agent: &str, engine: &str, order: &str) {
+    update(agent, |ledger| {
+        ledger.entry(engine).unfinished.remove(order);
+    });
+}
+
+/// The engines that may not be handed this order again: each started it [`MAX_UNFINISHED`]
+/// times and finished none.
+#[must_use]
+pub fn worn_out(agent: &str, order: &str, now: DateTime<Utc>) -> Vec<String> {
+    Ledger::load(agent)
+        .engines
+        .into_iter()
+        .filter(|(_, state)| {
+            state.unfinished.get(order).is_some_and(|(count, at)| {
+                *count >= MAX_UNFINISHED && (now - *at).num_days() < UNFINISHED_DAYS
+            })
+        })
+        .map(|(name, _)| name)
+        .collect()
 }
 
 /// Finished days kept in [`EngineState::days`].

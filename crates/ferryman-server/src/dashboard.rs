@@ -3131,12 +3131,19 @@ async fn approvals(State(state): State<DashboardState>) -> Json<Value> {
     {
         routes.push((*state.route).clone());
     }
+    let mut plain = std::collections::HashMap::new();
     let pending: Vec<_> = routes
         .iter()
         .flat_map(|route| {
-            ferryman_channel::questions::pending(route)
+            ferryman_channel::cards::for_master(route)
                 .into_iter()
-                .map(|question| (route.project_id.clone(), question))
+                .map(|(question, words)| {
+                    if let Some(words) = words {
+                        plain.insert((route.project_id.clone(), question.id.clone()), words);
+                    }
+                    (route.project_id.clone(), question)
+                })
+                .collect::<Vec<_>>()
         })
         .collect();
     {
@@ -3160,6 +3167,12 @@ async fn approvals(State(state): State<DashboardState>) -> Json<Value> {
                     )
                 }
             };
+            // The lead's plain words come first; what the agent wrote stays one tap away.
+            let words = plain.remove(&(project.clone(), question.id.clone()));
+            let (title, why) = match &words {
+                Some(words) => (words.title.clone(), words.body()),
+                None => (title, why),
+            };
             items.push((
                 question.asked_at,
                 json!({
@@ -3178,6 +3191,7 @@ async fn approvals(State(state): State<DashboardState>) -> Json<Value> {
                     },
                     "kind": question.kind,
                     "older": older,
+                    "details": words.is_some().then_some(&question.text),
                 }),
             ));
         }

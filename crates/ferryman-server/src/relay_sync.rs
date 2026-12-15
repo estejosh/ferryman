@@ -33,6 +33,10 @@ pub struct Ask {
     pub options: Vec<String>,
     pub asked_by: String,
     pub asked_at: DateTime<Utc>,
+    /// The same request in plain words, when the lead wrote them. The phone shows these and
+    /// keeps `text` one tap away; it signs over `text` and `options` as ever.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plain: Option<ferryman_channel::cards::Plain>,
 }
 // No `shown` here on purpose: the phone computes [`questions::shown_hash`] itself from the
 // id, text and options it displays, so a relay that rewrote the list cannot make the phone
@@ -52,6 +56,12 @@ pub struct AskList {
     /// which home keys to seal its messages to, and can check the master's signature.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key_list: Option<KeyList>,
+    /// `project/id` of what is over here: answered, or closed by the lead. Each home machine
+    /// sends its own list and they sync a moment apart, so a phone that joined the lists got an
+    /// answered card back from the machine that had not heard yet. One machine saying it is
+    /// over is enough.
+    #[serde(default)]
+    pub settled: Vec<String>,
 }
 
 /// What the phone seals to the home machines: one signed answer.
@@ -164,21 +174,24 @@ pub fn home(root: &ferryman_channel::ferry::Root) -> Result<Home> {
     })
 }
 
+/// How long a settled ask is named in the list, counted from when it was asked.
+const SETTLED_DAYS: i64 = 45;
+
 /// The open asks of every project: the dashboard's list, without the digest.
 #[must_use]
 pub fn ask_list(machine: &str, routes: &[ProjectRoute]) -> AskList {
     let mut asks: Vec<Ask> = routes
         .iter()
         .flat_map(|route| {
-            questions::pending(route)
+            ferryman_channel::cards::for_master(route)
                 .into_iter()
                 // Every kind but the digest (ADR 0039, 9 Dec 2026); an engine-policy card
                 // asked before its change was written down exactly stays on the dashboard.
-                .filter(|q| {
+                .filter(|(q, _)| {
                     questions::on_the_phone(&q.kind)
                         && ferryman_channel::policy::phone_ready(route, q)
                 })
-                .map(|q| Ask {
+                .map(|(q, plain)| Ask {
                     project: route.project_id.clone(),
                     id: q.id,
                     kind: q.kind,
@@ -186,16 +199,32 @@ pub fn ask_list(machine: &str, routes: &[ProjectRoute]) -> AskList {
                     options: q.options,
                     asked_by: q.asked_by,
                     asked_at: q.asked_at,
+                    plain,
                 })
         })
         .collect();
     asks.sort_by_key(|a| a.asked_at);
+    let since = Utc::now() - chrono::Duration::days(SETTLED_DAYS);
+    let settled = routes
+        .iter()
+        .flat_map(|route| {
+            questions::list(route)
+                .into_iter()
+                .filter(move |(q, answer)| {
+                    q.asked_at > since
+                        && questions::on_the_phone(&q.kind)
+                        && (answer.is_some() || ferryman_channel::cards::is_closed(route, q))
+                })
+                .map(|(q, _)| format!("{}/{}", route.project_id, q.id))
+        })
+        .collect();
     AskList {
         machine: machine.to_string(),
         made_at: Utc::now(),
         asks,
         chat: Vec::new(),
         key_list: None,
+        settled,
     }
 }
 
@@ -1162,6 +1191,42 @@ mod tests {
         );
         let third = sync_once(&home, &base).await.unwrap();
         assert_eq!((third.asks, third.filed, third.already), (0, 0, 0));
+
+        // It stays gone (Josh, 15 Dec: "They should also not keep popping back up in app"): the
+        // list names it as settled, so a second machine that still offers it cannot bring it back;
+        // asking it again files nothing; and the phone's permission running out changes nothing.
+        let mine = ask_list("beastly", &home.routes);
+        assert_eq!(
+            (mine.asks.len(), mine.settled),
+            (0, vec!["demo/q1".to_string()])
+        );
+        let asked_again = questions::ask(
+            &route,
+            &home.identity,
+            "q1",
+            "license",
+            "Ship under MIT?",
+            &options,
+            None,
+        )
+        .unwrap();
+        assert!(!asked_again);
+        assert!(questions::pending(&route).is_empty());
+        let in_a_second = Some(Utc::now() + chrono::Duration::seconds(1));
+        delegation::grant(
+            &route.communications,
+            "demo",
+            &josh,
+            "phone-josh",
+            &improve,
+            in_a_second,
+        )
+        .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+        assert!(
+            questions::pending(&route).is_empty(),
+            "an answer outlives the phone's permission"
+        );
 
         // A blob sealed only to another machine is skipped quietly.
         let other = EncryptionIdentity::from_seed("grouchly", [6; 32]);

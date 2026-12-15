@@ -54,6 +54,8 @@ charon.notify = lambda text, *a, **k: notes_sent.append(text)
 CAP = {}
 REAL_CAPACITY = charon.capacity
 charon.capacity = lambda: CAP                     # no ferry binary: engine capacity is stubbed
+REAL_TITLE = charon.card_title
+charon.card_title = lambda ch, qid: "A card in plain words"   # only a card he can read is nagged about
 
 
 def request(tid, text, created="2026-12-04T13:00:00Z", files=()):
@@ -1283,5 +1285,107 @@ g["orders"][0]["releases"].append("ichabod-grouchly-swarm")
 assert charon.stuck_move(g, g["orders"][0], {}) == (None, "dead")
 charon.gone = real_gone
 STUCK_SKIP_GONE = charon.STUCK_SKIP.unlink()
+
+# Too big for one run: split into parts, never run again whole (15 Dec).
+ORD = charon.COMMS / ST / "tasks"
+
+
+def big(tid, note, text="Build the whole thing"):
+    (ORD / tid).mkdir(parents=True, exist_ok=True)
+    (ORD / tid / "order.json").write_text(json.dumps({"id": tid, "assigned_to": "ichabod-grouchly-swarm",
+        "issued_by": "claude-ai-josh", "created_at": "2026-12-15T04:00:00Z", "payload": {"task": text}}))
+    if note:
+        (ORD / tid / "interrupt.ichabod-grouchly-swarm.json").write_text(json.dumps({"action": "pause", "note": note}))
+
+
+big("b1", "too big for one run: Reached maximum budget ($2). What it got done is on branch x-b1")
+big("b2", "Held by Ash")
+calls.clear()
+out = charon.split_big()
+filed = [c for c in calls if c[:2] == ("channel", "order")]
+assert len(filed) == 1 and "b1-p1" in filed[0] and "--priority" in filed[0], (out, filed)
+assert any(c[:4] == ("channel", "interrupt", "--order", "b1") and "kill" in c for c in calls), calls
+assert charon.stuck_cause({"orders": [charon.facts(ST, "b2")]}, {})[0] == "held", "a hold is not handed to someone else"
+big("b1-p1", "", "Part 1\n" + charon.PART_MARK + "\nBuild the whole thing")
+(ORD / "b1-p1" / "result.w.001.json").write_text(json.dumps({"payload": {"output": "did a\nLEFT: do b"}}))
+(ORD / "b1" / "interrupt.charon.json").write_text('{"action": "kill"}')
+calls.clear()
+assert charon.split_big() == [] and not calls, "the next part waits for the review"
+(ORD / "b1-p1" / "review.r.001.json").write_text('{"accepted": true}')
+assert "part 2 filed" in charon.split_big()[0]
+(ORD / "b1-p1" / "result.w.001.json").write_text(json.dumps({"payload": {"output": "did a\nLEFT: nothing"}}))
+calls.clear()
+assert charon.split_big() == [] and charon.split_big() == [], "nothing left: done"
+assert [c[-1][:5] for c in calls] == ["Done:"], "the filer is told once"
+big("b1-p3", "too big for one run: Reached maximum budget ($2)")
+calls.clear()
+assert "Ash cuts it" in charon.split_big()[0] and charon.split_big() == [], "said once"
+
+# ---- cards: closed when over, shown only in plain words a second reader understood (15 Dec)
+def ask_card(ch, qid, text, kind="ask", tid=None, at="2026-12-15T01:00:00Z"):
+    d = charon.COMMS / ch / "questions"
+    d.mkdir(parents=True, exist_ok=True)
+    (d / f"{qid}.json").write_text(json.dumps({"id": qid, "kind": kind, "text": text, "asked_at": at,
+                                               "options": ["approve", "reject"], "order_id": tid, "asked_by": "w"}))
+
+
+def card_ferry(*args, ch=None):
+    calls.append(args)
+    if args[:3] == ("channel", "head", "card"):
+        d = charon.COMMS / ch / "cards"
+        d.mkdir(exist_ok=True)
+        qid = args[args.index("--id") + 1]
+        card = {"closed": args[args.index("--close") + 1]} if "--close" in args else \
+            {"plain": json.loads(Path(args[args.index("--plain-file") + 1]).read_text())}
+        (d / f"{qid}.json").write_text(json.dumps(card))
+    return True, "written"
+
+
+import shutil  # noqa: E402
+shutil.rmtree(charon.COMMS)
+charon.card_title = REAL_TITLE
+PC = "demo-ferryman"
+for tid, extra in (("o-1", {}), ("o-1-r", {}), ("o-2", {"review.x.001.json": '{"accepted": true}'}),
+                   ("o-3", {"interrupt.charon.json": '{"action": "pause", "note": "later"}'})):
+    d = charon.COMMS / PC / "tasks" / tid
+    d.mkdir(parents=True)
+    (d / "order.json").write_text(json.dumps({"id": tid, "payload": {"task": "ship it"}}))
+    for n, body in extra.items():
+        (d / n).write_text(body)
+ask_card(PC, "tap-o-1", "Ship o-1 at 9f3ab12c", tid="o-1")
+ask_card(PC, "tap-o-1-r", "Ship o-1 again", tid="o-1-r", at="2026-12-15T02:00:00Z")
+ask_card(PC, "tap-o-2", "Already done", tid="o-2")
+ask_card(PC, "hw-o-3", "On hold", tid="o-3")
+ask_card(PC, "engine-hold-build-2026-w51", "no engine", kind="engine-policy")
+ask_card("convergent-ferryman", "ask-9", "client words")
+charon.ferry = card_ferry
+good = {"key": f"{PC}/tap-o-1", "title": "Demo: send the new version to players?", "what": "It adds a camera zoom.",
+        "yes": "Every phone updates itself.", "no": "Nothing changes.", "advice": "Approve. It passed every test."}
+replies, asked = [], []
+
+
+def fake_claude(system, prompt, model, budget):
+    asked.append((model, prompt))
+    return 0.01, replies.pop(0), ""
+
+
+charon.ask_claude = fake_claude
+notes_sent.clear()
+calls.clear()
+replies[:] = [[{**good, "what": "Crane merges 9f3ab12c."}]]
+charon.cards()
+state = lambda q, ch=PC: charon.card_state(charon.COMMS / ch / "questions", q)  # noqa: E731
+assert [state(q) for q in ("tap-o-1-r", "tap-o-2", "engine-hold-build-2026-w51")] == ["closed"] * 3
+assert state("tap-o-1") == "" and state("hw-o-3") == "", "jargon is not shown; a held order is not asked about"
+assert state("ask-9", "convergent-ferryman") == "plain" and "client words" not in asked[0][1], "no model reads client cards"
+replies[:] = [[good], [{"key": good["key"], "ok": False, "why": "what is a camera zoom for"}]]
+charon.cards()
+assert state("tap-o-1") == "" and "Crane" in asked[1][1], "the second reader said no; the writer was told why last time"
+replies[:] = [[good], [{"key": good["key"], "ok": True, "why": ""}]]
+charon.cards()
+assert charon.card_title(PC, "tap-o-1") == good["title"] and charon.card_title(PC, "hw-o-3") == ""
+assert state("tap-o-1") == "plain" and good["title"] in notes_sent[-1], notes_sent
+calls.clear()
+assert charon.cards() == [] and not calls, "nothing left to do, and nothing comes back"
 
 print("charon_test: ok")

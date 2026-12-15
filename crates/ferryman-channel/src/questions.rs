@@ -298,7 +298,16 @@ pub(crate) fn question_holds(route: &ProjectRoute, question: &Question) -> bool 
         ) == SignatureCheck::Valid
 }
 
-fn answer_holds(route: &ProjectRoute, question: &Question, answer: &Answer) -> bool {
+/// Whether `answer` is the master's, with a delegate's permission judged at `at`. A new answer is
+/// judged now; one already on file, when it was given: judged now, every card Josh ever answered
+/// on his phone would have come back the day that phone's 30-day permission ran out (7 Jan 2027).
+/// A revocation still ends it at any time.
+fn answer_holds(
+    route: &ProjectRoute,
+    question: &Question,
+    answer: &Answer,
+    at: DateTime<Utc>,
+) -> bool {
     let Ok(Some(master)) = crate::master::read_master(route) else {
         return false;
     };
@@ -315,7 +324,7 @@ fn answer_holds(route: &ProjectRoute, question: &Question, answer: &Answer) -> b
             &answer.by,
             &answer.signed_by,
             delegation::IMPROVE,
-            Utc::now(),
+            at,
         )
         .allowed()
             || may_answer_ask(route, question, &answer.by, &answer.signed_by))
@@ -443,7 +452,7 @@ pub fn read(route: &ProjectRoute, id: &str) -> Option<Question> {
 pub fn answer_to(route: &ProjectRoute, question: &Question) -> Option<Answer> {
     let answer: Answer =
         serde_json::from_slice(&fs::read(answer_path(route, &question.id)).ok()?).ok()?;
-    answer_holds(route, question, &answer).then_some(answer)
+    answer_holds(route, question, &answer, answer.answered_at.min(Utc::now())).then_some(answer)
 }
 
 /// Every question that verifies, oldest first, each with its answer if it has one.
@@ -478,12 +487,13 @@ pub fn list_with_prefix(route: &ProjectRoute, prefix: &str) -> Vec<(Question, Op
     out
 }
 
-/// Questions still waiting for the master.
+/// Questions still waiting for the master: not answered, and not closed by the lead
+/// ([`crate::cards::close`]).
 #[must_use]
 pub fn pending(route: &ProjectRoute) -> Vec<Question> {
     list(route)
         .into_iter()
-        .filter(|(_, answer)| answer.is_none())
+        .filter(|(question, answer)| answer.is_none() && !crate::cards::is_closed(route, question))
         .map(|(question, _)| question)
         .collect()
 }
@@ -585,7 +595,7 @@ pub fn accept_signed(route: &ProjectRoute, answer: &Answer) -> Result<Accepted> 
     if let Some(why) = held_back(route, &question, &answer.answer) {
         return Ok(Accepted::Refused(why));
     }
-    if !answer_holds(route, &question, answer) {
+    if !answer_holds(route, &question, answer, Utc::now()) {
         return Ok(Accepted::Refused(format!(
             "the answer to {} from {} does not hold (key, delegation, or the ask changed)",
             answer.question_id, answer.signed_by

@@ -17,7 +17,11 @@ object Relay {
     const val BASE = "https://relay.ferryman.im"
 
     /** One ask from a home machine's sealed list. */
-    data class Ask(val project: String, val id: String, val kind: String, val text: String, val options: List<String>, val askedAt: String)
+    data class Ask(
+        val project: String, val id: String, val kind: String, val text: String, val options: List<String>, val askedAt: String,
+        /** Ferryman's plain words for it: the title, and the lines under it. Empty when there are none. */
+        val title: String = "", val body: String = "",
+    )
 
     private fun request(method: String, path: String, body: ByteArray = ByteArray(0), signed: Boolean = true): Pair<Int, ByteArray> {
         // Each signed request is taken once: a nonce keeps two identical ones apart.
@@ -49,50 +53,74 @@ object Relay {
         return JSONArray(String(body))
     }
 
-    /** The asks in one decrypted AskList (`chat` is read by [Chat.parseLines]; absent is fine). */
-    fun parseAsks(list: JSONObject): List<Ask> {
-        val arr = list.getJSONArray("asks")
-        return (0 until arr.length()).map { i ->
-            val o = arr.getJSONObject(i)
-            val opts = o.getJSONArray("options")
-            Ask(o.getString("project"), o.getString("id"), o.optString("kind"), o.getString("text"),
-                (0 until opts.length()).map { opts.getString(it) }, o.optString("asked_at"))
-        }
-    }
-
     /** Every home machine's list, opened once per change (a list is fetched again only when its time moved). */
-    private class Got(val at: Long, val made: String, val asks: List<Ask>, val chat: List<ChatLine>)
-    private val cache = mutableMapOf<String, Got>()
+    private val cache = mutableMapOf<String, Pair<Long, JSONObject>>()
 
-    /** Every open ask (the newest list wins for an ask) and the conversation, from every home machine's list. */
-    fun fetch(xPrivate: ByteArray): Pair<List<Ask>, List<ChatLine>> {
+    /**
+     * Every open ask and the conversation, from every home machine's list.
+     * [answered]: what this phone answered, and when (ms).
+     */
+    fun fetch(xPrivate: ByteArray, answered: Map<String, Long>): Pair<List<Ask>, List<ChatLine>> {
         val slots = slots()
-        val got = mutableListOf<Got>()
+        val lists = mutableListOf<JSONObject>()
         val names = mutableSetOf<String>()
         for (n in 0 until slots.length()) {
             val slot = slots.getJSONObject(n)
             val name = slot.getString("name")
             names += name
             val at = slot.optLong("at")
-            val hit = cache[name]?.takeIf { it.at == at && at != 0L }
-            if (hit != null) { got += hit; continue }
+            val hit = cache[name]?.takeIf { it.first == at && at != 0L }
+            if (hit != null) { lists += hit.second; continue }
             val (code, blob) = request("GET", "/v1/asks/$name")
             if (code != 200) continue
             val list = try { JSONObject(String(Seal.open(JSONObject(String(blob)), xPrivate))) } catch (e: Exception) { continue }
-            val g = try { Got(at, list.optString("made_at"), parseAsks(list), Chat.parseLines(list)) } catch (e: Exception) { continue }
-            cache[name] = g
-            got += g
+            cache[name] = at to list
+            lists += list
         }
         cache.keys.retainAll(names)
-        val newest = mutableMapOf<String, Pair<String, Ask>>()
-        for (g in got) for (ask in g.asks) {
-            val key = "${ask.project}/${ask.id}"
-            if ((newest[key]?.first ?: "") <= g.made) newest[key] = g.made to ask
-        }
-        return newest.values.map { it.second }.sortedBy { it.askedAt } to Chat.show(got.map { it.chat }, emptyList())
+        return join(lists, answered) to Chat.show(lists.map(Chat::parseLines), emptyList())
     }
 
-    fun asks(xPrivate: ByteArray): List<Ask> = fetch(xPrivate).first
+    fun asks(xPrivate: ByteArray, answered: Map<String, Long>): List<Ask> = fetch(xPrivate, answered).first
+
+    /**
+     * The lists as one. The newest list wins for an ask; one machine saying an ask is settled is
+     * enough to drop it (they sync a moment apart); and an ask this phone answered stays away
+     * until a list made well after that answer still has it, which means it did not count.
+     */
+    fun join(lists: List<JSONObject>, answered: Map<String, Long>): List<Ask> {
+        val newest = mutableMapOf<String, Pair<String, Ask>>()
+        val settled = mutableSetOf<String>()
+        for (list in lists) {
+            list.optJSONArray("settled")?.let { a -> for (i in 0 until a.length()) settled += a.getString(i) }
+            val made = list.optString("made_at")
+            val arr = list.getJSONArray("asks")
+            for (i in 0 until arr.length()) {
+                val o = arr.getJSONObject(i)
+                val opts = o.getJSONArray("options")
+                val plain = o.optJSONObject("plain")
+                val ask = Ask(o.getString("project"), o.getString("id"), o.optString("kind"), o.getString("text"),
+                    (0 until opts.length()).map { opts.getString(it) }, o.optString("asked_at"),
+                    plain?.optString("title").orEmpty(), plain?.let(::body).orEmpty())
+                val key = "${ask.project}/${ask.id}"
+                if ((newest[key]?.first ?: "") <= made) newest[key] = made to ask
+            }
+        }
+        return newest.filter { (key, found) ->
+            val at = answered[key]
+            key !in settled && (at == null || madeAt(found.first) > at + TAKES)
+        }.values.map { it.second }.sortedBy { it.askedAt }
+    }
+
+    private fun madeAt(made: String): Long = try { java.time.OffsetDateTime.parse(made).toInstant().toEpochMilli() } catch (e: Exception) { 0L }
+
+    /** The lines under the title, as the dashboard writes them. */
+    private fun body(plain: JSONObject): String = listOf(
+        "" to "what", "If you approve: " to "yes", "If you decline: " to "no", "Ferryman suggests: " to "advice",
+    ).mapNotNull { (label, field) -> plain.optString(field).trim().takeIf { it.isNotEmpty() }?.let { label + it } }.joinToString("\n")
+
+    /** How long an answer may take to reach a home machine and leave its next list. */
+    private const val TAKES = 10 * 60 * 1000L
 
     /**
      * An answer to an ask, ready for [post]: signed with the answer key (needs a fingerprint
