@@ -177,11 +177,37 @@ pub fn home(root: &ferryman_channel::ferry::Root) -> Result<Home> {
 /// How long a settled ask is named in the list, counted from when it was asked.
 const SETTLED_DAYS: i64 = 45;
 
+/// The phone's approval key (`phone-<master>`, ADR 0039).
+const PHONE: &str = "phone-josh";
+
+/// Whether an answer signed on the phone can take effect in this project at all. Where it
+/// cannot (the fleet's own setup cards), the card stays on the dashboard: shown on the phone,
+/// every tap would be refused and the card would come back (14 Dec 2026, five times).
+fn phone_may_answer(route: &ProjectRoute) -> bool {
+    use ferryman_channel::{delegation, master};
+    master::read_master(route).ok().flatten().is_some_and(|m| {
+        [delegation::IMPROVE, delegation::ANSWERS]
+            .iter()
+            .any(|scope| {
+                delegation::authority(
+                    &route.communications,
+                    &route.project_id,
+                    &m.master,
+                    PHONE,
+                    scope,
+                    Utc::now(),
+                )
+                .allowed()
+            })
+    })
+}
+
 /// The open asks of every project: the dashboard's list, without the digest.
 #[must_use]
 pub fn ask_list(machine: &str, routes: &[ProjectRoute]) -> AskList {
     let mut asks: Vec<Ask> = routes
         .iter()
+        .filter(|route| phone_may_answer(route))
         .flat_map(|route| {
             ferryman_channel::cards::for_master(route)
                 .into_iter()
@@ -1253,6 +1279,10 @@ mod tests {
         )
         .unwrap();
         let q2 = questions::read(&route, "q2").unwrap();
+        assert!(
+            ask_list("beastly", &home.routes).asks.is_empty(),
+            "a card the phone may not answer stays off the phone"
+        );
         let thief = p256::ecdsa::SigningKey::from_slice(&[9; 32]).unwrap();
         let mut forged = questions::Answer {
             question_id: "q2".into(),
