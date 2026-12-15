@@ -1556,6 +1556,7 @@ STUCK_SKIP = HOME / "stuck-skip.json"  # ["regex", ...]: requests a thread or Jo
 NO_ACCESS = re.compile(r"permission denied|publickey|no access|not seated|cannot reach|could not reach|"
                        r"no ssh|host key|unauthori[sz]ed|forbidden|no deploy user", re.I)
 DONE_MARKS = ("kill", "cancel", "retire", "superseded")
+RESTART_RELEASE = re.compile(r"orphaned|died|stale|startup|restart", re.I)
 
 
 def _root(tid):
@@ -1606,7 +1607,10 @@ def facts(ch, tid):
         "created": _iso(o.get("created_at")) or now(), "text": text, "title": _title(text),
         "open": not (accepted or killed or any(n.startswith(DONE_MARKS) for n in names)),
         "last": dt.datetime.fromtimestamp(max((tp / n).stat().st_mtime for n in names), dt.timezone.utc),
-        "releases": [read(n).get("released") or n.split(".")[1] for n in names if n.startswith("release.")],
+        # A worker restart releases what it held ("orphaned at startup", "worker died mid-run", "released as
+        # stale"): that is not the agent letting the request go (15 Dec: 13 "dead ends" were all restarts).
+        "releases": [read(n).get("released") or n.split(".")[1] for n in names if n.startswith("release.")
+                     and not RESTART_RELEASE.search(read(n).get("reason") or "")],
         "refusers": [results[-1].split(".")[1]] if refused else [],
         "sendbacks": sum(1 for n in reviews if not read(n).get("accepted")),
         "hold": holds[-1] if holds else "", "held": held(names), "said": said,
@@ -1693,6 +1697,9 @@ def stuck_cause(g, cap):
     bouncers = {a for f in g["orders"] for a in f["releases"] + f["refusers"]}
     if bouncers:
         return ("bounced", f"{', '.join(sorted(bouncers))} let it go", "")
+    backs = sum(f["sendbacks"] for f in g["orders"])
+    if backs >= 2:
+        return ("bounced", f"handed in and sent back {backs} times", "")
     return ("idle", "nobody is working it", "")
 
 

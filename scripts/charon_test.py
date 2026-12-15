@@ -1221,6 +1221,9 @@ assert "d1" in groups and "e1" in groups and "w1" not in groups, sorted(groups)
 assert not charon.stuck_signals(groups["e1"]), "a finished request is not stuck"
 assert charon.stuck_canonical(groups["a1"])["id"] == "a1-r", "the held, routed copy is kept"
 CAP.clear(); CAP["ichabod-beastly-swarm"] = (False, "Mon 00:00 UTC")   # its engines are out: move it
+st_order("rs1-r", "ask: a request a restart dropped", by="charon", to="ichabod-grouchly-swarm", hours=3,
+         files={"release.ichabod-grouchly-swarm.json": {"released": "ichabod-grouchly-swarm", "reason": "orphaned at startup"}})
+assert charon.facts(ST, "rs1-r")["releases"] == [], "a restart is not letting it go"
 real_gone = charon.gone
 charon.gone = lambda alias: False
 calls.clear(); notes_sent.clear()
