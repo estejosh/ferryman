@@ -391,7 +391,7 @@ fun BoardScreen(m: BoardModel, back: () -> Unit, openWithFinger: () -> Unit, hin
                     }
                 }
             }
-            m.away?.let { Away(it, m, openWithFinger) }
+            if (m.away != null) Away(m, openWithFinger)
             when {
                 board == null -> Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
                     if (m.away == null) CircularProgressIndicator()
@@ -544,7 +544,7 @@ private fun Filter(
 
 /** The computer is away: whose copy this is, and what happens to moves made now. */
 @Composable
-private fun Away(text: String, m: BoardModel, openWithFinger: () -> Unit) {
+private fun Away(m: BoardModel, openWithFinger: () -> Unit) {
     Row(
         Modifier.fillMaxWidth().background(Color(0xFF2A2410)).padding(start = 16.dp, end = 8.dp, top = 6.dp, bottom = 6.dp),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -553,7 +553,7 @@ private fun Away(text: String, m: BoardModel, openWithFinger: () -> Unit) {
         val at = Date(m.heard)
         val time = if (System.currentTimeMillis() - m.heard < 12 * 3_600_000L) DateFormat.getTimeInstance(DateFormat.SHORT) else DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT)
         val copy = if (m.board != null && m.heard > 0) " Board from ${time.format(at)}." else ""
-        Text((if (m.needsFinger) "Your home computer is back." else text) + copy, color = Color(0xFFFDE68A), fontSize = 14.sp, lineHeight = 19.sp)
+        Text((if (m.needsFinger) "Your home computer is back." else "Can't reach your home computer.") + copy, color = Color(0xFFFDE68A), fontSize = 14.sp, lineHeight = 19.sp)
         if (m.board != null) Text(
             when (m.waiting) {
                 0 -> "Moves you make now are sent when it's back."
