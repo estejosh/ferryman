@@ -1003,8 +1003,16 @@ fn fault_of(config: &AgentConfig, run: &AgentRun) -> Option<(FaultKind, String)>
     let usage = run.usage.or_else(|| engine_usage(&run.stdout));
     let no_tokens = usage.is_none_or(|usage| usage.completion_tokens == 0);
     if run.ok {
+        let answer = engine_answer(&run.stdout);
+        // 14 Dec: a deploy was handed in as "I don't see a specific task". Not a result.
+        if saw_no_task(&answer) {
+            return Some((
+                FaultKind::NoAnswer,
+                "it answered that it was given no task, though the order has one".to_string(),
+            ));
+        }
         // Success with nothing in it, from an engine that says it spent no tokens.
-        let empty = engine_answer(&run.stdout).trim().is_empty();
+        let empty = answer.trim().is_empty();
         return (empty && usage.is_some_and(|usage| usage.completion_tokens == 0)).then(|| {
             (
                 FaultKind::NoAnswer,
@@ -1047,6 +1055,21 @@ fn fault_of(config: &AgentConfig, run: &AgentRun) -> Option<(FaultKind, String)>
         return Some((FaultKind::Errored, detail));
     }
     None
+}
+
+/// Whether an answer is only an engine saying it was given nothing to do. Short ones only:
+/// a real result may quote these words.
+fn saw_no_task(answer: &str) -> bool {
+    const SAID: [&str; 6] = [
+        "don't see a specific task",
+        "don't see a task",
+        "don't see any task",
+        "no task was provided",
+        "no specific task or question",
+        "what would you like me to work on",
+    ];
+    let said = answer.trim().to_ascii_lowercase().replace('\u{2019}', "'");
+    said.chars().count() < 400 && SAID.iter().any(|words| said.contains(words))
 }
 
 /// Whether the last few lines a CLI printed say it timed out.
@@ -1672,6 +1695,13 @@ async fn run_agent(
     credentials: &[(String, String)],
     heartbeat: Option<TaskHeartbeat>,
 ) -> Result<AgentRun> {
+    // An engine with nothing to do answers anyway, and that answer used to be handed in.
+    if prompt.trim().is_empty() {
+        bail!(
+            "refusing to start '{}' with an empty prompt",
+            config.command
+        );
+    }
     let (binary, args) = run_command(config, workspace, prompt, credentials);
     // `{prompt_file}`: the prompt in a file, for engines whose prompt outgrows a command
     // line (Windows stops at 32,767 characters: on 5 Dec every beastly order failed to
@@ -5683,6 +5713,10 @@ async fn do_work(
         .and_then(Value::as_str)
         .map(str::to_string)
         .unwrap_or_else(|| task.order.payload.to_string());
+    // The notices around it are never empty, so the order's own words are what is checked.
+    if task_text.trim().is_empty() {
+        bail!("order {id} has no task text, so no engine was started");
+    }
     // And the roster of the other agents, so it knows who else is available, what
     // they are practiced at, and can say so when one of them is a better fit.
     let roster_text = peer_roster_block(route, &config.agent, &task_text);
@@ -11426,6 +11460,15 @@ engine.coder.model = "big-coder"
         );
         // A run that finished with an answer is no fault.
         assert!(fault_of(&config, &run(true, "done", "")).is_none());
+        // 14 Dec: the whole of what a deploy order's engine answered.
+        let lost = "I don't see a specific task or question in your message \u{2014} just project \
+                    context and memory. What would you like me to work on?";
+        assert_eq!(
+            fault_of(&config, &run(true, lost, "")).map(|(kind, _)| kind),
+            Some(FaultKind::NoAnswer)
+        );
+        let report = format!("Fixed the prompt bug. {} {lost}", "Details. ".repeat(60));
+        assert!(fault_of(&config, &run(true, &report, "")).is_none());
         // Spent tokens, then mentioned a timeout of its own in passing: not a hung model.
         let spent = AgentRun {
             usage: Some(ferryman_channel::trajectory::TokenUsage {
