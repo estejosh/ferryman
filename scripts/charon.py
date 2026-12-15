@@ -2826,6 +2826,35 @@ def talk_stop(ch, sender, text):
     return shut, kept
 
 
+CARD_ID = re.compile(r"(?<![\w-])(?:ask|hw|tap|left)-[\w-]*\w")
+KEEP_CARD = re.compile(r"\b(leave|keep|still (open|a real)|do not close|don'?t close)\b", re.I)
+
+
+def talk_cards(sender, text):
+    """Take off Josh's list the cards a message says are over: the sender's own, or a hardware question for an
+    order that was stopped. Nothing is answered in his name. (closed, not closed)"""
+    if not any(STOP.search(s) and not NOT_STOP.search(s) and re.search(r"\bcards?\b", s, re.I) for s in SENTENCE.split(text)):
+        return [], []
+    shut, kept = [], []
+    for qid in dict.fromkeys(q for s in SENTENCE.split(text) if not KEEP_CARD.search(s) for q in CARD_ID.findall(s)):
+        f = next(iter(COMMS.glob(f"*/questions/{qid}.json")), None)
+        if not f:
+            continue
+        ch = f.parent.parent.name
+        try:
+            mine = json.loads(f.read_text(encoding="utf-8-sig")).get("asked_by") == sender
+            card = COMMS / ch / "cards" / f"{qid}.json"
+            if card.exists() and json.loads(card.read_text(encoding="utf-8-sig")).get("closed"):
+                shut.append(qid)                      # already off it
+                continue
+        except Exception:
+            continue
+        stopped = qid.startswith("hw-") and (COMMS / ch / "tasks" / qid[3:] / "interrupt.charon.json").exists()
+        ok = (mine or stopped) and put_card(ch, qid, close=f"{sender} says this is done or no longer needed.")[0]
+        (shut if ok else kept).append(qid)
+    return shut, kept
+
+
 def talk_status(ch, sender, text):
     """Where the orders a chaser names really are, in one line each."""
     out = []
@@ -2841,6 +2870,11 @@ def talk_status(ch, sender, text):
                                "being worked on now" if held(os.listdir(COMMS / c / "tasks" / i)) else
                                f"not started, {why}" if why else f"waiting in {alias or 'the open'} line"))
     return out
+
+
+# Charon's own notices. Many chats share one seat, so a notice to one of them looked like the reply to another's
+# message, which then was never read (15 Dec: the Birderlands verdicts of 04:32).
+BULLETIN = re.compile(r"Stuck check,|need you to act, not Josh|requests that were stuck|NOT STARTED:|Josh cannot see|not been claimed after", re.I)
 
 
 def talk_requests():
@@ -2873,11 +2907,13 @@ def talk_requests():
             if sender not in PERSON_CHATS or to in PERSON_CHATS or "answer" in ref:
                 continue
             at = dt.datetime.fromisoformat(m["created_at"][:26].rstrip("Z") + "+00:00").timestamp()
-            if t - at < TALK_MIN * 60:
+            # What is sent to Charon is read now; another agent gets TALK_MIN to answer first.
+            if t - at < (0 if to == "charon" else TALK_MIN * 60):
                 continue
             # A reply is plain text back to the asker after it; an automatic answer is not one.
             if any(r.get("sender") == to and r.get("recipient") == sender and "answer" not in (r.get("payload_reference") or "")
-                   and r.get("created_at", "") > m["created_at"] for r in msgs):
+                   and r.get("created_at", "") > m["created_at"]
+                   and not BULLETIN.search(str((r.get("payload") or {}).get("text") or "")) for r in msgs):
                 continue
             tid = f"talk-{m['id'][:8]}"
             if (COMMS / ch / "tasks" / tid).exists():
@@ -2887,6 +2923,11 @@ def talk_requests():
             if f"{ch}/{tid}" in handled:
                 continue
             kind, said = talk_kind(text, sender), ""
+            shut, kept = talk_cards(sender, text)
+            if shut or kept:
+                said = (f"Taken off Josh's list: {', '.join(shut)}. " if shut else "") + (
+                    f"Left on it, not yours to close: {', '.join(kept)}. " if kept else "")
+                kind = "note"                        # the rest of such a message is why
             if kind == "stop":
                 shut, kept = talk_stop(ch, sender, text)
                 said = (f"Closed: {', '.join(shut)}. " if shut else "Nothing left open to close. ") + (

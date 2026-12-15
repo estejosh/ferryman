@@ -1564,6 +1564,25 @@ BL_OLD = "vps: deploy Birderlands server (88c036e)"
 assert charon.own_server_work("birderlands-ferryman", BL_OLD) and not charon.own_server_work(FR, "host the API on ferryvps")
 assert charon.stuck_move({"orders": [{"releases": [], "refusers": [], "to": "ichabod-grouchly-swarm"}]},
                          {"to": "ichabod-grouchly-swarm", "ch": "birderlands-ferryman", "text": BL_OLD, "id": "v"}, {}) == (None, "wait")
+# A message to Charon is read at once, its own notices are no reply, and it closes a chat's own finished cards.
+Q = charon.COMMS / CH / "questions"
+Q.mkdir(parents=True, exist_ok=True)
+MD = charon.COMMS / CH / "messages" / "ferryman"
+MD.mkdir(parents=True, exist_ok=True)
+for q, by in (("ask-claude-ai-josh-77", "claude-ai-josh"), ("ask-other-78", "ichabod-grouchly-swarm"), ("hw-st-79", "ichabod-grouchly-swarm")):
+    (Q / f"{q}.json").write_text(json.dumps({"id": q, "asked_by": by, "text": "x"}))
+filed(CH, "st-79", "x")
+(charon.COMMS / CH / "tasks" / "st-79" / "interrupt.charon.json").write_text("{}")
+soon, after = charon.now() - charon.dt.timedelta(minutes=2), charon.now() - charon.dt.timedelta(minutes=1)
+stamp = lambda d: d.isoformat().replace("+00:00", "Z")
+msg("eeeeeeee-1", "claude-ai-josh", "charon", stamp(soon), text="[ash] Two finished cards to close:\n1. ask-claude-ai-josh-77. "
+    "Reason: published.\n2. hw-st-79. Reason: it was stopped.\nPlease leave ask-other-78 open.")
+msg("eeeeeeee-2", "charon", "claude-ai-josh", stamp(after), text="[ferryman] Stuck check, 15 Dec: closed 2 request(s)")
+calls.clear()
+out = [x for x in charon.talk_requests() if "eeeeeeee" in x]
+shut = [c[c.index("--id") + 1] for c in calls if "--close" in c]
+assert shut == ["ask-claude-ai-josh-77", "hw-st-79"] and len(out) == 1 and "no order made" in out[0], (shut, out)
+assert charon.talk_cards("claude-ai-josh", "Please close card ask-other-78.") == ([], ["ask-other-78"]), "only its own"
 # An order already waiting with the wrong machine moves once; one that is held or paused stays.
 charon.gone = lambda alias: False
 for tid, extra in (("mp1-r", ()), ("mp2-r", ("claim.ichabod-grouchly-swarm.json",)), ("mp3-r", ("interrupt.charon.json",))):
