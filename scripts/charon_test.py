@@ -52,6 +52,7 @@ charon.ferry = fake_ferry
 notes_sent = []
 charon.notify = lambda text, *a, **k: notes_sent.append(text)
 CAP = {}
+REAL_CAPACITY = charon.capacity
 charon.capacity = lambda: CAP                     # no ferry binary: engine capacity is stubbed
 
 
@@ -253,6 +254,8 @@ ask("a3", "Where is the thing?", at=charon.now().isoformat())
 ask("a4", "Change the engine policy", kind="policy-change")
 ask("a5", "Which bucket for the art backup?")
 REFUSE.add("a5")
+ask("a6", "Ferryman could not settle this on its own. Approve: Ichabod carries it out.")
+o6 = json.loads((QD / "a6.json").read_text()); o6["asked_by"] = "charon"; (QD / "a6.json").write_text(json.dumps(o6))
 notes_sent.clear()
 out = charon.decide_asks()
 assert decided == [("shelf-stable-ferryman", "a1")], decided
@@ -272,7 +275,7 @@ assert seen[-1][1:] == ["channel", "head", "--agent", "charon", "decide", "--id"
 
 # Shared access (Josh, 11 Dec): decided from the policy with no model, logged, granted by Ichabod.
 pol = {"never": ["*PASS", "*SIGNING*"], "shared": ["GEMINI_API_KEY"], "owned": {"hone": ["AGENTMAIL_HONEHELP"]},
-       "ferryvps": {"hone": "ferryvps-hone"}}
+       "ferryvps": {"hone": "ferryvps-hone"}, "storage": {"shelfstable": "ichabod:shelf-stable-games/"}}
 dec = lambda k, w, p: charon.access_decide(k, w, p, pol)[0]
 assert dec("secret", "GEMINI_API_KEY", "quantly") == "grant"
 assert dec("secret", "AGENTMAIL_HONEHELP", "hone") == "grant"
@@ -304,6 +307,21 @@ log = [json.loads(l) for l in charon.ACCESS_LOG.read_text().splitlines()]
 assert {r["order"]: r["verdict"] for r in log} == {"x1": "grant", "x2": "tap", "x3": "refuse", "x4": "refuse"}
 assert any("AGENTMAIL_HONEHELP" in r["request"] for r in log) and all("value" not in r for r in log)
 assert charon.access_pass() == [], "each request is decided once"
+
+# Josh, 14 Dec: "Mint needs access to the mega object storage". Asked in plain words, it is an access
+# request: the asker gets its own place in S4 and the tool, not one job done once.
+assert dec("storage", "shelfstable", "shelfstable") == "grant" and dec("storage", "hone", "shelfstable") == "refuse"
+assert charon.storage_scope("shelfstable", pol) == ("ichabod", "shelf-stable-games/")
+assert charon.storage_scope("hone", pol) == ("ichabod", "hone/")
+areq("x5", "ask: Where is the MEGA S4 access key for backups from Beastly?", by="claude-ai-josh")
+areq("x6", "ask: fix the S3 bucket key parsing in the uploader")
+assert not any(i[2] in ("x5", "x6") and i[0] == "access" for i in charon.waiting()), "never to the model"
+assert any(i[2] == "x6" and i[0] == "ask" for i in charon.waiting()), "ordinary work about keys stays work"
+calls.clear()
+out = charon.access_pass()
+assert any(l.startswith("x5: access grant") for l in out) and not any(l.startswith("x6") for l in out), out
+grant = next(c for c in calls if c[:2] == ("channel", "order") and c[c.index("--id") + 1] == "x5-r")
+assert "ichabod-beastly-swarm" in grant
 
 # Josh, 11 Dec: SAM's work runs on SAM's own AI, never on Josh's engines.
 request("s1", "ask: [sam] redeploy the dashboard assistant")
@@ -397,6 +415,8 @@ out = charon.talk_requests()
 made = [c[c.index("--id") + 1] for c in calls if c[:2] == ("channel", "order")]
 assert made == ["talk-aaaaaaaa"], (made, out)
 assert ("--to", "charon") == tuple(calls[0][calls[0].index("--to"):calls[0].index("--to") + 2])
+# Chats sharing one seat are told apart by their [name]; a reply carries it back (Josh, 14 Dec).
+assert charon.caller_tag("ask: [Mint] where is the S4 key?") == "[mint] " and charon.caller_tag("ask: no tag") == ""
 calls.clear(); charon.talk_requests()
 assert not [c for c in calls if c[:2] == ("channel", "order")], "once per message"
 
@@ -670,6 +690,16 @@ assert "j11: code sent back" in out[0] and not any(c[:3] == ("channel", "head", 
 # Josh's yes on the card accepts it (merging stays his); anything else sends it back.
 assert "Josh approved; accepted" in charon.left_carry(CC, "j5", "approve")
 assert "sent back" in charon.left_carry(CC, "j6", "reject")
+# 14 Dec: a refusal, or a hand-in that changed nothing, is never accepted as done on an approve: it goes on
+# to an agent (Crane refused the Beads order and Charon told Fructly "Done").
+handin("j12", order="ask: build a ready view in Ferryman")
+(charon.COMMS / CC / "tasks" / "j12" / "result.crane.001.json").write_text(json.dumps({"payload": {
+    "evidence": {"git": True, "head_before": "a", "head_after": "a", "status": "not-applicable"},
+    "output": "Refused: this order is work on Ferryman itself, not this project."}}))
+calls.clear()
+out = charon.left_carry(CC, "j12", "approve")
+assert "routed to" in out and not any("Josh approved it" in c for c in calls), out
+assert charon.no_work(CC, "j12") and not charon.no_work(CC, "j5")
 # A rules change looks again, once, at what the old rules gave Josh.
 assert charon.josh_mark(CC, "j5") == f"josh:1:{charon.CODE_RULES}" and charon.josh_mark(CC, "j5") != "josh:1"
 
@@ -1120,5 +1150,138 @@ assert charon.hand_over_idle(T1) == [] and not tasks_out, "handed over once"
 assert not (charon.COMMS / L1 / "tasks" / "gone1" / "interrupt.charon.json").exists(), "the original is left as it is"
 charon.ferry = fake_ferry
 htmp.cleanup()
+
+
+# 13 Dec: never queue work behind a worker that is not running (104 orders waited on Beastly's worker,
+# unseen for 35 hours). An agent unseen for GONE_AFTER_H loses the order to the other, when that one is live.
+gtmp = tempfile.TemporaryDirectory()
+charon.COMMS = Path(gtmp.name) / "comms"
+(charon.COMMS / "ferryman-ferryman" / "presence").mkdir(parents=True)
+def seen_as(ident, hours):
+    (charon.COMMS / "ferryman-ferryman" / "presence" / f"{ident}.json").write_text(json.dumps(
+        {"agent": ident, "paused": False, "seen_at": (charon.now() - charon.dt.timedelta(hours=hours)).isoformat()}))
+seen_as("ichabod-beastly-swarm", 35); seen_as("ichabod-grouchly-swarm", 0.1)
+assert charon.gone("Ichabod") and not charon.gone("Crane")
+GT = charon.COMMS / CH / "tasks"
+def greq(tid):
+    (GT / tid).mkdir(parents=True)
+    (GT / tid / "order.json").write_text(json.dumps({"id": tid, "created_at": "2026-12-13T13:00:00Z", "payload": {"task": "ask: [hone] build the board summary"}}))
+    return tid
+saved_tasks, TASKS = TASKS, GT
+calls.clear()
+out = charon.route(CH, greq("g1"), "Ichabod", "ask: [hone] build the board summary", "Windows build")
+order = next(c for c in calls if c[:2] == ("channel", "order"))
+assert order[order.index("--to") + 1] == "ichabod-grouchly-swarm" and "routed to Crane" in out, (order, out)
+seen_as("ichabod-beastly-swarm", 0.1)
+calls.clear()
+out = charon.route(CH, greq("g2"), "Ichabod", "ask: [hone] build the board summary", "Windows build")
+order = next(c for c in calls if c[:2] == ("channel", "order"))
+assert order[order.index("--to") + 1] == "ichabod-beastly-swarm", "both live: the choice stands"
+seen_as("ichabod-beastly-swarm", 35); seen_as("ichabod-grouchly-swarm", 35)
+calls.clear()
+out = charon.route(CH, greq("g3"), "Ichabod", "ask: [hone] build the board summary", "Windows build")
+order = next(c for c in calls if c[:2] == ("channel", "order"))
+assert order[order.index("--to") + 1] == "ichabod-beastly-swarm", "both gone: nothing better to do"
+TASKS = saved_tasks
+gtmp.cleanup()
+
+# Stuck requests (Josh, 15 Dec: "Why do I keep having to relay?"): copies merged, the kept one moved off an
+# agent that let it go, a missing access filed, Josh told once a day only what only he can unblock.
+ST = "stucktest-ferryman"
+STT = charon.COMMS / ST / "tasks"
+NOW = charon.now()
+def st_order(tid, text, by="claude-ai-josh", to=None, hours=1, files=None, idle_h=None):
+    (STT / tid).mkdir(parents=True, exist_ok=True)
+    (STT / tid / "order.json").write_text(json.dumps({"id": tid, "issued_by": by, "assigned_to": to,
+        "created_at": (NOW - charon.dt.timedelta(hours=hours)).isoformat(), "payload": {"task": text}}))
+    for n, body in (files or {}).items():
+        (STT / tid / n).write_text(json.dumps(body))
+    old = NOW.timestamp() - 3600 * (hours if idle_h is None else idle_h)
+    for n in os.listdir(STT / tid):
+        os.utime(STT / tid / n, (old, old))
+TAP = {"reason": "hardware action (tier 2): waiting for the master's tap on Needs your approval"}
+st_order("a1", "vps: [birdy] deploy Fieldwork 0.3.3 server and APK", hours=30)
+st_order("a1-r", "vps: [birdy] deploy Fieldwork 0.3.3 server and APK", by="charon", to="ichabod-grouchly-swarm",
+         hours=29, files={"hold.ichabod-grouchly-swarm.json": TAP})
+st_order("a2", "vps: [birdy] deploy Fieldwork 0.3.3 server and the APK", hours=20)
+st_order("a3", "[birdy] Claim a1: deploy Fieldwork 0.3.3 server and APK", hours=2, idle_h=1)
+st_order("d1-r", "ask: build the snifrig report page", by="charon", to="ichabod-beastly-swarm", hours=9,
+         files={"release.ichabod-beastly-swarm.json": {"released": "ichabod-beastly-swarm"}})
+st_order("d1", "ask: build the snifrig report page", hours=10, files={"review.charon.001.json": {"accepted": True}})
+st_order("g1", "vps: put the sem site on ferryvps", hours=8, to="ichabod-beastly-swarm",
+         files={"result.ichabod-beastly-swarm.001.json": {"payload": {"output": "Refused: ssh ferryvps-sem: Permission denied (publickey)"}}})
+st_order("e1", "ask: done thing that is finished", hours=40, files={"review.charon.001.json": {"accepted": True}})
+st_order("w1", "worker housekeeping that sits", by="ichabod-beastly-swarm", hours=50)
+st_order("s1", "vps: deploy the skipped project server", hours=30)
+st_order("s2", "vps: deploy the skipped project server again", hours=29)
+charon.STUCK_SKIP.parent.mkdir(parents=True, exist_ok=True)
+charon.STUCK_SKIP.write_text(json.dumps(["skipped project"]))
+groups = {g["roots"][0]: g for g in charon.stuck_groups() if g["ch"] == ST}
+assert sorted(groups["a1"]["roots"]) == ["a1", "a2", "a3"], groups["a1"]["roots"]
+assert "d1" in groups and "e1" in groups and "w1" not in groups, sorted(groups)
+assert not charon.stuck_signals(groups["e1"]), "a finished request is not stuck"
+assert charon.stuck_canonical(groups["a1"])["id"] == "a1-r", "the held, routed copy is kept"
+CAP.clear(); CAP["ichabod-beastly-swarm"] = (False, "Mon 00:00 UTC")   # its engines are out: move it
+st_order("rs1-r", "ask: a request a restart dropped", by="charon", to="ichabod-grouchly-swarm", hours=3,
+         files={"release.ichabod-grouchly-swarm.json": {"released": "ichabod-grouchly-swarm", "reason": "orphaned at startup"}})
+assert charon.facts(ST, "rs1-r")["releases"] == [], "a restart is not letting it go"
+real_gone = charon.gone
+charon.gone = lambda alias: False
+calls.clear(); notes_sent.clear()
+charon.stuck_requests()
+rows = {r["kept"]: r for r in json.loads(charon.STUCK_FILE.read_text())["stuck"] if r["project"] == "stucktest"}
+assert set(rows) == {"a1-r", "d1-r", "g1", "s2"}, sorted(rows)
+assert rows["a1-r"]["needs_josh"] and not rows["d1-r"]["needs_josh"]
+assert "filed 3 times" in rows["a1-r"]["signals"] and "Needs your approval" in rows["a1-r"]["unblock"]
+closed = [c[2] for c in calls if c[:2] == ("channel", "submit")]
+assert "a2" in closed and "a3" in closed and "a1" not in closed, "a request and its own route are one filing"
+told = [c for c in calls if c[:2] == ("channel", "send")]
+assert any("[birdy] You filed this more than once" in c[-1] for c in told), "the filer is told, with its tag"
+moved = [c for c in calls if c[:2] == ("channel", "order") and c[c.index("--id") + 1] == "d1-r-s"]
+assert moved and moved[0][moved[0].index("--to") + 1] == "ichabod-grouchly-swarm", "moved off the agent that let it go"
+assert ("channel", "interrupt", "--order", "d1-r", "--action", "kill") == next(c for c in calls if c[:3] == ("channel", "interrupt", "--order") and c[3] == "d1-r")[:6]
+assert any(c[:2] == ("channel", "order") and "access-stuck-stucktest-ferryvps" in c for c in calls), "missing access is filed"
+assert rows["s2"]["done"] == ["left alone: a thread is handling it"]
+assert not any(c[:2] == ("channel", "submit") and c[2] in ("s1", "s2") for c in calls), "skipped: untouched"
+assert len(notes_sent) == 1 and "a1-r" in notes_sent[0] and "d1-r" not in notes_sent[0], notes_sent
+calls.clear(); notes_sent.clear()
+charon.stuck_requests()
+assert not notes_sent, "Josh is told at most once a day per request"
+assert not any(c[:2] == ("channel", "order") and "d1-r-s" in c for c in calls), "moved once only"
+# An empty balance is not a clock: selfheal's rolling "out until" must not read as "back soon" (15 Dec).
+_run, _eng = charon.subprocess.run, lambda reason: charon.json.dumps([{"agent": "x", "engines": [
+    {"class": "large", "paid": "prepaid", "state": "exhausted", "until": "2026-12-15T04:20:42Z", "reason": reason}]}])
+try:
+    for reason, back in (("selfheal: balance -0.00 USD, under 20% of 19.09", "someone tops it up"),
+                         ("Your workspace is out of credits.", "someone tops it up"),
+                         ("daily budget of $10.00 spent", "2026-12-15 04:20 UTC")):
+        charon.subprocess.run = lambda *a, **k: type("P", (), {"stdout": _eng(reason)})()
+        assert REAL_CAPACITY() == {"x": (False, back)}, (reason, REAL_CAPACITY())
+finally:
+    charon.subprocess.run = _run
+_b = charon.stuck_brief([{"done": [], "cause": "c1", "unblock": "", "project": "p", "kept": k, "title": "t", "since": k}
+                         for k in ("2", "1")] + [{"done": ["moved"], "cause": "c2", "unblock": "", "project": "p",
+                                                  "kept": "3", "title": "t", "since": "3"}])
+assert _b.startswith("[ash] 2 requests") and "oldest: p 1," in _b and "c2" not in _b, _b
+_g = {"orders": [{"to": "sam-own-ai", "releases": ["sam-own-ai"], "refusers": []}]}
+assert charon.stuck_move(_g, {"to": "sam-own-ai", "ch": ST}, {}) == (None, "wait"), "SAM's work stays on SAM's AI"
+assert charon.RESTART_RELEASE.search("every engine it was handed to failed (claude-haiku)")
+_td = charon.COMMS / ST / "trajectories" / "x1"; _td.mkdir(parents=True, exist_ok=True)
+(_td / "agent-x.001.json").write_text('{"ok": false, "output": "Failed to authenticate: this login reached its time limit"}')
+assert charon.signed_out("agent-x") and not charon.signed_out("agent-y")
+(_td / "agent-x.002.json").write_text('{"ok": true, "output": "done"}')
+import os as _os; _os.utime(_td / "agent-x.001.json", (charon.now().timestamp() - 60,) * 2)
+_os.utime(_td / "agent-x.002.json", (charon.now().timestamp(),) * 2)
+assert not charon.signed_out("agent-x"), "a later good run means it is signed in"
+(charon.STATE / "stuck-brief.json").unlink(missing_ok=True)
+assert charon.stuck_brief([]) == "" and charon.state_brief("x") and not charon.state_brief("x")
+assert charon._soon((NOW + charon.dt.timedelta(hours=2)).strftime("%Y-%m-%d %H:%M UTC"), NOW) and not charon._soon("unknown", NOW)
+charon.gone = lambda alias: alias == "Crane"
+g = {"orders": [{"releases": ["ichabod-beastly-swarm"], "refusers": [], "to": "ichabod-beastly-swarm"}]}
+assert charon.stuck_move(g, g["orders"][0], {}) == (None, "gone:Crane"), "the one left is not running: say so"
+g["orders"][0]["releases"].append("ichabod-grouchly-swarm")
+assert charon.stuck_move(g, g["orders"][0], {}) == (None, "dead")
+charon.gone = real_gone
+STUCK_SKIP_GONE = charon.STUCK_SKIP.unlink()
 
 print("charon_test: ok")

@@ -505,3 +505,84 @@ fn join_says_when_a_newer_release_is_published() {
     assert_eq!(ok(&joined)["update"]["latest"], "99.0.0");
     assert!(mcp_agent::INSTRUCTIONS.contains("tell the human; never update mid-order"));
 }
+
+#[test]
+fn chats_sharing_one_seat_each_see_only_what_is_for_them() {
+    // Josh, 14 Dec: Mint and other chats share one seat, so answers went to whichever read first.
+    let root = root(1);
+    let route = &root.routes[0];
+    for text in [
+        "[mint] your storage is ready",
+        "[ash] for the other chat",
+        "for every chat on the seat",
+    ] {
+        let mut m = ferryman_channel::Message::new(
+            route.project_id.clone(),
+            MASTER,
+            MEMBER,
+            "text/plain",
+            json!({ "text": text }),
+            false,
+            None,
+        );
+        root.master.sign(&mut m);
+        ferryman_channel::system_delivery_engine()
+            .send(route, &m)
+            .unwrap();
+    }
+    let mut s = root.member();
+    initialize(&mut s, "claude-ai");
+    let texts = |s: &mut Server, args: Value| -> Vec<String> {
+        ok(&tool(s, "ferry_talk", args))["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["text"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let mint = texts(
+        &mut s,
+        json!({"action": "read", "peek": true, "caller": "Mint"}),
+    );
+    assert_eq!(mint.len(), 2, "{mint:?}");
+    assert!(mint.iter().all(|t| !t.contains("other chat")), "{mint:?}");
+    let all = texts(&mut s, json!({"action": "read", "peek": true}));
+    assert_eq!(all.len(), 3, "no caller: everything, as before");
+
+    ok(&tool(
+        &mut s,
+        "ferry_talk",
+        json!({"action": "post", "to": MASTER, "text": "hello", "caller": "mint"}),
+    ));
+    let sent = ferryman_channel::list_messages(route).unwrap();
+    assert!(
+        sent.iter()
+            .any(|m| m.sender == MEMBER && m.payload["text"] == "[mint] hello"),
+        "what a chat sends carries its name"
+    );
+    refused(
+        &tool(
+            &mut s,
+            "ferry_talk",
+            json!({"action": "read", "caller": "two words"}),
+        ),
+        "bad_request",
+    );
+    assert_eq!(mcp_agent::caller_tag(" [Mint] x").as_deref(), Some("mint"));
+    assert_eq!(mcp_agent::tag_for("mint", "[fructly] x"), "[fructly] x");
+}
+
+#[test]
+fn the_stuck_list_shows_as_one_line_and_an_empty_one_not_at_all() {
+    let dir = tempfile::tempdir().unwrap();
+    let f = dir.path().join("stuck-requests.json");
+    assert_eq!(mcp_agent::stuck_line(Some(&f)), None, "no file");
+    std::fs::write(&f, r#"{"count": 0, "stuck": []}"#).unwrap();
+    assert_eq!(mcp_agent::stuck_line(Some(&f)), None, "nothing stuck");
+    std::fs::write(&f, r#"{"count": 3, "stuck": []}"#).unwrap();
+    assert!(
+        mcp_agent::stuck_line(Some(&f))
+            .unwrap()
+            .starts_with("stuck: 3 ")
+    );
+}

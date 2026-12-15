@@ -40,6 +40,12 @@ const PHRASES: &[&str] = &[
     "/dev/sd",
 ];
 
+/// Wording that names root only to keep the worker away from it: `sudo steward-ctl` files a tap
+/// for Josh on ferryvps (the steward is the gate), and "nothing as root" forbids root. Charon puts
+/// both in every ferryvps order, so each one waited for a hardware tap (14 Dec: Birderlands'
+/// deploy was filed seven times and held every time).
+const NOT_HARDWARE: &[&str] = &["sudo steward-ctl", "nothing as root"];
+
 /// What the order says, lowercased: its title and task, or the whole payload.
 fn text(order: &Order) -> String {
     let parts: Vec<&str> = ["title", "task"]
@@ -56,7 +62,10 @@ fn text(order: &Order) -> String {
 /// The words and phrases that make `order` a hardware action, empty when it is not one.
 #[must_use]
 pub fn matched(order: &Order) -> Vec<&'static str> {
-    let text = text(order);
+    let mut text = text(order);
+    for safe in NOT_HARDWARE {
+        text = text.replace(safe, " ");
+    }
     let tokens: std::collections::HashSet<&str> = text
         .split(|c: char| !c.is_ascii_alphanumeric())
         .filter(|t| !t.is_empty())
@@ -191,10 +200,16 @@ mod tests {
             matched(&order("Turn off USB power with uhubctl", &crane)),
             vec!["uhubctl", "usb power"]
         );
+        assert_eq!(
+            matched(&order("nothing as root, then sudo reboot", &crane)),
+            vec!["sudo"],
+            "real sudo still holds"
+        );
         for plain in [
             "Install flash-attn on the 3090",
             "Write the report for the repo root",
             "Fix the sudoku solver",
+            "Deploy as birderlands; nothing as root. Root work: run `sudo steward-ctl ask FILE`",
         ] {
             assert!(matched(&order(plain, &crane)).is_empty(), "{plain}");
         }

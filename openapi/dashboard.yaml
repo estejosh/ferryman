@@ -1266,6 +1266,27 @@ paths:
       summary: Every project's roadmap and its score (none, compliant, flagship), from the nightly roadmap check; walled projects carry score and dates only
       responses:
         '200': {description: roadmap scores}
+  /api/stuck:
+    get:
+      summary: The requests the fleet could not move on its own, from Charon's stuck check (ferryman channel head/stuck-requests.json, or fleet/charon on Charon's machine); each has signals, cause, what Ferryman did, and Unblock when only Josh can
+      responses:
+        '200': {description: at, count, stuck (project, title, kept, copies, signals, cause, unblock, done, since)}
+  /api/board:
+    get:
+      summary: The Everything board - every roadmap milestone as a card (from <ferry root>/logs/board.json, written nightly by the roadmap check) in Josh's saved order; new cards enter by AI rank, finished milestones move to Done; law (walled) cards carry their title only
+      responses:
+        '200': {description: generated, columns, cards (column, rank, ai_column, suggested_rank), saved_at}
+  /api/board/order:
+    put:
+      summary: Save Josh's whole board order, column by column ({"columns":{"Doing":["id",...]}}), to <ferry root>/state/board-order.json, so the PC, phone and Telegram views agree
+      responses:
+        '200': {description: the board as GET /api/board returns it}
+        '400': {description: unknown column, bad card id or too many cards}
+  /api/board/priorities:
+    get:
+      summary: One rank per project from Josh's board order (best place of its cards in Waiting on you, then Doing, then Next; 1 matters most), for the router; also written to <ferry root>/state/board-priorities.json on every save
+      responses:
+        '200': {description: saved_at and projects [{project, rank}]}
   /api/apps:
     get:
       summary: The apps this person added to the Apps page, each with its live status line, and the apps found in project repos (ferryman-app.json, docs/APP_PROTOCOL.md) that are not added yet

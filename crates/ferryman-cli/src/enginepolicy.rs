@@ -188,6 +188,11 @@ pub(crate) enum PolicyCommand {
         ///   ferry engines policy set --all --allow-subscriptions-for plan,build,review,chore --ask
         #[arg(long)]
         ask: bool,
+        /// With `--ask`: the agent that files the card, when this machine's own name has no
+        /// key in the project (Charon, say). The card still signs nothing; only the master's
+        /// approval changes the policy. Defaults to this machine's name.
+        #[arg(long, visible_alias = "as", requires = "ask")]
+        agent: Option<String>,
     },
     /// Go back to auto, signed.
     Clear {
@@ -560,6 +565,7 @@ pub(crate) async fn command(command: PolicyCommand) -> Result<()> {
             threshold,
             bias,
             ask,
+            agent,
         } => {
             if ask {
                 let others = improve.is_some()
@@ -605,7 +611,7 @@ pub(crate) async fn command(command: PolicyCommand) -> Result<()> {
                             .insert(role.as_str().to_string(), prefer.clone());
                     }
                 }
-                return ask_cards(&which, &change);
+                return ask_cards(&which, &change, agent.as_deref());
             }
             let efforts = parse_efforts(&effort)?;
             let widths = parse_widths(&width)?;
@@ -757,11 +763,18 @@ pub(crate) async fn command(command: PolicyCommand) -> Result<()> {
 
 /// File a card proposing exactly `change` in each project `which` means (`--all`: every
 /// project the fleet's master masters), asked by this machine's agent. Signs nothing.
-fn ask_cards(which: &ImproveProject, change: &policy::PolicyChange) -> Result<()> {
+fn ask_cards(
+    which: &ImproveProject,
+    change: &policy::PolicyChange,
+    agent: Option<&str>,
+) -> Result<()> {
     change.check()?;
     let master = ferryman_channel::ferry::find_root()
         .and_then(|root| ferryman_ops::fleet::dominant_master(&root));
-    let me = ferryman_ops::identity::machine_name()?;
+    let me = match agent {
+        Some(name) => name.to_string(),
+        None => ferryman_ops::identity::machine_name()?,
+    };
     let mut filed = 0;
     for (project, channel, attachment) in projects(which)? {
         // A channel-only stand-in: the channel folder holds no checkout settings, so
@@ -1096,6 +1109,35 @@ mod tests {
         assert_eq!(improve.as_deref(), Some("nemotron"));
         assert_eq!(review.as_deref(), Some("deepseek"));
         assert_eq!(auto_merge, Some(policy::AutoMerge::LowRisk));
+    }
+
+    /// 14 Dec: neither machine's own name had a key in ferryman, so no card could be filed for
+    /// Josh's phone. `--agent` names who files it; it is only for `--ask`, which signs nothing.
+    #[test]
+    fn a_card_can_be_filed_by_a_named_agent_and_only_a_card() {
+        let cli = Cli::try_parse_from([
+            "policy",
+            "set",
+            "ferryman",
+            "--allow-subscriptions-for",
+            "plan,build",
+            "--ask",
+            "--as",
+            "charon",
+        ])
+        .unwrap();
+        let PolicyCommand::Set { ask, agent, .. } = cli.command else {
+            panic!("not set")
+        };
+        assert!(ask);
+        assert_eq!(agent.as_deref(), Some("charon"));
+        assert!(
+            Cli::try_parse_from([
+                "policy", "set", "ferryman", "--never", "x", "--agent", "charon"
+            ])
+            .is_err(),
+            "--agent never signs a policy: it only files a card"
+        );
     }
 
     /// Josh's own policy, as the docs give it, parses into what it says.

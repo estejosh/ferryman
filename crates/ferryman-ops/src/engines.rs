@@ -1269,12 +1269,62 @@ pub fn proof_of(spec: &EngineSpec, state: &EngineState) -> Proof {
 /// (SYSTEMDIRECTIVES 5: an engine under 20 percent moves to its fallback, and Josh hears once).
 pub const LOW_CREDIT_SHARE: f64 = 0.2;
 
+/// Josh's emergency override (14 Dec): "Setup emergency override, not an upping of time". For a
+/// set time, the engines it names are not stopped by their daily budget; each run's own budget
+/// and the weekly caps still hold, and nothing in the config changes. It ends on its own at
+/// `until`. One file, `<machine state>/engine-override.json`:
+///
+/// ```json
+/// {"engines": ["claude-sonnet", "claude-opus"], "until": "2026-12-15T00:00:00Z", "by": "josh", "why": "backlog"}
+/// ```
+///
+/// `"*"` names every engine. A missing, unreadable or ended override lifts nothing.
+#[must_use]
+pub fn daily_cap_lifted(engine: &str, now: DateTime<Utc>) -> bool {
+    #[derive(Deserialize)]
+    struct Override {
+        engines: Vec<String>,
+        until: DateTime<Utc>,
+    }
+    let Some(path) = override_path() else {
+        return false;
+    };
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    serde_json::from_str::<Override>(&text)
+        .is_ok_and(|o| now < o.until && o.engines.iter().any(|name| name == engine || name == "*"))
+}
+
+/// Where the emergency override lives: the machine's state folder (a per-thread temp folder in
+/// tests, like the ledger).
+fn override_path() -> Option<std::path::PathBuf> {
+    #[cfg(test)]
+    {
+        let thread = format!("{:?}", std::thread::current().id())
+            .chars()
+            .filter(char::is_ascii_alphanumeric)
+            .collect::<String>();
+        Some(
+            std::env::temp_dir()
+                .join(format!("ferryman-ops-override-{}", std::process::id()))
+                .join(thread)
+                .join("engine-override.json"),
+        )
+    }
+    #[cfg(not(test))]
+    {
+        ferryman_channel::licensing::machine_state_dir().map(|dir| dir.join("engine-override.json"))
+    }
+}
+
 /// Why an engine is low on credit, when it is: under 20 percent left of its daily or weekly
 /// budget, or a balance under 20 percent of what it held as the week began (top-ups count).
 #[must_use]
 pub fn low_credit(spec: &EngineSpec, state: &EngineState, now: DateTime<Utc>) -> Option<String> {
     let low = |left: f64, of: f64| of > 0.0 && left < of * LOW_CREDIT_SHARE;
     if let Some(cap) = spec.daily_usd
+        && !daily_cap_lifted(&spec.name, now)
         && low(cap - state.spent_today(now), cap)
     {
         return Some(format!(
@@ -1312,7 +1362,10 @@ pub fn availability(spec: &EngineSpec, state: &EngineState, now: DateTime<Utc>) 
                 .unwrap_or_else(|| "out of credit".to_string()),
         };
     }
-    if let Some(cap) = spec.daily_usd {
+    if let Some(cap) = spec
+        .daily_usd
+        .filter(|_| !daily_cap_lifted(&spec.name, now))
+    {
         let spent = state.spent_today(now);
         if spent >= cap {
             return Availability::Exhausted {
@@ -3585,6 +3638,55 @@ engine.local.tier = "chore"
 
     /// A CLI that wraps a prepaid API reports no cost, so its spending used to read as
     /// nothing: the balance the probe reads is what the daily budget trusts. Found on
+    /// 14 Dec (Josh): an emergency override lifts the daily budget for the engines it names, until
+    /// it ends; nothing else, and not for good.
+    #[test]
+    fn an_emergency_override_lifts_the_daily_budget_until_it_ends() {
+        let at = Utc.with_ymd_and_hms(2026, 12, 14, 4, 0, 0).unwrap();
+        let mut spec = http("claude-sonnet", Tier::Build, "https://example.invalid");
+        spec.daily_usd = Some(1.0);
+        let mut ledger = Ledger::default();
+        for (usd, hour) in [(10.0, 1), (8.5, 2)] {
+            apply_probe(
+                &mut ledger,
+                "claude-sonnet",
+                &Probe {
+                    funded: Some(true),
+                    balance_usd: Some(usd),
+                    ..Probe::default()
+                },
+                at - chrono::Duration::hours(3 - hour),
+            );
+        }
+        let state = ledger.state("claude-sonnet");
+        let spent = |a| {
+            matches!(
+                availability(&spec, &state, a),
+                Availability::Exhausted { .. }
+            )
+        };
+        assert!(spent(at), "over its day's budget with no override");
+        let path = override_path().unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let until = at + chrono::Duration::hours(2);
+        std::fs::write(
+            &path,
+            json!({"engines": ["claude-sonnet"], "until": until, "by": "josh"}).to_string(),
+        )
+        .unwrap();
+        assert!(!spent(at), "the override lifts the daily budget");
+        assert!(low_credit(&spec, &state, at).is_none());
+        assert!(spent(until), "and ends on its own");
+        let other = http("claude-opus", Tier::Judge, "https://example.invalid");
+        assert!(
+            !daily_cap_lifted(&other.name, at),
+            "only the engines it names"
+        );
+        std::fs::write(&path, "not json").unwrap();
+        assert!(spent(at), "an unreadable override lifts nothing");
+        std::fs::remove_file(&path).unwrap();
+    }
+
     /// grouchly, 2026-10-30: 174 DeepSeek requests in a week, $0.00 recorded, and the
     /// account emptied.
     #[test]
