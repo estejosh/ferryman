@@ -1360,7 +1360,7 @@ ask_card(PC, "engine-hold-build-2026-w51", "no engine", kind="engine-policy")
 ask_card("convergent-ferryman", "ask-9", "client words")
 charon.ferry = card_ferry
 good = {"key": f"{PC}/tap-o-1", "title": "Demo: send the new version to players?", "what": "It adds a camera zoom.",
-        "yes": "Every phone updates itself.", "no": "Nothing changes.", "advice": "Approve. It passed every test."}
+        "yes": "Every phone updates itself.", "no": "Nothing changes.", "advice": "Approve. It passed every test.", "needs": "his own taste"}
 replies, asked = [], []
 
 
@@ -1387,5 +1387,23 @@ assert charon.card_title(PC, "tap-o-1") == good["title"] and charon.card_title(P
 assert state("tap-o-1") == "plain" and good["title"] in notes_sent[-1], notes_sent
 calls.clear()
 assert charon.cards() == [] and not calls, "nothing left to do, and nothing comes back"
+
+# Routine work is settled without him, only when two readers agree, never a real hardware tap.
+for tid in ("o-7", "o-8", "o-9"):
+    d = charon.COMMS / PC / "tasks" / tid
+    d.mkdir(parents=True)
+    (d / "order.json").write_text(json.dumps({"id": tid, "payload": {"task": "read the logs"}}))
+ask_card(PC, "hw-o-7", "Hardware: read\nit would touch hardware (sudo, as root). Nothing", tid="o-7")
+ask_card(PC, "hw-o-8", "Hardware: read\nit would touch hardware (sudo, heltec). Nothing", tid="o-8")
+ask_card(PC, "left-o-9", "Read it", tid="o-9")
+calm = [{**good, "key": f"{PC}/{q}", "needs": "nothing"} for q in ("hw-o-7", "hw-o-8", "left-o-9")]
+fine = [{"key": c["key"], "ok": True} for c in calm]
+replies[:] = [calm, [{"key": calm[0]["key"], "josh": True}], fine]
+charon.cards()
+assert state("hw-o-7") == state("hw-o-8") == state("left-o-9") == "plain", "a doubt goes to Josh"
+(charon.COMMS / PC / "cards" / "hw-o-7.json").unlink()
+replies[:] = [calm[:1], [{"key": calm[0]["key"], "josh": False}]]
+calls.clear()
+assert charon.cards() == ["hw-o-7: decided for Josh (routine)"] and calls[0][:3] == ("channel", "head", "decide"), calls
 
 print("charon_test: ok")
