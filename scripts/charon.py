@@ -1766,7 +1766,7 @@ def stuck_access(g, canon):
     f = scratch(f"{new}.md", f"access: {kind} {project}\n\nThe stuck check found {canon['id']} blocked: the agent "
                              f"that tried has no access ({kind}). Grant {project} its own {kind} access.\n")
     try:
-        ok, out = ferry("channel", "order", "--id", new, "--task-file", str(f), "--agent", "charon", ch=canon["ch"])
+        ok, out = ferry("channel", "order", "--id", new, "--to", "charon", "--task-file", str(f), "--agent", "charon", ch=canon["ch"])
     finally:
         f.unlink(missing_ok=True)
     return f"{canon['id']}: filed {new}" if ok or "exists" in out else None
