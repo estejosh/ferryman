@@ -22,19 +22,19 @@ object Api {
             headers.forEach { (k, v) -> setRequestProperty(k, v) }
         }
 
-    private fun call(url: String, body: JSONObject?, headers: Map<String, String>): JSONObject =
+    private fun call(url: String, body: JSONObject?, headers: Map<String, String>, method: String = "POST"): JSONObject =
         try {
-            callOnce(url, body, headers)
+            callOnce(url, body, headers, method)
         } catch (e: java.net.UnknownHostException) {
             // Tailscale's name lookup on the phone drops for a moment now and then: one more try.
             Thread.sleep(1_000)
-            callOnce(url, body, headers)
+            callOnce(url, body, headers, method)
         }
 
-    private fun callOnce(url: String, body: JSONObject?, headers: Map<String, String>): JSONObject {
+    private fun callOnce(url: String, body: JSONObject?, headers: Map<String, String>, method: String): JSONObject {
         val conn = open(url, headers)
         if (body != null) {
-            conn.requestMethod = "POST"
+            conn.requestMethod = method
             conn.doOutput = true
             conn.setRequestProperty("Content-Type", "application/json")
             conn.outputStream.use { it.write(body.toString().toByteArray()) }
@@ -111,6 +111,13 @@ object Api {
 
     /** The leftover-allowance reading; null when the computer has none yet. */
     fun allowance(base: String, token: String): Allowance? = Allowance.parse(call("$base/api/allowance", null, session(token)))
+
+    /** Every project's milestones in Josh's order. */
+    fun board(base: String, token: String): JSONObject = call("$base/api/board", null, session(token))
+
+    /** Josh's whole order, column by column; the answer is the board as it now stands. */
+    fun saveOrder(base: String, token: String, order: Order): JSONObject =
+        call("$base/api/board/order", JSONObject().put("columns", Change.orderJson(order)), session(token), "PUT")
 
     /** What waits for approval, read with the notify secret (background, no fingerprint). */
     fun approvalsForNotify(base: String, notifyHeader: String): JSONArray =

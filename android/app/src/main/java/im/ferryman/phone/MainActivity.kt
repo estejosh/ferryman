@@ -141,14 +141,14 @@ sealed interface Screen {
     data object Allowance : Screen
 }
 
-private val Navy = Color(0xFF0B1320)
-private val Panel = Color(0xFF15202E)
+internal val Navy = Color(0xFF0B1320)
+internal val Panel = Color(0xFF15202E)
 // Light blue with navy text on buttons: 7:1 both as a button and as link text on the navy (WCAG AA).
-private val Accent = Color(0xFF60A5FA)
-private val Good = Color(0xFF22C55E)
-private val Muted = Color(0xFF94A3B8)
-private val Body = Color(0xFFD5DEEA)
-private val Bad = Color(0xFFFCA5A5)
+internal val Accent = Color(0xFF60A5FA)
+internal val Good = Color(0xFF22C55E)
+internal val Muted = Color(0xFF94A3B8)
+internal val Body = Color(0xFFD5DEEA)
+internal val Bad = Color(0xFFFCA5A5)
 
 private val FerryColors = darkColorScheme(
     primary = Accent, onPrimary = Navy, background = Navy, surface = Panel,
@@ -156,7 +156,7 @@ private val FerryColors = darkColorScheme(
     surfaceContainer = Panel, surfaceContainerHigh = Color(0xFF1E2A3A),
 )
 
-private val Display = FontFamily.Serif
+internal val Display = FontFamily.Serif
 
 /** Each project keeps its own colour, everywhere it shows. */
 private val Tints = listOf(0xFF38BDF8, 0xFFA78BFA, 0xFFF472B6, 0xFFFB923C, 0xFF34D399, 0xFFFACC15).map { Color(it) }
@@ -227,6 +227,22 @@ class MainActivity : AppCompatActivity() {
     private var relayMode by mutableStateOf(false)
     private var relayAsks: Map<String, Relay.Ask> = emptyMap()
     private var relayKey: ByteArray? = null
+
+    /** Where the next fingerprint leads: back to the board when Ferry locked itself there. */
+    private var next: Screen = Screen.Home
+    private val board by lazy {
+        BoardModel(
+            BoardStore.of(this), { Vault.base(this) }, { token },
+            why = { if (noInternet()) NO_INTERNET else if (it is java.io.IOException) Why.of(it) else "Ferry couldn't read the board. Try again." },
+            lock = {
+                token = null; next = Screen.Board
+                notice = "For your safety Ferry locked itself. Your fingerprint takes you back to your board."
+                screen = Screen.Locked
+            },
+        )
+    }
+    /** The fingerprint was right but the computer is away: the phone's own copy of the board can be read. */
+    private var savedBoard by mutableStateOf(false)
 
     override fun onResume() {
         super.onResume()
@@ -412,9 +428,10 @@ class MainActivity : AppCompatActivity() {
                     // The computers are off, out of reach or failing: a signer phone carries on
                     // through the relay, inside the 30 seconds this fingerprint opened its keys for.
                     val down = e is java.io.IOException || (e is Api.Refused && e.code >= 500)
+                    if (down && !Signer.ready(this)) runOnUiThread { savedBoard = BoardStore.of(this).lastAt() > 0 }
                     if (!down || !Signer.ready(this)) throw e
                     relayKey = Signer.openKey(this)
-                    runOnUiThread { relayMode = true; notice = AWAY; screen = Screen.Home; refresh() }
+                    runOnUiThread { relayMode = true; notice = AWAY; screen = next; next = Screen.Home; refresh() }
                     return@background
                 }
                 // Opened now, inside this fingerprint's 30 seconds: if beastly drops out later
@@ -424,7 +441,10 @@ class MainActivity : AppCompatActivity() {
                     relayMode = false
                     relayKey = key
                     token = t
-                    screen = Screen.Home
+                    notice = null
+                    savedBoard = false
+                    screen = next
+                    next = Screen.Home
                     refresh()
                 }
             }
@@ -451,6 +471,7 @@ class MainActivity : AppCompatActivity() {
             }
             val sending = queued().map { it.getString("key") }.toSet()
             sendQueued(t)
+            runOnUiThread { board.sendKept() }
             val list = (0 until arr.length()).map { n ->
                 val o = arr.getJSONObject(n)
                 val opts = o.optJSONArray("options")
@@ -709,6 +730,8 @@ class MainActivity : AppCompatActivity() {
     private fun signOut() {
         Vault.forget(this)
         Signer.forget(this)
+        board.forget()
+        savedBoard = false
         relayMode = false
         token = null
         items = emptyList()
@@ -730,9 +753,15 @@ class MainActivity : AppCompatActivity() {
     @Composable
     private fun App() {
         Surface(Modifier.fillMaxSize(), color = Navy) {
-            if (screen == Screen.Dashboard || screen == Screen.Board || screen == Screen.Stuck) {
-                // The board is the dashboard's own page, so drags save to the same order as the PC.
-                key(screen) { DashboardScreen(when (screen) { Screen.Board -> "#board"; Screen.Stuck -> "#stuck"; else -> "" }) }
+            if (screen == Screen.Board) {
+                val prefs = getSharedPreferences("ferry", MODE_PRIVATE)
+                BoardScreen(
+                    board, back = { screen = if (token == null && !relayMode) Screen.Locked else Screen.Home },
+                    openWithFinger = { next = Screen.Board; relayMode = false; relayKey = null; notice = null; screen = Screen.Locked; unlock() },
+                    hintSeen = prefs.getBoolean("board_hint", false), sawHint = { prefs.edit().putBoolean("board_hint", true).apply() },
+                )
+            } else if (screen == Screen.Dashboard || screen == Screen.Stuck) {
+                key(screen) { DashboardScreen(if (screen == Screen.Stuck) "#stuck" else "") }
             } else {
                 // A column of readable width on a tablet or an unfolded phone, not lines a foot long.
                 Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
@@ -1108,6 +1137,9 @@ class MainActivity : AppCompatActivity() {
                         if (busy) "Opening..." else if (error != null) "Try again" else "Open with fingerprint",
                         fontSize = 18.sp, fontWeight = FontWeight.SemiBold,
                     )
+                }
+                if (savedBoard) TextButton(onClick = { error = null; screen = Screen.Board }) {
+                    Text("See your board as it was last", fontSize = 16.sp)
                 }
                 TextButton(onClick = { addressOpen = true }) {
                     Text("Computer address", color = Muted)

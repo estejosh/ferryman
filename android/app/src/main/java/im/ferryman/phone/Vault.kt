@@ -52,6 +52,7 @@ object Vault {
 
     fun forget(c: Context) {
         val base = base(c)
+        BoardStore.of(c).forget()
         prefs(c).edit().clear().putString("base", base).apply()
         KeyStore.getInstance("AndroidKeyStore").apply { load(null) }.deleteEntry(KEY)
     }
