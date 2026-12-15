@@ -1570,7 +1570,7 @@ def _title(text):
     return re.sub(r"^\s*claim\s+\S+\s*:\s*", "", first, flags=re.I).strip()   # talk orders quote the order they chase
 
 
-def _when(text):
+def _iso(text):
     try:
         return dt.datetime.fromisoformat(str(text)[:19] + "+00:00")
     except Exception:
@@ -1601,7 +1601,7 @@ def facts(ch, tid):
     said = result_text(ch, tid) if results else ""
     return {
         "ch": ch, "id": tid, "root": _root(tid), "by": o.get("issued_by") or "", "to": o.get("assigned_to") or "",
-        "created": _when(o.get("created_at")) or now(), "text": text, "title": _title(text),
+        "created": _iso(o.get("created_at")) or now(), "text": text, "title": _title(text),
         "open": not (accepted or killed or any(n.startswith(DONE_MARKS) for n in names)),
         "last": dt.datetime.fromtimestamp(max((tp / n).stat().st_mtime for n in names), dt.timezone.utc),
         "releases": [read(n).get("released") or n.split(".")[1] for n in names if n.startswith("release.")],
@@ -1809,7 +1809,7 @@ def stuck_requests(since=None, act_on=True):
                     cause += "; no other agent can take it now"
                     unblock = unblock or "say which agent should do it, or drop it"
             # Rung 3: still stuck after the rungs it could climb, or only Josh can unblock it.
-            moved = _when(st.get("moved"))
+            moved = _iso(st.get("moved"))
             due = (kind in ("tap", "engine") or "no other agent" in cause
                    or (moved and (t - moved).total_seconds() > STUCK_IDLE_H["default"] * 3600))
             if due and st.get("told") != f"{t:%Y-%m-%d}":
