@@ -299,8 +299,10 @@ fun BoardScreen(m: BoardModel, back: () -> Unit, openWithFinger: () -> Unit, hin
             Offset(p.x - side, p.y - hit.offset - info.beforeContentPadding), info.viewportSize.width - (2 * side).roundToInt(),
         )
     }
-    val pickNow by rememberUpdatedState(::pick)
-    val dropNow by rememberUpdatedState(::drop)
+    // Lambdas, not ::pick: references to one local function are all equal, so the first (with no
+    // board yet) would be kept for good.
+    val pickNow by rememberUpdatedState { p: Offset -> pick(p) }
+    val dropNow by rememberUpdatedState { drop() }
 
     // While a card is in the air, once a frame: scroll near the top and bottom, turn the page
     // at the sides, and open a gap where the card would land.
@@ -589,18 +591,23 @@ private fun CardFace(
                     DropdownMenu(menu, { menu = false }) { MoveChoices(column, columns) { menu = false; onMove(it) } }
                 }
             }
-            KindChip(c.kind)
-            Text(
-                c.says, Modifier.padding(top = 8.dp, end = 14.dp), fontSize = 16.sp, lineHeight = 22.sp, color = Color(0xFFE6EDF5),
-                maxLines = 2, overflow = TextOverflow.Ellipsis,
-            )
             val quiet = listOfNotNull(
                 c.pct?.let { "$it% done" },
                 // Waiting on you says what is asked; a late date there read as blame (judges, 14 Dec).
                 c.due(column).takeIf { it.isNotEmpty() && c.ask.isBlank() },
-                if (showAi) "AI would put it #${c.aiRank}" + (if (c.aiColumn != column) " in ${c.aiColumn}" else "") else null,
             )
-            if (quiet.isNotEmpty() && !c.walled) Text(quiet.joinToString("  ·  "), Modifier.padding(top = 6.dp, end = 14.dp), fontSize = 14.sp, color = Muted)
+            Row(Modifier.padding(end = 14.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                KindChip(c.kind)
+                if (!c.walled) Text(quiet.joinToString("  ·  "), fontSize = 14.sp, color = Muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            Text(
+                c.says, Modifier.padding(top = 8.dp, end = 14.dp), fontSize = 16.sp, lineHeight = 22.sp, color = Color(0xFFE6EDF5),
+                maxLines = 2, overflow = TextOverflow.Ellipsis,
+            )
+            if (showAi) Text(
+                "AI would put it number ${c.aiRank}" + (if (c.aiColumn != column) " in ${c.aiColumn}" else ""),
+                Modifier.padding(top = 6.dp, end = 14.dp), fontSize = 14.sp, color = Accent,
+            )
         }
     }
 }
