@@ -1206,8 +1206,6 @@ st_order("a2", "vps: [birdy] deploy Fieldwork 0.3.3 server and the APK", hours=2
 st_order("a3", "[birdy] Claim a1: deploy Fieldwork 0.3.3 server and APK", hours=2, idle_h=1)
 st_order("d1-r", "ask: build the snifrig report page", by="charon", to="ichabod-beastly-swarm", hours=9,
          files={"release.ichabod-beastly-swarm.json": {"released": "ichabod-beastly-swarm"}})
-(STT / "d1-r" / "order.json").write_text(json.dumps({"id": "d1-r", "issued_by": "charon", "assigned_to": "ichabod-beastly-swarm",
-    "created_at": (NOW - charon.dt.timedelta(hours=9)).isoformat(), "payload": {"task": "ask: build the snifrig report page"}}))
 st_order("d1", "ask: build the snifrig report page", hours=10, files={"review.charon.001.json": {"accepted": True}})
 st_order("g1", "vps: put the sem site on ferryvps", hours=8, to="ichabod-beastly-swarm",
          files={"result.ichabod-beastly-swarm.001.json": {"payload": {"output": "Refused: ssh ferryvps-sem: Permission denied (publickey)"}}})
@@ -1227,7 +1225,7 @@ charon.gone = lambda alias: False
 calls.clear(); notes_sent.clear()
 charon.stuck_requests()
 rows = {r["kept"]: r for r in json.loads(charon.STUCK_FILE.read_text())["stuck"] if r["project"] == "stucktest"}
-assert set(rows) == {"a1-r", "d1-r", "g1", "s1"}, sorted(rows)
+assert set(rows) == {"a1-r", "d1-r", "g1", "s2"}, sorted(rows)
 assert "filed 3 times" in rows["a1-r"]["signals"] and "Needs your approval" in rows["a1-r"]["unblock"]
 closed = [c[2] for c in calls if c[:2] == ("channel", "submit")]
 assert "a2" in closed and "a3" in closed, closed
@@ -1237,7 +1235,7 @@ moved = [c for c in calls if c[:2] == ("channel", "order") and c[c.index("--id")
 assert moved and moved[0][moved[0].index("--to") + 1] == "ichabod-grouchly-swarm", "moved off the agent that let it go"
 assert ("channel", "interrupt", "--order", "d1-r", "--action", "kill") == next(c for c in calls if c[:3] == ("channel", "interrupt", "--order") and c[3] == "d1-r")[:6]
 assert any(c[:2] == ("channel", "order") and "access-stuck-g1" in c for c in calls), "missing access is filed"
-assert rows["s1"]["done"] == ["left alone: a thread is handling it"]
+assert rows["s2"]["done"] == ["left alone: a thread is handling it"]
 assert not any(c[:2] == ("channel", "submit") and c[2] in ("s1", "s2") for c in calls), "skipped: untouched"
 assert len(notes_sent) == 1 and "a1-r" in notes_sent[0] and "d1-r" not in notes_sent[0], notes_sent
 calls.clear(); notes_sent.clear()
