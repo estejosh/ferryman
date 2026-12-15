@@ -101,6 +101,9 @@ def conv():
 
 # ---- action validation
 known = ["birderlands", "hone"]
+for p in ("hone", "birderlands"):
+    (c.COMMS / f"{p}-ferryman" / "agents").mkdir(parents=True, exist_ok=True)
+    (c.COMMS / f"{p}-ferryman" / "agents" / "ichabod-grouchly-swarm.json").write_text("{}")
 ok, dropped = c.validate([
     {"action": "order", "project": "birderlands", "to": "Crane", "title": "Fix X", "task": "Fix X now", "priority": "high"},
     {"action": "order", "project": "nowhere", "title": "t", "task": "t"},
@@ -115,6 +118,9 @@ assert [a["action"] for a in ok] == ["order", "remember", "task_add"], ok
 assert any("no project" in d for d in dropped), dropped
 assert ok[0]["priority"] == "high" and ok[2]["due"] == "2026-12-20"
 assert c.validate("nope", known) == ([], ["actions is not a list"])
+crane = {"action": "order", "project": "hone", "to": "Crane", "title": "Fix map", "task": "Fix the map pins"}
+assert c.validate([crane], known)[0][0]["to"] == "ichabod-grouchly-swarm", "a nickname becomes the identity"
+assert "nobody called" in c.validate([{**crane, "to": "Bob"}], known)[1][0]
 busy = {"open": {"open": 9}, "orders": [{"id": "x", "title": "T" * 120, "state": "open"}] * 6, "waiting_on_josh": ["W" * 100] * 5,
         "charon_recent": ["C" * 160] * 3, "finished_this_week": 4, "latest_finished": ["F" * 120] * 6}
 fleet = {**{f"p{i:02}": busy for i in range(60)}, "zz-top": {**busy, "latest_finished": ["fixed the map"]}}

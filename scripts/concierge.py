@@ -47,6 +47,8 @@ STUCK_OPEN_H, STUCK_CLAIMED_H, STUCK_AGAIN_H = 2, 6, 24
 TAP_FRESH_H = 24
 VOICE_MAX_S = 120
 GONE = ("kill", "cancel", "retire", "superseded")
+# The workers' everyday names, as charon.py routes them: orders travel under the identity, never the nickname.
+WORKERS = {"crane": "ichabod-grouchly-swarm", "ichabod": "ichabod-beastly-swarm"}
 # Risky work by kind. An order may hold a kind only if Josh's own message names that same kind:
 # "any new email?" must not let a payment through.
 RISKY = {k: re.compile(p, re.I) for k, p in {
@@ -598,6 +600,9 @@ def _check(a, known, josh_text, ids):
         to = _s(a, "to", 60)
         if to and not re.fullmatch(r"[\w.-]{1,60}", to):
             return f"order: bad recipient '{to}'"
+        to = WORKERS.get(to.lower(), to)
+        if to and not (COMMS / f"{proj}-ferryman" / "agents" / f"{to}.json").exists():
+            return f"order: nobody called '{to}' works on {proj}"
         prio = a.get("priority") if a.get("priority") in ("high", "normal", "low") else "normal"
         return {"action": "order", "project": proj, "to": to, "title": title, "task": task, "priority": prio}
     if kind == "watch":
