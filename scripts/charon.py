@@ -1376,8 +1376,12 @@ def needs(ch, text):
         must.discard("ssh:nebra")                   # "nebra's recorder, on grouchly" is grouchly's work
     if grouchly and not must:
         better.add("linux")
-    for name in re.findall(r"ferry[\\/]+(?:creative|products|studio)[\\/]+([\w.-]+)", text, re.I):
-        better.add(f"folder:{name.lower()}")
+    maps = can_map()
+    for name in re.findall(r"ferry[\\/]+(?:creative|products|studio|markets)[\\/]+([\w.-]+)", text, re.I):
+        # A project's files are needed, not preferred (16 Dec: four jobs ran on grouchly, whose disk does not
+        # have the project, and came back empty). A folder no machine reports stays a preference: it may be new.
+        need = f"folder:{name.lower().rstrip('.')}"
+        (must if any(can(m, need, maps) for m in MACHINE.values() if maps.get(m)) else better).add(need)
     return must, better
 
 

@@ -130,7 +130,7 @@ def probes():
         out[f"tool:{tool}"] = lambda tool=tool: (bool(shutil.which(tool)), "installed" if shutil.which(tool) else "not installed")
     out["windows"] = lambda: (WIN, platform.system())
     out["linux"] = lambda: (platform.system() == "Linux", platform.system())
-    for kind in ("creative", "products", "studio"):
+    for kind in ("creative", "products", "studio", "markets"):
         for d in sorted((ROOT / kind).glob("*/")):
             out[f"folder:{d.name.lower()}"] = lambda d=d: (d.is_dir(), str(d))
     if not WIN:

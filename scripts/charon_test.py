@@ -1456,6 +1456,9 @@ machine_can("beastly", **BEASTLY)
 machine_can("grouchly", **GROUCHLY)
 charon.STATE.mkdir(parents=True, exist_ok=True)
 charon.gone = lambda alias: alias == "Ichabod"        # as it was: beastly's worker had been down for 63 hours
+# 16 Dec: a project's files are on one PC only. The job goes there even when that worker is the quiet one.
+assert charon.able(FR, r"read the chats in X:\ferry\products\fructly\_history and write the brief") == (["Ichabod"], [])
+assert charon.needs(FR, r"read X:\ferry\markets\newthing\_history")[0] == set(), "a folder nobody reports stops nothing"
 # Birderlands: its server work is its own now; it is told so at once, and nothing lands in anyone's line.
 for i, t in enumerate(("vps: deploy the server and publish the signed app",
                        "deploy the new server build to ferryvps with bl-deploy-server.sh",
