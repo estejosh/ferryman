@@ -233,6 +233,15 @@ fn a_new_build_is_taken_once_running_orders_finish() {
         assert!(std::time::Instant::now() < until, "nothing ran: {}", said());
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
+    // The walled project is worked while its worker stays up, not only as it ends.
+    while world.runs().iter().all(|run| run[0] != "secret-of-client") {
+        assert!(
+            std::time::Instant::now() < until,
+            "the walled project was not worked: {}",
+            said()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
     // The way each machine's updater does it: a running program is renamed away on Windows,
     // and replaced in one step elsewhere.
     let mut bytes = fs::read(&program).unwrap();

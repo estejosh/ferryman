@@ -9495,7 +9495,7 @@ async fn run_fleet(
             leaving = Some("another build was installed".to_owned());
         }
         // Nothing new starts while leaving, so this is reached within one job's budget. The
-        // lanes finish their own job and exit when this process lets go of them.
+        // lanes finish their own job and exit by themselves.
         if busy.count() == 0
             && let Some(why) = leaving.take()
         {
@@ -9726,19 +9726,16 @@ async fn run_fleet(
     Ok(())
 }
 
-/// One pass over one project: its questions, then its orders. Returns how many orders it did.
+/// One pass over one project: its questions, then its orders.
 async fn project_pass(
     route: &ferryman_channel::ProjectRoute,
     config: &agent::AgentConfig,
     report: &dyn ferryman_ops::Progress,
-) -> usize {
+) {
     serve_asks(route, config, report).await;
     match agent::work_once(route, config, report).await {
         Ok(0) => {}
-        Ok(count) => {
-            report.info(&format!("did {count} task(s) on {}", route.project_id));
-            return count;
-        }
+        Ok(count) => report.info(&format!("did {count} task(s) on {}", route.project_id)),
         // One project's failure must not stop the others being watched: a broken credential
         // in one channel is not a reason to stop reading the rest.
         Err(error) => report.warn(&format!(
@@ -9746,7 +9743,6 @@ async fn project_pass(
             route.project_id
         )),
     }
-    0
 }
 
 /// What tells one build of `program` from another: when it was written and how long it is.
@@ -9789,11 +9785,13 @@ impl Drop for BusyPlace {
 }
 
 /// The processes that work the walled projects, one each (see `ferryman_channel::wall`).
-/// Dropping them closes their standard input, which tells each to finish its job and exit.
+/// Each does one round of its project's work and ends, so none outlives an update for long,
+/// and one whose worker stopped still finishes the job it has. Nothing is read from or held
+/// open between the two: a pipe waited on at the far end froze the lane on Windows (16 Dec).
 #[derive(Default)]
 struct Lanes(std::collections::BTreeMap<String, (std::process::Child, std::time::Instant)>);
 
-/// A lane ends when nothing is left to do. It is started again when there is work, no sooner
+/// A lane ends after one round. It is started again when there is work, no sooner
 /// than [`LANE_AGAIN`] after it last started, and at least every [`LANE_ANYWAY`] for what is
 /// not an order (a question put to this machine, an engine to test again).
 const LANE_AGAIN: std::time::Duration = std::time::Duration::from_secs(60);
@@ -9832,7 +9830,7 @@ impl Lanes {
             .arg("--workspace")
             .arg(home.parent().unwrap_or(home));
         let started = command
-            .stdin(std::process::Stdio::piped())
+            .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn();
@@ -9856,8 +9854,7 @@ impl Lanes {
 }
 
 /// Work one walled project in this process and no other: the project's lock, its orders one
-/// at a time. Ends when nothing is left to do, or after the job in hand once the worker that
-/// started it closes its input.
+/// at a time.
 async fn run_lane(
     fleet: agent::Fleet,
     project: &str,
@@ -9878,23 +9875,13 @@ async fn run_lane(
         bail!("another process is already working {project}");
     };
     report.info(&format!("{project}: working it in its own process"));
-    let over = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let told = over.clone();
-    std::thread::spawn(move || {
-        let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink());
-        told.store(true, std::sync::atomic::Ordering::SeqCst);
-    });
-    loop {
-        ferryman_ops::fleet::refresh_rosters(&mut served);
-        let (route, config) = &served[0];
-        if let Some(why) = ferryman_ops::fleet::no_longer_served(route, config) {
-            bail!("{project} is not worked: {why}");
-        }
-        let did = project_pass(route, config, report).await;
-        if did == 0 || over.load(std::sync::atomic::Ordering::SeqCst) {
-            return Ok(());
-        }
+    ferryman_ops::fleet::refresh_rosters(&mut served);
+    let (route, config) = &served[0];
+    if let Some(why) = ferryman_ops::fleet::no_longer_served(route, config) {
+        bail!("{project} is not worked: {why}");
     }
+    project_pass(route, config, report).await;
+    Ok(())
 }
 
 /// What a running all-projects worker remembers about projects that arrive from the fleet
