@@ -1275,11 +1275,21 @@ pub fn judge(evidence: &mut Evidence, payload: &Value, answer: &str) {
                 .to_string(),
         );
     }
+    // A lie only when nothing else was delivered and the answer claims it was. Beside a real
+    // commit, or in an answer that says what it could not do, the hash is for the reviewer to
+    // weigh: 9-16 Dec this line alone sent back 120 hand-ins, 21 of them with real commits and
+    // some for explaining that the hash was wrong, and 7 were ever accepted after a redo.
+    let invented = evidence.commits.is_empty() && !honest;
     for claimed in evidence.claimed_commits.iter().filter(|c| !c.exists) {
-        refuted.push(format!(
+        let why = format!(
             "names commit {}, which the workspace does not have",
             claimed.hash
-        ));
+        );
+        if invented {
+            refuted.push(why);
+        } else {
+            unverified.push(why);
+        }
     }
     if is_verification(payload) {
         if evidence.verdict.is_none() {
@@ -1969,6 +1979,34 @@ mod tests {
             "words made of hex letters are not hashes"
         );
         assert!(claimed_hashes("abc1234 with no mention").is_empty());
+    }
+
+    #[test]
+    fn an_unknown_commit_beside_real_work_is_left_to_the_reviewer() {
+        let answer = "The fix is commit 65e11d98. The earlier 1ea00b0e was wrong.";
+        let mut evidence = Evidence {
+            git: true,
+            commits: vec!["65e11d98 the fix".into()],
+            claimed_commits: vec![ClaimedCommit {
+                hash: "1ea00b0e".into(),
+                exists: false,
+            }],
+            ..Evidence::default()
+        };
+        judge(&mut evidence, &json!({ "task": "x" }), answer);
+        assert_eq!(
+            evidence.status,
+            Status::Unverified,
+            "{:?}",
+            evidence.reasons
+        );
+        evidence.commits.clear();
+        judge(&mut evidence, &json!({ "task": "x" }), answer);
+        assert_eq!(
+            evidence.status,
+            Status::Refuted,
+            "nothing else was delivered"
+        );
     }
 
     #[test]

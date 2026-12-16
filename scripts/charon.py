@@ -997,9 +997,30 @@ def ask_claude(system, prompt, model, budget):
     return cost, found, "" if found else (out.get("subtype") or p.stderr[-200:] or "no verdicts").strip()
 
 
+def walled(ch):
+    """Whether this channel is client work kept apart from every other project (wall.rs; Josh, 16 Dec)."""
+    return short_ch(ch) in PRIVATE or any((COMMS / ch / n).exists() for n in ("WALLED", "ONLY_AGENTS"))
+
+
+def one_side(items, ch=lambda i: i[1]):
+    """What one model call may see together: a walled project alone, or only open ones. The first item
+    chooses; the rest wait for the next wake."""
+    if not items:
+        return items
+    first = ch(items[0])
+    if walled(first):
+        return [i for i in items if ch(i) == first]
+    return [i for i in items if not walled(ch(i))]
+
+
 def decide(dossiers, budget, model="sonnet", general=False):
     knowledge = _read(ROOT / "KNOWLEDGE.md", 24000) if any(d["kind"] == "ask" for d in dossiers) else ""
     past = decisions() if any(d["kind"] in REQUESTS for d in dossiers) else []
+    here = dossiers[0]["project"] if dossiers else ""
+    if here and walled(here):
+        past = [r for r in past if r.get("project") == short_ch(here)]
+    else:
+        past = [r for r in past if not walled(f"{r.get('project')}-ferryman")]
     prompt = ("Knowledge (for ask: items):\n" + knowledge + "\n\n" if knowledge else "") + \
              ("Josh's past answers to taps, newest last:\n" + json.dumps(past, ensure_ascii=False, indent=1)
               + "\n\n" if past else "") + \
@@ -2709,7 +2730,7 @@ def cards():
                          "buttons": q.get("options"), "the_work_behind_it":
                          order_text(ch, q["order_id"])[:3000] if q.get("order_id") else "",
                          **({"last_try_failed_because": n["why"]} if n["why"] else {})})
-    todo = todo[:CARDS_PER_PASS]
+    todo = one_side(todo, lambda t: t["key"].split("/", 1)[0])[:CARDS_PER_PASS]
     if todo:
         wrote, err = card_call(CARD_WRITER, todo, "sonnet")
         by, why = {c.get("key"): c for c in wrote}, {}
@@ -3710,7 +3731,9 @@ def queue_requests_free(items, seen, today):
 def judge(items, budget, lim, day, month, reason="manual", model="sonnet", general=False):
     """One wake engine, for items already chosen and a budget already checked: a dossier per
     item, the one decision call for the non-code ones, the verdicts carried out, the real cost
-    recorded. Shared by the service (`wake`) and `charon.py judge`."""
+    recorded. Shared by the service (`wake`) and `charon.py judge`. A walled project is never judged
+    beside another: what does not belong in this call is left waiting."""
+    items = one_side(items)
     dossiers = [dossier(k, ch, tid) for k, ch, tid, _, _ in items]
     by_id = {(d["project"], d["id"]): d for d in dossiers}
     started = now()

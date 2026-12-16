@@ -338,6 +338,24 @@ assert order[order.index("--to") + 1] == "sam-own-ai"
 said = next(c for c in calls if c[:2] == ("channel", "submit"))
 assert "SAM's own AI account" in said[said.index("--result") + 1]
 
+# The client wall (Josh, 16 Dec): one call never holds a walled project beside another, either way,
+# and Josh's past answers do not cross it.
+(charon.COMMS / "client-ferryman").mkdir(parents=True)
+(charon.COMMS / "client-ferryman" / "WALLED").write_text("")
+mixed = [("ask", CH, "w1"), ("ask", "client-ferryman", "w2"), ("ask", CH, "w3"), ("ask", "client-ferryman", "w4")]
+assert [i[2] for i in charon.one_side(mixed)] == ["w1", "w3"]
+assert [i[2] for i in charon.one_side(mixed[1:])] == ["w2", "w4"]
+real_ask, real_past, real_roster, real_system = charon.ask_claude, charon.decisions, charon.roster, charon.system_prompt
+prompts = []
+charon.ask_claude = lambda system, prompt, *a: prompts.append(prompt) or (0, [], "")
+charon.decisions = lambda: [{"project": "client", "title": "client-secret"}, {"project": "ferryman", "title": "open-secret"}]
+charon.roster, charon.system_prompt = lambda: [], lambda: ""
+for at in (CH, "client-ferryman"):
+    REAL_DECIDE([{"kind": "route", "project": at, "id": "w"}], 1)
+charon.ask_claude, charon.decisions, charon.roster, charon.system_prompt = real_ask, real_past, real_roster, real_system
+assert "open-secret" in prompts[0] and "client-secret" not in prompts[0], prompts[0]
+assert "client-secret" in prompts[1] and "open-secret" not in prompts[1], prompts[1]
+
 # A channel's ONLY_AGENTS list wins over the route Charon was asked for (generic, not SAM-specific).
 (charon.COMMS / CH / "ONLY_AGENTS").write_text("# own AI only\nichabod-grouchly-swarm\n")
 request("o1", "ask: [hone] restart the indexer")

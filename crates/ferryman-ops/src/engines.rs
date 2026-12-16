@@ -1271,7 +1271,13 @@ pub enum Availability {
 impl Availability {
     #[must_use]
     pub fn usable(&self) -> bool {
-        !matches!(self, Self::Exhausted { .. } | Self::CoolingOff { .. })
+        match self {
+            Self::Exhausted { .. } | Self::CoolingOff { .. } => false,
+            // Its last probe failed, or it failed runs in a row: a run would only spend the
+            // order's time. Low on credit still works, behind every engine that is fine.
+            Self::Down(why) => why.starts_with(LOW_ON_CREDIT),
+            _ => true,
+        }
     }
 
     #[must_use]
@@ -1474,10 +1480,17 @@ pub fn availability(spec: &EngineSpec, state: &EngineState, now: DateTime<Utc>) 
     if let Some(why) = &state.down {
         return Availability::Down(why.clone());
     }
+    if stopped(state) {
+        return Availability::Down(format!(
+            "stopped after {} failed runs in a row, until it answers a tiny test: {}",
+            state.fail_streak,
+            state.last_failure.as_deref().unwrap_or("no reason given")
+        ));
+    }
     // Low on credit: still usable, but behind every engine that is fine, so the work
     // moves to the fallback before this one runs dry.
     if let Some(why) = low_credit(spec, state, now) {
-        return Availability::Down(format!("low on credit: {why}"));
+        return Availability::Down(format!("{LOW_ON_CREDIT}: {why}"));
     }
     if proved_by_cli(spec)
         && let Some(probe) = state.cli_probe.as_ref().filter(|probe| !probe.ok)
@@ -3214,7 +3227,12 @@ pub fn recent_failures(state: &EngineState, now: DateTime<Utc>) -> Option<String
 /// cooling off: nothing is spent on an engine that is being left alone.
 #[must_use]
 pub fn cli_probe_due(spec: &EngineSpec, state: &EngineState, now: DateTime<Utc>) -> bool {
-    if !proved_by_cli(spec) || state.cooloff_until.is_some_and(|until| until > now) {
+    // A subscription CLI is tried only when it is stopped: the tiny test is what starts it again.
+    let provable = proved_by_cli(spec) || (spec.kind == Kind::Cli && stopped(state));
+    if !provable
+        || state.cooloff_until.is_some_and(|until| until > now)
+        || state.exhausted_until.is_some_and(|until| until > now)
+    {
         return false;
     }
     match &state.cli_probe {
@@ -3226,6 +3244,30 @@ pub fn cli_probe_due(spec: &EngineSpec, state: &EngineState, now: DateTime<Utc>)
                 || state.last_failure_at.is_some_and(|failed| failed > last.at)
         }
     }
+}
+
+/// How an engine that is low on credit reads; see [`Availability::usable`].
+const LOW_ON_CREDIT: &str = "low on credit";
+
+/// Failed runs in a row after which an engine gets no work until a check passes (Josh, 16
+/// Dec: "all work is actually useful"). The cool-off alone let it back by the clock.
+pub const STOP_AFTER: u32 = 2;
+
+/// Whether [`STOP_AFTER`] runs in a row failed and nothing has shown the engine working since.
+fn stopped(state: &EngineState) -> bool {
+    let Some(failed) = state
+        .last_failure_at
+        .filter(|_| state.fail_streak >= STOP_AFTER)
+    else {
+        return false;
+    };
+    let tested = state
+        .cli_probe
+        .as_ref()
+        .is_some_and(|probe| probe.ok && probe.at > failed);
+    let answered =
+        state.proof == Some(Proof::Answered) && state.checked_at.is_some_and(|at| at > failed);
+    !tested && !answered
 }
 
 /// Record the outcome of a CLI engine's tiny-prompt run.
@@ -4733,6 +4775,42 @@ engine.local.tier = "chore"
         assert_eq!(state.fail_streak, 0);
         assert!(state.cooloff_until.is_none() && state.failed_orders.is_empty());
         assert!(availability(&spec, &state, t3 + minutes(2)).usable());
+    }
+
+    #[test]
+    fn two_failed_runs_stop_an_engine_until_a_tiny_test_passes() {
+        let spec = EngineSpec::implicit("claude", &["-p".into(), "{prompt}".into()], None);
+        let now = Utc::now();
+        let failed = now - chrono::Duration::hours(6);
+        let mut state = EngineState {
+            fail_streak: 1,
+            last_failure_at: Some(failed),
+            ..EngineState::default()
+        };
+        assert!(
+            availability(&spec, &state, now).usable(),
+            "one failure only cools it off"
+        );
+        assert!(!cli_probe_due(&spec, &state, now));
+
+        state.fail_streak = STOP_AFTER;
+        state.checked_at = Some(now);
+        assert!(
+            !availability(&spec, &state, now).usable(),
+            "the clock does not start it again"
+        );
+        assert!(cli_probe_due(&spec, &state, now), "a tiny test is due");
+        let probe = |ok| CliProbe {
+            at: now,
+            ok,
+            timed_out: false,
+            ms: Some(1),
+            reason: None,
+        };
+        state.cli_probe = Some(probe(false));
+        assert!(!availability(&spec, &state, now).usable());
+        state.cli_probe = Some(probe(true));
+        assert!(availability(&spec, &state, now).usable(), "it answered");
     }
 
     #[test]

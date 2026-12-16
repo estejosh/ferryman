@@ -36,8 +36,9 @@ fn folders(text: &str) -> Vec<(String, String)> {
     out
 }
 
-/// Why this machine should leave `order` for another: nobody is assigned to it, it names a
-/// project's folder that is not here, and another machine reports having every folder it names.
+/// Why this machine should leave `order` for another: it names a project's folder that is not
+/// here, and another machine reports having every folder it names. An order assigned to this
+/// machine waits too: run here it could only come back empty, and the hold says where to send it.
 /// A folder no machine reports holds nothing: it may be new, or the map may be late.
 #[must_use]
 pub fn hold_reason(order: &Order) -> Option<String> {
@@ -56,9 +57,6 @@ pub fn hold_reason(order: &Order) -> Option<String> {
 }
 
 fn needed(order: &Order) -> Vec<(String, String)> {
-    if order.assigned_to.is_some() {
-        return Vec::new();
-    }
     let task = order.payload.get("task").and_then(Value::as_str);
     folders(task.unwrap_or_default())
 }

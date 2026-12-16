@@ -1362,3 +1362,37 @@ fn seating_a_new_project_takes_one_master_signing() {
             .all(|(_, o)| *o == Enrolment::AlreadyThere)
     );
 }
+
+#[test]
+fn a_walled_project_is_served_one_order_at_a_time_and_only_its_own_folder() {
+    hermetic();
+    let dir = tempfile::tempdir().unwrap();
+    let root = Root::create(&dir.path().join("ferry")).unwrap();
+    for id in ["open", "client"] {
+        project(dir.path(), &root, id, &josh(), true);
+    }
+    let walled = root
+        .comms_home("client")
+        .join(ferryman_channel::wall::WALLED);
+    fs::write(walled, "").unwrap();
+    let (_, mut config) = home(dir.path(), "");
+    config.args = ["exec", "--add-dir", "/every/checkout", "{prompt}"]
+        .map(String::from)
+        .to_vec();
+    for (id, width, folder) in [
+        ("open", 4, "/every/checkout".to_string()),
+        (
+            "client",
+            1,
+            dir.path().join("repos/client").display().to_string(),
+        ),
+    ] {
+        let mut config = config.clone();
+        let mut route = route_of(&root, id);
+        route.workspace = folder.clone().into();
+        wall_in(&route, &mut config);
+        assert_eq!(config.max_parallel, width, "{id}");
+        assert_eq!(config.args[2], folder, "{id}");
+        assert!(config.preamble.unwrap().starts_with("CLIENT WALL"));
+    }
+}
