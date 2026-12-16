@@ -97,6 +97,7 @@ pub mod transports;
 pub mod triage;
 pub mod ttl;
 pub mod wake;
+pub mod wall;
 pub mod work;
 pub mod worktree;
 
@@ -1618,7 +1619,8 @@ pub fn claim_order(route: &ProjectRoute, order_id: &str, agent: &str) -> Result<
     // to everyone else, whatever the order says or the caller is.
     if !may_work_in(route, agent) {
         bail!(
-            "{order_id}: this channel's {ONLY_AGENTS} file does not list {agent}; it may not claim here"
+            "{order_id}: {agent} may not claim here: this channel's {ONLY_AGENTS} file does not \
+             list it, or it is kept for another channel"
         )
     }
     // An order addressed to someone else is not this agent's to claim, whatever its
@@ -2241,7 +2243,10 @@ pub fn only_agents(route: &ProjectRoute) -> Option<Vec<String>> {
 /// Whether `agent` may claim orders in this channel ([`ONLY_AGENTS`]).
 #[must_use]
 pub fn may_work_in(route: &ProjectRoute, agent: &str) -> bool {
-    only_agents(route).is_none_or(|names| names.contains(&canonical_agent_name(agent)))
+    match only_agents(route) {
+        Some(names) => names.contains(&canonical_agent_name(agent)),
+        None => !wall::kept_elsewhere(route, agent),
+    }
 }
 
 pub fn work_among(route: &ProjectRoute, agent: &str, tasks: Vec<Task>) -> Result<Vec<Task>> {
@@ -10815,6 +10820,44 @@ mod work_over_files_tests {
         );
         claim_order(&route, "t-1", "wisp").unwrap();
         assert_eq!(read_task(&route, "t-1").unwrap().holder(), Some("wisp"));
+    }
+
+    #[test]
+    fn any_one_sign_walls_a_project_and_a_kept_agent_works_nowhere_else() {
+        let (temp, mut route, ids) = signed_channel();
+        issue_order(&route, &signed(&ids, order("t-1", None, false))).unwrap();
+        assert!(!wall::walled(&route), "an ordinary project is open");
+        assert!(wall::notice(&route).contains("never open"));
+
+        // An open project's order never sends an agent into a client's folder.
+        let mut into = order("t-2", None, false);
+        into.payload = json!({ "task": r"tidy X:\ferry\law\acme\repo, then report" });
+        assert!(wall::hold_reason(&route, &into).is_some_and(|why| !why.contains("acme")));
+        into.payload = json!({ "task": r"tidy X:\ferry\creative\acme" });
+        assert!(wall::hold_reason(&route, &into).is_none());
+
+        // The marker, the list of agents and the folder each wall it on their own.
+        for file in [wall::WALLED, ONLY_AGENTS] {
+            fs::write(route.communications.join(file), "").unwrap();
+            assert!(wall::walled(&route), "{file}");
+            fs::remove_file(route.communications.join(file)).unwrap();
+        }
+        let workspace = std::mem::replace(&mut route.workspace, r"X:\ferry\law\acme\repo".into());
+        assert!(wall::walled(&route), "its checkout is in a client's folder");
+        wall::mark(&route);
+        route.workspace = workspace;
+        assert!(wall::walled(&route), "the marker tells the other machines");
+        fs::remove_file(route.communications.join(wall::WALLED)).unwrap();
+
+        // Another channel keeps wisp for itself, and only lists fang.
+        let kept = route.communications.parent().unwrap().join("kept-ferryman");
+        fs::create_dir_all(&kept).unwrap();
+        fs::write(kept.join(ONLY_AGENTS), "wisp  # only here\nfang\n").unwrap();
+        assert!(!may_work_in(&route, "wisp"));
+        assert!(claim_order(&route, "t-1", "wisp").is_err());
+        assert!(may_work_in(&route, "fang"), "listed there, not kept there");
+        claim_order(&route, "t-1", "fang").unwrap();
+        drop(temp);
     }
 
     #[test]

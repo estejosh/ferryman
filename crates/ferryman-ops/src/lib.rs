@@ -21,6 +21,7 @@ pub mod askmachine;
 pub mod attach;
 pub mod buildgate;
 pub mod console;
+pub mod desk;
 pub mod digest;
 pub mod directives;
 pub mod doctor;

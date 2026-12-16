@@ -3300,7 +3300,9 @@ pub fn start_hold(
 ) -> Option<String> {
     // A hardware action (flashing, power, root) waits for the master's tap (q190).
     ferryman_channel::hardware::hold_reason(route, order)
-        // A project's files are on another machine, and nobody is assigned: leave it there.
+        // It would send the agent into a client's folder from another project.
+        .or_else(|| ferryman_channel::wall::hold_reason(route, order))
+        // A project's files are on another machine: leave it there.
         .or_else(|| ferryman_channel::reach::hold_reason(order))
         .or_else(|| ferryman_channel::interface::hold_reason(route, order))
         .or_else(|| {
@@ -3396,6 +3398,12 @@ pub async fn work_once(
             Err(e) => report.warn(&format!("source '{}' failed: {e:#}", trigger.name)),
         }
     }
+    // Beside other projects, choosing and claiming wait for a turn; running does not hold it.
+    let desk = crate::desk::Desk::current();
+    let turn = match &desk {
+        Some(desk) => Some(desk.turn().await),
+        None => None,
+    };
     let mut acted = 0;
     let tasks = ferryman_channel::list_tasks(route)?;
     // Receipts first, before anything that can say no. Whether this machine may work is
@@ -3405,6 +3413,7 @@ pub async fn work_once(
     // Orders nobody can claim do not go silent: the ones past `stuck_after` are diagnosed,
     // and whoever wrote them hears why. Before the hold, so a held machine still watches.
     watch_stuck(route, config, &identity, &tasks, report);
+    let finished = finished_tasks(&tasks);
     let waiting = ferryman_channel::work_among(route, &config.agent, tasks)?;
     let waiting = defer_improvements(
         config,
@@ -3457,6 +3466,11 @@ pub async fn work_once(
     if let Some(why) = memory_cut {
         report.info(&format!("  {why}"));
     }
+    let free = desk.as_ref().map_or(usize::MAX, |desk| desk.free());
+    if free == 0 {
+        return Ok(0);
+    }
+    let width = width.min(free);
     // An error while collecting a batch must not strand the orders already claimed for it:
     // they are run (and so completed or failed in the ordinary way) before the error goes
     // on, and the one being claimed when it happened is let go of.
@@ -3514,7 +3528,9 @@ pub async fn work_once(
                 // interface contract the order builds to that the master has not locked,
                 // or another agent already working on the same files. Declined, not
                 // claimed - holding a claim on work nobody is doing would be the lie.
-                if let Some(reason) = start_hold(route, &config.agent, &task.order) {
+                if let Some(reason) = start_hold(route, &config.agent, &task.order)
+                    .or_else(|| nothing_to_run(route, &task, &finished))
+                {
                     // A hardware hold is put to the master as one tap with its dry-run line.
                     if let Err(error) =
                         ferryman_channel::hardware::ask(route, &identity, &task.order)
@@ -3535,7 +3551,12 @@ pub async fn work_once(
                 // improvement order, nothing the engine policy allows, or this machine is
                 // not one it names: leave it for a machine that can, rather than claim it
                 // and sit on it.
-                if next_engine(route, config, &task, &[]).is_err() {
+                //
+                // Asked with the engines this order may no longer use left out, as the run
+                // itself asks. Without them an order only a spent engine could do was claimed
+                // and let go of every poll: 43,000 claims on one machine in a week (9-16 Dec).
+                if next_engine(route, config, &task, &barred_engines(route, config, &task)).is_err()
+                {
                     continue;
                 }
                 if held_ahead > width {
@@ -3569,6 +3590,10 @@ pub async fn work_once(
                 held_ahead += 1;
                 batch.push(task);
                 if batch.len() >= width {
+                    if desk.is_some() {
+                        // The rest is looked at again next pass, against what is running then.
+                        break;
+                    }
                     let done =
                         run_batch(route, config, &identity, std::mem::take(&mut batch), report)
                             .await;
@@ -3582,8 +3607,21 @@ pub async fn work_once(
             TaskState::Claimed { .. }
             | TaskState::ChangesRequested { .. }
             | TaskState::Stale { .. } => {
+                // Sent back, and no engine that may redo it can work now: it waits. One with
+                // no engine left at all goes on, to be stopped for a person.
+                let barred = barred_engines(route, config, &task);
+                if matches!(task.state(), TaskState::ChangesRequested { .. })
+                    && barred.len() < config.engines.len()
+                    && next_engine(route, config, &task, &barred).is_err()
+                {
+                    continue;
+                }
                 batch.push(task);
                 if batch.len() >= width {
+                    if desk.is_some() {
+                        // The rest is looked at again next pass, against what is running then.
+                        break;
+                    }
                     let done =
                         run_batch(route, config, &identity, std::mem::take(&mut batch), report)
                             .await;
@@ -3615,8 +3653,76 @@ pub async fn work_once(
             _ => {}
         }
     }
+    let _seats = desk.as_ref().map(|desk| desk.seat(batch.len()));
+    drop(turn);
     acted += run_batch(route, config, &identity, batch, report).await;
     Ok(acted)
+}
+
+/// The engines this order may not be handed to: those whose work on it was sent back, and
+/// those that started this revision twice and finished neither.
+fn barred_engines(route: &ProjectRoute, config: &AgentConfig, task: &Task) -> Vec<String> {
+    let sent_back = task.reviews.iter().filter(|r| !r.accepted).count();
+    let mut barred = rework_excluded(config, task, sent_back);
+    for name in crate::engines::worn_out(&config.agent, &run_key(route, task), chrono::Utc::now()) {
+        if !barred.contains(&name) {
+            barred.push(name);
+        }
+    }
+    barred
+}
+
+/// What an order's runs are counted under: the project, the order and the revision.
+fn run_key(route: &ProjectRoute, task: &Task) -> String {
+    format!(
+        "{}/{}/{}",
+        route.project_id,
+        task.order.id,
+        task.latest_revision().unwrap_or(0)
+    )
+}
+
+fn task_words(task: &Task) -> Option<String> {
+    let text = task.order.payload.get("task")?.as_str()?;
+    let words = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!words.is_empty()).then_some(words)
+}
+
+/// The exact tasks of this project whose work an engine did and a reviewer accepted in the
+/// last week, each with the order that did it.
+fn finished_tasks(tasks: &[Task]) -> HashMap<String, (String, chrono::DateTime<chrono::Utc>)> {
+    let since = chrono::Utc::now() - chrono::Duration::days(7);
+    tasks
+        .iter()
+        .filter_map(|task| {
+            let done = task.reviews.iter().find(|review| {
+                review.accepted
+                    && review.reviewed_at > since
+                    && task.results.iter().any(|result| {
+                        result.revision == review.revision && result.payload.get("engine").is_some()
+                    })
+            })?;
+            Some((task_words(task)?, (task.order.id.clone(), done.reviewed_at)))
+        })
+        .collect()
+}
+
+/// Why starting this order would be a wasted run: the project's checkout is not on this
+/// machine, or the same task, word for word, was accepted after this one was written.
+fn nothing_to_run(
+    route: &ProjectRoute,
+    task: &Task,
+    finished: &HashMap<String, (String, chrono::DateTime<chrono::Utc>)>,
+) -> Option<String> {
+    if !route.workspace.is_dir() {
+        return Some(format!(
+            "this project's checkout is not here ({})",
+            route.workspace.display()
+        ));
+    }
+    let (by, at) = finished.get(&task_words(task)?)?;
+    (*by != task.order.id && *at > task.order.created_at)
+        .then_some(format!("the same task was done and accepted as {by}"))
 }
 
 /// Run the orders a pass has claimed: one on its own as [`attempt`] always has, or - when
@@ -4738,11 +4844,7 @@ async fn attempt(
     }
     // Never a third run on an engine that started this revision twice and finished neither,
     // however they ended - an error, a timeout, or the worker dying under it.
-    let run_key = format!(
-        "{}/{id}/{}",
-        route.project_id,
-        task.latest_revision().unwrap_or(0)
-    );
+    let run_key = run_key(route, task);
     tried.extend(crate::engines::worn_out(
         &config.agent,
         &run_key,
@@ -6117,6 +6219,12 @@ async fn collect_evidence(
         .get("task")
         .and_then(|t| t.as_str())
         .map_or_else(|| task.order.payload.to_string(), str::to_string);
+    // A hash a reviewer quoted back is the reviewer's, not a new claim.
+    let order = task
+        .reviews
+        .iter()
+        .filter_map(|review| review.notes.as_deref())
+        .fold(order, |text, notes| format!("{text}\n{notes}"));
     evidence::check_claimed_commits(&mut found, workdir, answer, &order);
     if evidence::is_verification(&task.order.payload) {
         evidence::cite(&mut found, workdir, answer);
@@ -8908,9 +9016,11 @@ mod tests {
         (route, config)
     }
 
-    /// A worker config that runs an engine which does not exist: the order is claimed and
-    /// handed over, and nothing runs. What a test sees is whether it was claimed.
-    const NO_ENGINE: &str = "agent = \"wisp\"\ncommand = \"ferryman-no-such-engine\"\n\
+    /// A worker config whose engine starts and fails at once: the order is claimed and
+    /// handed over, and nothing is done. What a test sees is whether it was claimed. (For an
+    /// engine that is not installed nothing is claimed at all.)
+    const NO_ENGINE: &str = "agent = \"wisp\"\ncommand = \"git\"\n\
+         args = [\"ferryman-no-such-command\", \"{prompt}\"]\n\
          pause_while_active = \"false\"\nmin_free_ram_mb = \"0\"\n";
 
     fn boss() -> AgentIdentity {
@@ -9421,16 +9531,11 @@ mod tests {
 
     #[tokio::test]
     async fn the_read_receipt_is_written_before_the_engine_is_started() {
-        // The engine here does not exist, so it never runs: a read receipt that is
-        // present afterwards was written before the hand-off, not after it.
+        // The engine here fails as it starts: a read receipt that is present afterwards was
+        // written before the hand-off, not after it.
         hermetic_machine();
         let comms = tempfile::tempdir().unwrap();
-        let (route, config) = channel_with_order_for_wisp(
-            comms.path(),
-            "t-read-first",
-            "agent = \"wisp\"\ncommand = \"ferryman-no-such-engine\"\n\
-             pause_while_active = \"false\"\nmin_free_ram_mb = \"0\"\n",
-        );
+        let (route, config) = channel_with_order_for_wisp(comms.path(), "t-read-first", NO_ENGINE);
 
         work_once(&route, &config, &crate::Silent).await.unwrap();
 
@@ -10905,6 +11010,104 @@ engine.coder.model = "big-coder"
                 .count()
         };
         assert_eq!((kinds("claim"), kinds("result")), (4, 4));
+    }
+
+    /// 16 Dec: four projects waited 80 minutes behind one job of a fifth. At a desk they run
+    /// beside each other, and the desk's width still caps the whole worker.
+    #[tokio::test]
+    async fn projects_at_one_desk_run_together_and_share_its_width() {
+        hermetic_machine();
+        let (one, two) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let config = swarm_config("desk", None, false);
+        let (a, a_config) = swarm_channel(one.path(), "dk-a", &[], &config);
+        let (b, b_config) = swarm_channel(two.path(), "dk-b", &[], &config);
+        let pass = |desk: &Arc<crate::desk::Desk>, route: &ProjectRoute, config: &AgentConfig| {
+            let (route, config) = (route.clone(), config.clone());
+            crate::desk::DESK.scope(desk.clone(), async move {
+                work_once(&route, &config, &crate::Silent).await.unwrap()
+            })
+        };
+        let desk = crate::desk::Desk::new(2);
+        let full = desk.seat(2);
+        assert_eq!(
+            pass(&desk, &a, &a_config).await,
+            0,
+            "no place, nothing claimed"
+        );
+        assert!(
+            ferryman_channel::read_task(&a, "dk-a")
+                .unwrap()
+                .claims
+                .is_empty()
+        );
+        drop(full);
+
+        let done = tokio::join!(pass(&desk, &a, &a_config), pass(&desk, &b, &b_config));
+        assert_eq!(done, (1, 1));
+        let runs = runs_of("desk");
+        assert!(
+            overlap_in_time(run_for(&runs, "dk-a"), run_for(&runs, "dk-b")),
+            "one project waited for the other: {runs:?}"
+        );
+        assert_eq!(desk.free(), 1, "both places came back");
+    }
+
+    /// grouchly, 16 Dec: an engine that was not installed was handed order after order.
+    #[tokio::test]
+    async fn an_order_is_not_claimed_for_an_engine_that_is_not_installed() {
+        hermetic_machine();
+        let comms = tempfile::tempdir().unwrap();
+        let (route, config) = channel_with_order_for_wisp(
+            comms.path(),
+            "t-none",
+            "agent = \"wisp\"\ncommand = \"ferryman-no-such-engine\"\n\
+             pause_while_active = \"false\"\nmin_free_ram_mb = \"0\"\n",
+        );
+        work_once(&route, &config, &crate::Silent).await.unwrap();
+        let task = ferryman_channel::read_task(&route, "t-none").unwrap();
+        assert!(task.claims.is_empty(), "{:?}", task.claims);
+    }
+
+    /// An order whose exact task was accepted after it was written is not paid for twice.
+    #[tokio::test]
+    async fn a_task_already_done_under_another_order_is_not_run_again() {
+        hermetic_machine();
+        let comms = tempfile::tempdir().unwrap();
+        let (route, config) = swarm_channel(
+            comms.path(),
+            "dup-a",
+            &[],
+            &swarm_config("dup", None, false),
+        );
+        let mut again = order("dup-b");
+        again.project_id = route.project_id.clone();
+        again.issued_by = "boss".into();
+        again.assigned_to = Some("wisp".into());
+        again.payload = json!({ "task": "task  dup-a" });
+        boss().sign_order(&mut again);
+        ferryman_channel::issue_order(&route, &again).unwrap();
+        let task = ferryman_channel::read_task(&route, "dup-b").unwrap();
+        let done = |by: &str, at: chrono::DateTime<chrono::Utc>| {
+            HashMap::from([("task dup-a".to_string(), (by.to_string(), at))])
+        };
+        let later = again.created_at + chrono::Duration::minutes(5);
+        let why = nothing_to_run(&route, &task, &done("dup-a", later)).expect("held");
+        assert!(why.contains("dup-a"), "{why}");
+        let before = again.created_at - chrono::Duration::minutes(5);
+        assert_eq!(
+            nothing_to_run(&route, &task, &done("dup-a", before)),
+            None,
+            "asked for again"
+        );
+        assert_eq!(
+            nothing_to_run(&route, &task, &done("dup-b", later)),
+            None,
+            "itself"
+        );
+        let mut gone = route.clone();
+        gone.workspace = comms.path().join("not-here");
+        assert!(nothing_to_run(&gone, &task, &HashMap::new()).is_some());
+        drop(config);
     }
 
     /// The policy's width caps the claims of a role across the fleet: a worker allowed to

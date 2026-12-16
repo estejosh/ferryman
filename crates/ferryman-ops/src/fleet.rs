@@ -457,8 +457,9 @@ fn has_urgent_work(route: &ProjectRoute) -> bool {
 /// whose roster already lists exactly this key. It copies a key between two directories of
 /// one machine; it mints nothing and replaces nothing.
 ///
-/// One config for all of them, so one `max_parallel` is the whole worker's budget: a pass
-/// works one channel at a time, and each claims at most that many orders.
+/// One config for all of them, so one `max_parallel` is the whole worker's budget: the
+/// projects run beside each other and share it ([`crate::desk`]). A walled project
+/// ([`ferryman_channel::wall`]) is worked by a process of its own, one order at a time.
 #[must_use]
 pub fn serve(plan: WorkerPlan, identity: &AgentIdentity, config: &AgentConfig) -> Fleet {
     let mut served = Vec::new();
@@ -481,6 +482,7 @@ pub fn serve(plan: WorkerPlan, identity: &AgentIdentity, config: &AgentConfig) -
                 let declared = policy::read(&route.workspace, &route.attachment);
                 config.preamble =
                     policy::with_policy(config.preamble.as_deref(), &route.project_id, &declared);
+                wall_in(&route, &mut config);
                 served.push((*route, config));
             }
             Standing::Skips(why) => skipped.push((row.channel, format!("{}: {why}", row.project))),
@@ -499,6 +501,33 @@ pub fn serve(plan: WorkerPlan, identity: &AgentIdentity, config: &AgentConfig) -
         served,
         skipped,
         notes,
+    }
+}
+
+/// The client wall, in the config a project is worked with: what every agent is told, and for
+/// a walled project one order at a time and no folder but its own. An engine's `--add-dir` is
+/// usually every checkout on the machine.
+fn wall_in(route: &ProjectRoute, config: &mut AgentConfig) {
+    let notice = ferryman_channel::wall::notice(route);
+    config.preamble = Some(match config.preamble.take() {
+        Some(rest) => format!("{notice}\n\n{rest}"),
+        None => notice.to_string(),
+    });
+    if !ferryman_channel::wall::walled(route) {
+        return;
+    }
+    config.max_parallel = 1;
+    let own = route.workspace.to_string_lossy().into_owned();
+    let narrow = |args: &mut Vec<String>| {
+        for at in 1..args.len() {
+            if args[at - 1] == "--add-dir" {
+                args[at].clone_from(&own);
+            }
+        }
+    };
+    narrow(&mut config.args);
+    for engine in &mut config.engines {
+        narrow(&mut engine.args);
     }
 }
 

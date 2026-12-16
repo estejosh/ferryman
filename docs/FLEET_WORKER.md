@@ -22,10 +22,18 @@ ferry agent run --all-projects               # do it
 
 It runs as the identity and engine config of that one `agent.toml`, for every project in
 the ferry root (`ferry root show`), or in the root that `--comms <folder>` points into. The
-engines, the router and `max_parallel` are the config's and are shared: a pass works one
-project at a time and each claims at most `max_parallel` orders, so `max_parallel = "4"` is
-four orders at once across all projects, not four per project. A project's own `agent.toml`
-is not read.
+engines, the router and `max_parallel` are the config's and are shared: projects run beside
+each other, and `max_parallel = "4"` is four orders at once across all of them, not four per
+project. No project takes the last place, so a long job never holds up the rest. A project's
+own `agent.toml` is not read.
+
+**Walled projects.** Put an empty file named `WALLED` in a project's channel to keep its work
+apart (an `ONLY_AGENTS` file, or a checkout under the root's `law` folder, does the same).
+The worker then never opens its orders: it starts a process of its own for that project
+(`ferry agent lane`), which runs them one at a time with no folder but the project's. Add
+`# only here` after a name in `ONLY_AGENTS` to keep that agent out of every other project.
+The wall separates processes, prompts and folders. It is not an operating-system sandbox:
+engines run as the same user.
 
 Each pass visits the projects in the fleet's focus order (focus first, then normal, then background, then paused; see FOCUS.md), and an improvement order in a background or paused project is held as usual.
 

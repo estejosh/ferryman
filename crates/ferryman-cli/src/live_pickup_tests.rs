@@ -13,7 +13,9 @@ use ferryman_channel::{AgentIdentity, AgentRoute, ProjectRoute};
 use ferryman_ops::Progress;
 use ferryman_ops::agent::AgentConfig;
 
-use super::{Propagation, Reevaluate, reconcile_manifest, take_newly_approved, told_at_startup};
+use super::{
+    Busy, Propagation, Reevaluate, reconcile_manifest, take_newly_approved, told_at_startup,
+};
 
 fn local_project(
     root: &Root,
@@ -120,7 +122,13 @@ fn running_worker_picks_up_added_and_moved_projects_on_one_pass() {
         .repo = Some(moved.clone());
     fs::write(root.manifest_path(), serde_json::to_vec(&manifest).unwrap()).unwrap();
     local_project(&root, dir.path(), "new", &master, &worker);
-    reconcile_manifest(&reevaluate, &mut fleet, &mut locks, None, &said);
+    reconcile_manifest(
+        &reevaluate,
+        (&mut fleet, &Busy::default()),
+        &mut locks,
+        None,
+        &said,
+    );
     take_newly_approved(&reevaluate, &mut fleet, &mut locks, &mut told, None, &said);
     assert_eq!(fleet.served.len(), 2, "{:?}", said.0.borrow());
     assert!(
@@ -139,11 +147,23 @@ fn running_worker_picks_up_added_and_moved_projects_on_one_pass() {
     assert!(said.has("old moved") && said.has("now serving new"));
 
     fs::write(root.manifest_path(), b"invalid").unwrap();
-    reconcile_manifest(&reevaluate, &mut fleet, &mut locks, None, &said);
+    reconcile_manifest(
+        &reevaluate,
+        (&mut fleet, &Busy::default()),
+        &mut locks,
+        None,
+        &said,
+    );
     assert_eq!(fleet.served.len(), 2);
     manifest.projects.clear();
     fs::write(root.manifest_path(), serde_json::to_vec(&manifest).unwrap()).unwrap();
-    reconcile_manifest(&reevaluate, &mut fleet, &mut locks, None, &said);
+    reconcile_manifest(
+        &reevaluate,
+        (&mut fleet, &Busy::default()),
+        &mut locks,
+        None,
+        &said,
+    );
     assert!(fleet.served.is_empty() && locks.is_empty());
     assert!(said.has("removed from the manifest"));
 }

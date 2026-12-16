@@ -3121,6 +3121,17 @@ enum LeaseAction {
 #[derive(Subcommand, Clone)]
 /// The agentic loop. Every one of these runs unattended and needs no terminal.
 enum Agent {
+    /// Work one walled project in a process of its own. The all-projects worker starts it.
+    #[command(hide = true)]
+    Lane {
+        #[arg(long)]
+        project: String,
+        /// The worker's own project folder, for its identity and engines.
+        #[arg(long)]
+        workspace: PathBuf,
+        #[arg(long)]
+        once: bool,
+    },
     /// Pick up work, run the configured agent CLI on it, submit a signed result.
     Run {
         #[arg(long)]
@@ -9067,8 +9078,9 @@ fn keep_syncthing_up(report: &impl ferryman_ops::Progress) {
 
 /// Watch the channels in `fleet`, until stopped or after one pass.
 ///
-/// The loop `--comms` and `--all-projects` share: one worker lock per channel, one pass
-/// over every channel in turn (so one `max_parallel` is the whole worker's budget), the
+/// The loop `--comms` and `--all-projects` share: one worker lock per channel, a pass
+/// over each channel beside the others (they share one `max_parallel`), a process of its own
+/// for each walled project, the
 /// weekly improvement loop for those that ask for it, and self-update between passes.
 ///
 /// `serving_everywhere` is `--all-projects`: one worker over many projects it did not each
@@ -9197,6 +9209,21 @@ async fn run_fleet(
         }
     }
     fleet.served = taken;
+    if !serving_everywhere && fleet.served.len() > 1 {
+        // Only the all-projects worker gives a walled project a process of its own.
+        fleet.served.retain(|(route, _)| {
+            let walled = ferryman_channel::wall::walled(route);
+            if walled {
+                locks.remove(&route.project_id);
+                report.warn(&format!(
+                    "  not watching {}: it is walled, so it is never worked beside other \
+                     projects; run a worker with --workspace for it alone, or --all-projects",
+                    route.project_id
+                ));
+            }
+            !walled
+        });
+    }
     if !contested.is_empty() {
         bail!(
             "another worker on this machine is already watching {} as the same \
@@ -9388,6 +9415,19 @@ async fn run_fleet(
         .unwrap_or_default();
     let mut home_pass = fleethome::WorkerPass::default();
     let mut propagation = Propagation::default();
+    // Each project's pass runs on its own, so a long job in one never holds up the others.
+    let desk = ferryman_ops::desk::Desk::new(
+        fleet
+            .served
+            .iter()
+            .map(|(_, config)| config.max_parallel)
+            .max()
+            .unwrap_or(1),
+    );
+    let busy = Busy::default();
+    let mut lanes = Lanes::default();
+    // Why this worker is to stop once what it is running has finished.
+    let mut leaving: Option<String> = None;
     loop {
         // The fleet folder (ADR 0026): publish this machine's entries, say what the fleet has
         // said, and act on what the master ordered. Best-effort: it never stops the work.
@@ -9409,16 +9449,14 @@ async fn run_fleet(
                 .iter()
                 .map(|(route, _)| route.project_id.clone())
                 .collect();
-            if let fleethome::Next::Stop(why) = home_pass.run(&engines, &projects, report).await {
-                if restart::ask() {
-                    report.info(&format!("restarting so the next start is fresh: {why}"));
-                    return Ok(());
-                }
-                report.warn(&format!(
-                    "not restarting ({why}): either this worker has already restarted {} times \
-                     in the last hour or there is nowhere to keep that count, so it carries on",
-                    restart::MAX_PER_HOUR
+            if leaving.is_none()
+                && let fleethome::Next::Stop(why) = home_pass.run(&engines, &projects, report).await
+            {
+                report.info(&format!(
+                    "restarting so the next start is fresh, once {} running project(s) finish: {why}",
+                    busy.count()
                 ));
+                leaving = Some(why.to_owned());
             }
         }
         // Keeping a long-running worker current.
@@ -9438,15 +9476,21 @@ async fn run_fleet(
         // a supervisor with `Restart=always` brings it straight back on the new
         // version. Without a supervisor it stays stopped, which is why this says
         // so rather than exiting silently.
-        if update::update_and_hand_over().await {
+        if leaving.is_none() && update::update_and_hand_over().await {
+            report.info("updated on disk; restarting on the new version once running work ends");
+            leaving = Some("updated on disk".to_owned());
+        }
+        // Nothing new starts while leaving, so this is reached within one job's budget. The
+        // lanes finish their own job and exit when this process lets go of them.
+        if busy.count() == 0
+            && let Some(why) = leaving.take()
+        {
             if restart::ask() {
-                report.info("updated on disk; restarting on the new version");
                 return Ok(());
             }
             report.warn(&format!(
-                "updated on disk, but this worker has already restarted {} times in the last \
-                 hour (or has nowhere to keep that count), so it carries on with the version \
-                 it is running until its next start",
+                "not restarting ({why}): either this worker has already restarted {} times in \
+                 the last hour or there is nowhere to keep that count, so it carries on",
                 restart::MAX_PER_HOUR
             ));
         }
@@ -9497,7 +9541,7 @@ async fn run_fleet(
             propagation.run(reevaluate, report).await;
             reconcile_manifest(
                 reevaluate,
-                &mut fleet,
+                (&mut fleet, &busy),
                 &mut locks,
                 live_lane.as_ref(),
                 report,
@@ -9598,27 +9642,40 @@ async fn run_fleet(
                 continue;
             }
             expire_when_due(route, expiry_pass, report);
-            serve_asks(route, config, report).await;
-            match agent::work_once(route, config, report).await {
-                Ok(0) => {}
-                Ok(count) => {
-                    report.info(&format!("did {count} task(s) on {}", route.project_id));
+            // A walled project is never opened here: its own process works it.
+            if serving_everywhere && ferryman_channel::wall::walled(route) {
+                ferryman_channel::wall::mark(route);
+                if leaving.is_none()
+                    && let Some(home) = reevaluate.as_ref().map(|r| r.home.as_path())
+                {
+                    locks.remove(&route.project_id);
+                    lanes.keep(route, &config.agent, home, once, report);
                 }
-                // One project's failure must not stop the other eighteen being
-                // watched: a broken credential in one channel is not a reason to
-                // stop reading the rest.
-                Err(error) => report.warn(&format!(
-                    "{} failed, will retry: {error:#}",
-                    route.project_id
-                )),
+                continue;
             }
+            if leaving.is_some() {
+                continue;
+            }
+            let Some(place) = busy.enter(&route.project_id) else {
+                continue;
+            };
+            let (route, config, desk) = (route.clone(), config.clone(), desk.clone());
+            let runtime = tokio::runtime::Handle::current();
+            tokio::task::spawn_blocking(move || {
+                let _place = place;
+                let report = worker_progress();
+                runtime.block_on(
+                    ferryman_ops::desk::DESK.scope(desk, project_pass(&route, &config, &report)),
+                );
+            });
         }
         // The weekly improvement loop, for the channels whose agent.toml asks
         // for it. At most hourly, and cheap when nothing is due.
         let improving: Vec<_> = fleet
             .served
             .iter()
-            .filter(|(_, config)| config.improve)
+            // A walled project is not read beside others, so it has no improvement loop here.
+            .filter(|(route, config)| config.improve && !ferryman_channel::wall::walled(route))
             // The loop waits while the person is at this machine; it is theirs to
             // use first. `ferry improve run` by hand is never held back.
             .filter(|(_, config)| {
@@ -9627,7 +9684,10 @@ async fn run_fleet(
             })
             .cloned()
             .collect();
-        if !improving.is_empty() && ferryman_ops::improve::hourly_due(chrono::Utc::now()) {
+        if leaving.is_none()
+            && !improving.is_empty()
+            && ferryman_ops::improve::hourly_due(chrono::Utc::now())
+        {
             for line in ferryman_ops::improve::run_focused(
                 &improving,
                 ferryman_ops::improve::DEFAULT_MAX,
@@ -9641,9 +9701,180 @@ async fn run_fleet(
             }
         }
         if once {
+            while busy.count() > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            lanes.wait();
             break;
         }
         tokio::time::sleep(poll).await;
+    }
+    Ok(())
+}
+
+/// One pass over one project: its questions, then its orders.
+async fn project_pass(
+    route: &ferryman_channel::ProjectRoute,
+    config: &agent::AgentConfig,
+    report: &dyn ferryman_ops::Progress,
+) {
+    serve_asks(route, config, report).await;
+    match agent::work_once(route, config, report).await {
+        Ok(0) => {}
+        Ok(count) => report.info(&format!("did {count} task(s) on {}", route.project_id)),
+        // One project's failure must not stop the others being watched: a broken credential
+        // in one channel is not a reason to stop reading the rest.
+        Err(error) => report.warn(&format!(
+            "{} failed, will retry: {error:#}",
+            route.project_id
+        )),
+    }
+}
+
+/// The projects with a pass running now.
+#[derive(Clone, Default)]
+struct Busy(std::sync::Arc<std::sync::Mutex<std::collections::BTreeSet<String>>>);
+
+impl Busy {
+    fn set(&self) -> std::sync::MutexGuard<'_, std::collections::BTreeSet<String>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+    fn count(&self) -> usize {
+        self.set().len()
+    }
+    fn has(&self, project: &str) -> bool {
+        self.set().contains(project)
+    }
+    /// Mark `project` as running until the returned value drops (a panic included), or None
+    /// when it already is.
+    fn enter(&self, project: &str) -> Option<BusyPlace> {
+        self.set()
+            .insert(project.to_owned())
+            .then(|| BusyPlace(self.clone(), project.to_owned()))
+    }
+}
+
+struct BusyPlace(Busy, String);
+
+impl Drop for BusyPlace {
+    fn drop(&mut self) {
+        self.0.set().remove(&self.1);
+    }
+}
+
+/// The processes that work the walled projects, one each (see `ferryman_channel::wall`).
+/// Dropping them closes their standard input, which tells each to finish its job and exit.
+#[derive(Default)]
+struct Lanes(std::collections::BTreeMap<String, (std::process::Child, std::time::Instant)>);
+
+/// A lane that ended is started again no sooner than this after it was last started.
+const LANE_AGAIN: std::time::Duration = std::time::Duration::from_secs(60);
+
+impl Lanes {
+    fn keep(
+        &mut self,
+        route: &ferryman_channel::ProjectRoute,
+        agent: &str,
+        home: &std::path::Path,
+        once: bool,
+        report: &impl ferryman_ops::Progress,
+    ) {
+        // Closed to this worker's agent: there is nothing it could claim.
+        if !ferryman_channel::may_work_in(route, agent) {
+            return;
+        }
+        if let Some((child, started)) = self.0.get_mut(&route.project_id) {
+            if matches!(child.try_wait(), Ok(None)) || started.elapsed() < LANE_AGAIN {
+                return;
+            }
+        } else {
+            report.info(&format!(
+                "{} is walled: a process of its own works it",
+                route.project_id
+            ));
+        }
+        let started = std::env::current_exe().and_then(|ferry| {
+            let mut command = ferryman_channel::proc::command(ferry);
+            command
+                .args(["agent", "lane", "--project", &route.project_id])
+                .arg("--workspace")
+                .arg(home.parent().unwrap_or(home));
+            if once {
+                command.arg("--once");
+            }
+            command
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+        });
+        match started {
+            Ok(child) => {
+                self.0
+                    .insert(route.project_id.clone(), (child, std::time::Instant::now()));
+            }
+            Err(error) => report.warn(&format!(
+                "{}: its own process could not start, so it is not worked: {error}",
+                route.project_id
+            )),
+        }
+    }
+
+    fn wait(&mut self) {
+        for (child, _) in self.0.values_mut() {
+            let _ = child.wait();
+        }
+    }
+}
+
+/// Work one walled project in this process and no other: the project's lock, its orders one
+/// at a time. Ends after the job in hand once the worker that started it closes its input.
+async fn run_lane(
+    fleet: agent::Fleet,
+    project: &str,
+    once: bool,
+    report: &dyn ferryman_ops::Progress,
+) -> Result<()> {
+    let mut served: Vec<_> = fleet
+        .served
+        .into_iter()
+        .filter(|(route, _)| route.project_id == project)
+        .collect();
+    let Some((route, config)) = served.first() else {
+        bail!("{project} is not served by this worker");
+    };
+    if !ferryman_channel::wall::walled(route) {
+        bail!("{project} is not walled; the worker for every project serves it");
+    }
+    let Some(_lock) = agent::WorkerLock::take(&route.attachment, &config.agent)? else {
+        bail!("another process is already working {project}");
+    };
+    report.info(&format!("{project}: working it in its own process"));
+    let over = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    if !once {
+        let over = over.clone();
+        std::thread::spawn(move || {
+            let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink());
+            over.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+    }
+    let ended = || over.load(std::sync::atomic::Ordering::SeqCst);
+    while !ended() {
+        ferryman_ops::fleet::refresh_rosters(&mut served);
+        let (route, config) = &served[0];
+        if let Some(why) = ferryman_ops::fleet::no_longer_served(route, config) {
+            bail!("{project} is not worked: {why}");
+        }
+        project_pass(route, config, report).await;
+        if once {
+            break;
+        }
+        let next = std::time::Instant::now() + config.poll;
+        while !ended() && std::time::Instant::now() < next {
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        }
     }
     Ok(())
 }
@@ -9836,7 +10067,7 @@ fn expire_when_due(
 /// An unreadable manifest is not an instruction to drop the entire fleet.
 fn reconcile_manifest(
     reevaluate: &Reevaluate,
-    fleet: &mut agent::Fleet,
+    (fleet, busy): (&mut agent::Fleet, &Busy),
     locks: &mut std::collections::BTreeMap<String, agent::WorkerLock>,
     lane: Option<&lane::LiveLane>,
     report: &impl ferryman_ops::Progress,
@@ -9850,6 +10081,10 @@ fn reconcile_manifest(
         return;
     };
     fleet.served.retain(|(route, config)| {
+        // Its lock and its checkout stay until what is running in it has finished.
+        if busy.has(&route.project_id) {
+            return true;
+        }
         let entry = manifest
             .projects
             .iter()
@@ -10000,6 +10235,19 @@ async fn agent_command(command: Agent) -> Result<()> {
         ferryman_channel::route_for(&start)
     };
     match command {
+        Agent::Lane {
+            project,
+            workspace,
+            once,
+        } => {
+            let home = route_for(Some(workspace))?;
+            let config = agent::AgentConfig::load(&home.attachment)?;
+            let root = ferryman_channel::ferry::find_root().context("no ferry root found")?;
+            let (plan, identity) =
+                ferryman_ops::fleet::plan_worker(&root, &home.attachment, &config)?;
+            let fleet = ferryman_ops::fleet::serve(plan, &identity, &config);
+            run_lane(fleet, &project, once, &worker_progress()).await?;
+        }
         Agent::Run {
             workspace,
             comms,
