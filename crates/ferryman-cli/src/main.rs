@@ -355,6 +355,12 @@ enum Command {
         #[arg(long)]
         layout: bool,
     },
+    /// Require signed grants in this checkout's channel bridge configuration.
+    RequireGrants {
+        /// The project directory. Defaults to where you are.
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+    },
     /// Hand finished work in, and (as the head) review and push it.
     ///
     /// A worker does not push. It hands its commits in as a signed patch in the synced
@@ -4941,6 +4947,19 @@ async fn run(cli: Cli) -> Result<()> {
                     );
                 }
             }
+        }
+        Command::RequireGrants { workspace } => {
+            let start = match workspace {
+                Some(path) => path,
+                None => std::env::current_dir().context("read the current directory")?,
+            };
+            let route = ferryman_channel::load_route(&start.join(".ferryman"))?;
+            let changed = ferryman_channel::set_grants_required(&start.join(".ferryman"))?;
+            println!(
+                "{}: grants required{}",
+                route.project_id,
+                if changed { "" } else { " (already set)" }
+            );
         }
         Command::Doctor {
             workspace,

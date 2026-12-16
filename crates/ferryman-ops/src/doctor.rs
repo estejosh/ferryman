@@ -584,14 +584,16 @@ pub fn examine(start: &Path) -> Report {
     let operators = ferryman_channel::read_agent_roster(&route.communications)
         .map(|roster| roster.iter().filter(|a| a.role == "operator").count())
         .unwrap_or(0);
-    if !route.requires_grants() && operators > 1 {
+    if route.requires_grants() {
+        checks.push(check("grants", true, false, "required".to_string()));
+    } else if operators > 1 {
         checks.push(check(
             "grants",
             false,
             false,
             format!(
-                "open, with {operators} operators on the roster - set grants = \"required\" \
-                 in bridge.toml (inviting from the dashboard does this)"
+                "open, with {operators} operators on the roster - run ferry require-grants \
+                 on each machine (inviting from the dashboard sets it locally)"
             ),
         ));
     }
@@ -1016,6 +1018,20 @@ mod tests {
         assert_eq!(report.checks.len(), 1);
         assert!(!report.ready);
         assert_eq!(report.checks[0].name, "channel");
+    }
+
+    #[test]
+    fn required_grants_are_visible_as_a_successful_check() {
+        let dir = crate::enable::tests_support::enabled_project("ferryman-no-such-engine-grants");
+        ferryman_channel::set_grants_required(&dir.join(".ferryman")).unwrap();
+        let report = examine(&dir);
+        let grants = report
+            .checks
+            .iter()
+            .find(|check| check.name == "grants")
+            .unwrap();
+        assert!(grants.ok);
+        assert_eq!(grants.detail, "required");
     }
 
     /// The check that used to be confidently wrong.
