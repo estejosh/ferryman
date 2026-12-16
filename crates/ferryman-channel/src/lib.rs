@@ -72,6 +72,7 @@ pub mod product;
 pub mod project_path;
 pub mod quantly;
 pub mod questions;
+pub mod reach;
 pub mod readcache;
 pub mod receipts;
 pub mod recipient;

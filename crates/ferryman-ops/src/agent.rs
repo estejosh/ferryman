@@ -3300,6 +3300,8 @@ pub fn start_hold(
 ) -> Option<String> {
     // A hardware action (flashing, power, root) waits for the master's tap (q190).
     ferryman_channel::hardware::hold_reason(route, order)
+        // A project's files are on another machine, and nobody is assigned: leave it there.
+        .or_else(|| ferryman_channel::reach::hold_reason(order))
         .or_else(|| ferryman_channel::interface::hold_reason(route, order))
         .or_else(|| {
             ferryman_channel::overlap::claim_hold(route, order)
@@ -6457,6 +6459,8 @@ pub async fn review_where(
     // a machine it names. Asked once per pass, not per task.
     let background = policy_allows(route, config);
     let mut left_for_policy = 0;
+    // What judges: the configured command, until it fails and another engine gives a verdict.
+    let mut judge_with = config.clone();
     for task in ferryman_channel::list_tasks(route)? {
         // A refuted result on an order that asks for review is still owed a verdict:
         // it is sent back, on its evidence, so the next revision can be done.
@@ -6548,7 +6552,17 @@ pub async fn review_where(
         }
         // One unreadable verdict is that result's problem, not the pass's: it stays waiting
         // and the next result is judged. An engine that is down still ends the pass.
-        match judge(route, config, &identity, &task, revision, report).await {
+        match judge(
+            route,
+            config,
+            &mut judge_with,
+            &identity,
+            &task,
+            revision,
+            report,
+        )
+        .await
+        {
             Ok(()) => acted += 1,
             Err(error) if error.downcast_ref::<EngineFault>().is_none() => {
                 report.warn(&format!(
@@ -6577,10 +6591,98 @@ pub async fn review_where(
     Ok(acted)
 }
 
+/// The engine asked for a verdict gave none: it would not start, refused, or is out of credit.
+/// Never an answer that could not be read, which is an answer.
+#[derive(Debug)]
+struct JudgeDown(String);
+
+impl std::fmt::Display for JudgeDown {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} gave no verdict", self.0)
+    }
+}
+
+/// Ask `using`'s engine for a verdict on one result.
+async fn ask_judge(
+    route: &ProjectRoute,
+    using: &AgentConfig,
+    prompt: &str,
+    id: &str,
+) -> Result<AgentRun> {
+    let name = || {
+        using
+            .active
+            .as_ref()
+            .map_or_else(|| using.command.clone(), |engine| engine.name.clone())
+    };
+    let (credentials, key) = engine_credentials(route, using)?;
+    let run = run_engine(
+        using,
+        &route.workspace,
+        prompt,
+        &credentials,
+        key.as_deref(),
+        None,
+    )
+    .await
+    .with_context(|| JudgeDown(name()))?;
+    count_use(
+        route,
+        using,
+        &using.engine(),
+        run.usage.or_else(|| engine_usage(&run.stdout)),
+        reported_cost(&run),
+    );
+    if run.ok {
+        return Ok(run);
+    }
+    if let Some(skip) = unavailable(using, &run) {
+        return Err(skip.into());
+    }
+    Err(anyhow::anyhow!(
+        "'{}' failed reviewing {id}: {}",
+        using.command,
+        engine_failure_detail(&run)
+    )
+    .context(JudgeDown(name())))
+}
+
+/// The next judge-tier engine to ask, under the same policy and shared limits as any work.
+fn next_judge(
+    route: &ProjectRoute,
+    config: &AgentConfig,
+    task: &Task,
+    tried: &[String],
+) -> Option<crate::engines::EngineSpec> {
+    let ledger = crate::engines::Ledger::load(&config.agent);
+    let now = chrono::Utc::now();
+    let urgent = task.order.priority == Some(ferryman_channel::Priority::High);
+    let (reserved, _) = crate::limits::held(&config.engines, &config.limits, &ledger, now, urgent);
+    let mut skip = tried.to_vec();
+    skip.extend(reserved.into_iter().map(|(name, _)| name));
+    let (policy, _) = ferryman_channel::policy::effective(&route.communications, &route.project_id);
+    crate::engines::pick_direct(
+        &config.engines,
+        &ledger,
+        now,
+        crate::engines::Tier::Judge,
+        &skip,
+        &policy,
+        (&config.agent, &ferryman_channel::receipts::machine_label()),
+    )
+    .cloned()
+}
+
 /// Judge one result and record the verdict, as far as the configured authority goes.
+///
+/// `judge_with` is asked first. When it gives no verdict the next judge engine is asked, and
+/// the one that answers stays in `judge_with` for the rest of the pass (16 Dec: the one
+/// configured command would not start, and every hand-in waited while other judges were up).
+/// A reviewer set to one engine, and an improvement, keep the engine the policy chose.
 async fn judge(
     route: &ProjectRoute,
     config: &AgentConfig,
+    judge_with: &mut AgentConfig,
     identity: &AgentIdentity,
     task: &Task,
     revision: u32,
@@ -6637,7 +6739,6 @@ async fn judge(
         };
         return record_verdict(route, config, identity, &id, revision, &verdict, report);
     }
-    let (credentials, key) = engine_credentials(route, config)?;
     // The reviewer sees the same peer roster, so it too can flag when another
     // agent was better suited to the work it is judging.
     let task_text = task
@@ -6648,35 +6749,44 @@ async fn judge(
         .map(str::to_string)
         .unwrap_or_else(|| task.order.payload.to_string());
     let roster = peer_roster_block(route, &config.agent, &task_text);
-    let run = run_engine(
-        config,
-        &route.workspace,
-        &review_prompt(config, task, revision, &roster),
-        &credentials,
-        key.as_deref(),
-        None,
-    )
-    .await?;
-    count_use(
-        route,
-        config,
-        &config.engine(),
-        run.usage.or_else(|| engine_usage(&run.stdout)),
-        reported_cost(&run),
-    );
-    if !run.ok {
-        if let Some(skip) = unavailable(config, &run) {
-            return Err(skip.into());
-        }
-        bail!(
-            "'{}' failed reviewing {id}: {}",
-            config.command,
-            engine_failure_detail(&run)
-        )
+    let prompt = review_prompt(config, task, revision, &roster);
+    let may_switch = config.active.is_none() && !crate::improve::is_improvement(task);
+    let mut using = if may_switch {
+        judge_with.clone()
+    } else {
+        config.clone()
+    };
+    let mut tried: Vec<String> = using.active.iter().map(|e| e.name.clone()).collect();
+    let run = loop {
+        let error = match ask_judge(route, &using, &prompt, &id).await {
+            Ok(run) => break run,
+            Err(error) => error,
+        };
+        let down = error.downcast_ref::<JudgeDown>().is_some()
+            || error
+                .downcast_ref::<crate::engines::Unavailable>()
+                .is_some();
+        let next = if may_switch && down {
+            next_judge(route, config, task, &tried)
+        } else {
+            None
+        };
+        let Some(engine) = next else {
+            return Err(error);
+        };
+        report.warn(&format!(
+            "  {id}: {error:#}; asking {} instead",
+            engine.name
+        ));
+        tried.push(engine.name.clone());
+        using = config.with_engine(&engine);
+    };
+    if may_switch {
+        judge_with.clone_from(&using);
     }
     let verdict =
         parse_verdict(&run.stdout).with_context(|| format!("could not read a verdict for {id}"))?;
-    record_verdict(route, config, identity, &id, revision, &verdict, report)
+    record_verdict(route, &using, identity, &id, revision, &verdict, report)
 }
 
 /// Write a verdict as a review or, when a person settles it, as a recommendation.
@@ -9832,6 +9942,62 @@ mod tests {
         for id in ["t-one", "t-two"] {
             let task = ferryman_channel::read_task(&route, id).unwrap();
             assert!(task.reviews.is_empty(), "{id}: {:?}", task.reviews);
+        }
+    }
+
+    /// 16 Dec: the configured command would not start, and hand-ins waited though other judges
+    /// were up. The next judge is asked; with none, or a reviewer set to one engine, it waits.
+    #[tokio::test]
+    async fn a_judge_that_will_not_start_hands_the_review_to_the_next_engine() {
+        hermetic_machine();
+        let comms = tempfile::tempdir().unwrap();
+        let (route, config) = channel_with_order_for_wisp(comms.path(), "t-seed", NO_ENGINE);
+        let boss = AgentIdentity::from_seed("boss", [9; 32]);
+        for id in ["t-one", "t-two"] {
+            let mut order = order(id);
+            order.project_id = route.project_id.clone();
+            order.issued_by = "boss".into();
+            order.assigned_to = None;
+            order.requires_review = true;
+            boss.sign_order(&mut order);
+            ferryman_channel::issue_order(&route, &order).unwrap();
+            ferryman_channel::claim_order(&route, id, "boss").unwrap();
+            let mut result = ferryman_channel::TaskResult {
+                order_id: id.into(),
+                agent: "boss".into(),
+                revision: 1,
+                submitted_at: chrono::Utc::now(),
+                payload: json!({ "output": "done" }),
+                signed_by: None,
+                signature: None,
+            };
+            boss.sign_result(&mut result);
+            ferryman_channel::submit_result(&route, &result).unwrap();
+        }
+        let wanted = |task: &Task| task.order.id == "t-one" || task.order.id == "t-two";
+        let mut dead = judge_engine("unused");
+        dead.name = "dead".into();
+        dead.kind = crate::engines::Kind::Cli;
+        dead.command = "ferryman-no-such-judge".into();
+        dead.base_url = None;
+        let up = judge_engine(r#"{"accept": true, "reasoning": "looks right"}"#);
+        let mut reviewer = config.clone();
+        reviewer.review = ReviewMode::Auto;
+
+        reviewer.engines = vec![dead.clone()];
+        let none = review_where(&route, &reviewer, &crate::Silent, wanted).await;
+        assert_eq!(none.unwrap(), 0, "no judge is up: left waiting");
+
+        reviewer.engines = vec![dead.clone(), up];
+        let pinned = reviewer.with_engine(&dead);
+        let kept = review_where(&route, &pinned, &crate::Silent, wanted).await;
+        assert_eq!(kept.unwrap(), 0, "a reviewer set to one engine keeps it");
+
+        let judged = review_where(&route, &reviewer, &crate::Silent, wanted).await;
+        assert_eq!(judged.unwrap(), 2);
+        for id in ["t-one", "t-two"] {
+            let task = ferryman_channel::read_task(&route, id).unwrap();
+            assert!(task.reviews[0].accepted, "{id}: {:?}", task.reviews);
         }
     }
 
