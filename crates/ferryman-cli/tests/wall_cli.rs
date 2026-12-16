@@ -233,25 +233,36 @@ fn a_new_build_is_taken_once_running_orders_finish() {
         assert!(std::time::Instant::now() < until, "nothing ran: {}", said());
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
-    let aside = world.base().join("ferry-old");
-    fs::rename(&program, &aside).unwrap();
-    let mut new = fs::read(&aside).unwrap();
-    new.push(0);
-    fs::write(&program, new).unwrap();
+    // The way each machine's updater does it: a running program is renamed away on Windows,
+    // and replaced in one step elsewhere.
+    let mut bytes = fs::read(&program).unwrap();
+    bytes.push(0);
+    let new = world.base().join("ferry-new");
+    fs::write(&new, bytes).unwrap();
     #[cfg(unix)]
-    fs::set_permissions(&program, fs::metadata(&aside).unwrap().permissions()).unwrap();
+    fs::set_permissions(&new, fs::metadata(&program).unwrap().permissions()).unwrap();
+    #[cfg(windows)]
+    fs::rename(&program, world.base().join("ferry-old")).unwrap();
+    fs::rename(&new, &program).unwrap();
 
-    let status = loop {
-        if let Some(status) = worker.try_wait().unwrap() {
-            break status;
-        }
-        if std::time::Instant::now() > until {
-            worker.kill().unwrap();
-            panic!("the worker never took the new build: {}", said());
-        }
+    while !said().contains("restarting after the update") {
+        assert!(
+            std::time::Instant::now() < until,
+            "the worker never took the new build: {}",
+            said()
+        );
         std::thread::sleep(std::time::Duration::from_millis(200));
-    };
-    assert_eq!(status.code(), Some(75), "stopped to be started again");
+    }
+    if cfg!(windows) {
+        let status = worker.wait().unwrap();
+        assert_eq!(status.code(), Some(75), "stopped to be started again");
+    } else {
+        // It became the new build where it stands.
+        let started = format!("restarting after the update: {}\n", program.display());
+        assert!(said().contains(&started), "{}", said());
+        worker.kill().unwrap();
+        worker.wait().unwrap();
+    }
     // The walled project's process ends by itself: its lock can be taken again.
     while ferryman_ops::agent::WorkerLock::take(&world.client.join(".ferryman"), "worker")
         .unwrap()
