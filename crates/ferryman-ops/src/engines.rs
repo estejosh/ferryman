@@ -914,6 +914,27 @@ impl EngineState {
         recorded.max(self.measured_today(now).unwrap_or(0.0))
     }
 
+    /// What the runs going on now will add to it, at what a run has cost this week. A run
+    /// says what it cost only when it ends, so six at once all started under a $10 day and
+    /// spent $18 of it (16 Dec).
+    /// ponytail: orders started in the same instant still do not see each other; reserve at
+    /// the start of a run if that ever costs more than a run or two.
+    fn still_to_spend(&self, now: DateTime<Utc>) -> f64 {
+        if self.requests == 0 {
+            return 0.0;
+        }
+        let going = self
+            .unfinished
+            .values()
+            .filter(|(_, at)| (now - *at).num_minutes() < 60)
+            .count();
+        #[allow(clippy::cast_precision_loss)]
+        let each = self.spend_usd / self.requests as f64;
+        #[allow(clippy::cast_precision_loss)]
+        let going = going as f64;
+        going * each
+    }
+
     /// [`Self::spent_today`] for the ISO week.
     #[must_use]
     pub fn spent_week(&self, now: DateTime<Utc>) -> f64 {
@@ -1493,6 +1514,16 @@ pub fn availability(spec: &EngineSpec, state: &EngineState, now: DateTime<Utc>) 
                 reason: format!("daily budget of ${cap:.2} spent (${spent:.2} today)"),
             };
         }
+        let going = state.still_to_spend(now);
+        if going > 0.0 && spent + going >= cap {
+            return Availability::CoolingOff {
+                until: now + chrono::Duration::minutes(5),
+                reason: format!(
+                    "the runs going on now may use the rest of its ${cap:.2} daily budget \
+                     (${spent:.2} spent, about ${going:.2} to come)"
+                ),
+            };
+        }
     }
     let over = match (spec.weekly_requests, spec.weekly_usd) {
         (Some(cap), _) if state.week == iso_week(now) && state.requests >= cap => {
@@ -1671,7 +1702,14 @@ pub fn none_can_work(
 ) -> Option<Vec<String>> {
     let mut lines = Vec::new();
     for spec in specs {
-        let availability = availability(spec, &ledger.state(&spec.name), now);
+        let state = ledger.state(&spec.name);
+        let availability = availability(spec, &state, now);
+        // Waiting on the cost of its own runs is working, not an outage.
+        let at_work = matches!(availability, Availability::CoolingOff { .. })
+            && state.still_to_spend(now) > 0.0;
+        if at_work {
+            return None;
+        }
         if !matches!(
             availability,
             Availability::Exhausted { .. }
@@ -4381,6 +4419,36 @@ engine.local.tier = "chore"
         assert_eq!(state.requests, 200, "{state:?}");
         assert_eq!(state.verified, 8, "{state:?}");
         assert!((state.spend_usd - 2.0).abs() < 1e-6, "{state:?}");
+    }
+
+    #[test]
+    fn runs_still_going_count_against_the_daily_budget() {
+        let now = monday_noon();
+        let mut spec = http("sonnet", Tier::Build, "https://example.invalid");
+        spec.daily_usd = Some(10.0);
+        let mut state = EngineState {
+            week: iso_week(now),
+            requests: 10,
+            spend_usd: 20.0,
+            day: utc_day(now),
+            day_spend_usd: 5.0,
+            ..EngineState::default()
+        };
+        let starts = |state: &EngineState| availability(&spec, state, now).usable();
+        state.unfinished.insert("a/1/1".into(), (1, now));
+        state.unfinished.insert("b/1/1".into(), (1, now));
+        assert!(starts(&state), "$5 spent and $4 to come");
+        state.unfinished.insert("c/1/1".into(), (1, now));
+        assert!(!starts(&state), "$5 spent and $6 to come");
+        let mut ledger = Ledger::default();
+        ledger.engines.insert("sonnet".into(), state.clone());
+        let specs = std::slice::from_ref(&spec);
+        assert_eq!(none_can_work(specs, &ledger, now), None, "at work, not out");
+        // A run that died long ago is not still spending.
+        state
+            .unfinished
+            .insert("c/1/1".into(), (1, now - chrono::Duration::hours(2)));
+        assert!(starts(&state));
     }
 
     #[test]

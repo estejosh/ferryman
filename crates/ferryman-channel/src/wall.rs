@@ -42,11 +42,16 @@ fn in_client_folder(path: &Path) -> bool {
     client_of(&path.to_string_lossy()).is_some()
 }
 
+/// Whether the channel folder itself says it is walled.
+#[must_use]
+pub fn walled_channel(channel: &Path) -> bool {
+    channel.join(WALLED).exists() || channel.join(crate::ONLY_AGENTS).exists()
+}
+
 /// Whether this project's work is kept apart from every other project's.
 #[must_use]
 pub fn walled(route: &ProjectRoute) -> bool {
-    route.communications.join(WALLED).exists()
-        || route.communications.join(crate::ONLY_AGENTS).exists()
+    walled_channel(&route.communications)
         || in_client_folder(&route.workspace)
         || in_client_folder(&route.attachment)
 }
