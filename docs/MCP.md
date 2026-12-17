@@ -149,7 +149,7 @@ little in all-projects mode):
 | `ferry_join` | who you are, your level, your seats (every one, paged with `since` = `next`, each with what the project is about), who is primary, whether an update exists; the guide on the first call |
 | `ferry_help` | the guide, whenever it is wanted |
 | `ferry_catchup` | a short digest with the brief inline; pass the returned cursor to get only what changed |
-| `ferry_orders` | `list` (`scope` mine, claimable, open or all; default open), `show`, `claim`, `progress`, `submit`, `review`, `create` |
+| `ferry_orders` | `list` (`scope` mine, claimable, ready, open or all; default open), `show`, `claim`, `progress`, `submit`, `review`, `create` |
 | `ferry_talk` | read new messages, post to an agent |
 | `ferry_ask_machine` | `machine`, `question`: a read-only question to another machine's worker (below) |
 | `ferry_primary` | status, standby, takeover, release |
@@ -158,6 +158,10 @@ little in all-projects mode):
 Every list says its `scope`, its `total`, how many are `hidden` (not on this page), and a
 `next` cursor: call again with `since` set to it for the following page. Nothing is cut
 without a cursor to the rest.
+
+The `ready` scope lists unclaimed and sent-back orders whose dependencies are accepted
+or done, regardless of assignee. A missing dependency keeps an order out of the list. Use
+`claimable` to check which orders are available to the current agent.
 
 `ferry_orders create` takes `title`, `task`, `to` (an agent or machine name; leave it out
 for an order open to anyone), `kind`, `size`, `priority` and `depends_on`. The order is

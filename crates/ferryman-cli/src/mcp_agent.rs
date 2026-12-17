@@ -435,7 +435,7 @@ pub fn core_tools() -> Vec<Value> {
             &json!({"type":"object","properties":{
                 "action":{"enum":["list","show","claim","progress","submit","review","create","withdraw"]},
                 "id":text("an order id, from list"),
-                "scope":{"enum":["mine","claimable","open","all"],"description":"list: mine = yours, claimable = you may claim now, open = not finished (default), all = also finished"},
+                "scope":{"enum":["mine","claimable","ready","open","all"],"description":"list: mine = yours, claimable = you may claim now, ready = unclaimed or sent back with dependencies done, open = not finished (default), all = also finished"},
                 "since":text("list: the next cursor from the last list, for the next page"),
                 "note":text("progress: one line of status; submit: a short summary (the work itself is a commit); withdraw: why"),
                 "ref":text("submit: the commit sha or hand-in id of the finished work"),
@@ -2206,9 +2206,9 @@ impl Agent {
         since: Option<&str>,
     ) -> Result<Reply> {
         let scope = scope.unwrap_or("open");
-        if !matches!(scope, "mine" | "claimable" | "open" | "all") {
+        if !matches!(scope, "mine" | "claimable" | "ready" | "open" | "all") {
             return Err(bad(format!(
-                "scope is mine, claimable, open or all, not '{scope}'"
+                "scope is mine, claimable, ready, open or all, not '{scope}'"
             )));
         }
         let offset = parse_offset(since)?;
@@ -2219,6 +2219,14 @@ impl Agent {
                 "all" => true,
                 "open" => !done,
                 "mine" => !done && self.is_mine(&task),
+                "ready" => {
+                    matches!(
+                        task.state(),
+                        TaskState::Open
+                            | TaskState::Offered { .. }
+                            | TaskState::ChangesRequested { .. }
+                    ) && ferryman_channel::dependencies_satisfied(route, &task.order)?
+                }
                 // Claimable is the costly one: it checks signatures and dependencies.
                 _ => {
                     !done

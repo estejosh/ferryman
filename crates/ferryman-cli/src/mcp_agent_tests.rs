@@ -130,6 +130,55 @@ fn issue(w: &World, id: &str, title: &str) {
     ferryman_channel::issue_order(&w.route, &order(w, id, title)).unwrap();
 }
 
+#[test]
+fn ready_lists_unclaimed_orders_after_all_dependencies_are_done() {
+    let w = world();
+    issue(&w, "o-first", "first");
+    let mut later = order(&w, "o-later", "later");
+    later.depends_on = vec!["o-first".into()];
+    later.assigned_to = Some(BOSS.into());
+    w.master.sign_order(&mut later);
+    ferryman_channel::issue_order(&w.route, &later).unwrap();
+    let mut missing = order(&w, "o-missing", "missing dependency");
+    missing.depends_on = vec!["o-absent".into()];
+    w.master.sign_order(&mut missing);
+    ferryman_channel::issue_order(&w.route, &missing).unwrap();
+
+    let worker = agent(&w, WORKER);
+    let ready = || {
+        let result = call(
+            &worker,
+            "ferry_orders",
+            json!({ "action": "list", "scope": "ready" }),
+        );
+        ok(&result)["orders"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["id"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(ready(), vec!["o-first"]);
+    ok(&call(
+        &worker,
+        "ferry_orders",
+        json!({ "action": "claim", "id": "o-first" }),
+    ));
+    assert!(ready().is_empty());
+    ok(&call(
+        &worker,
+        "ferry_orders",
+        json!({ "action": "submit", "id": "o-first", "ref": "abc1234" }),
+    ));
+    assert!(ready().is_empty());
+    ok(&call(
+        &agent(&w, BOSS),
+        "ferry_orders",
+        json!({ "action": "review", "id": "o-first", "verdict": "accept" }),
+    ));
+    assert_eq!(ready(), vec!["o-later"]);
+}
+
 fn age_holding(w: &World, who: &str, minutes: i64) {
     let mut holding = marvin::read_holding(&w.route, who).unwrap().unwrap();
     holding.touched_at = Utc::now() - chrono::Duration::minutes(minutes);
