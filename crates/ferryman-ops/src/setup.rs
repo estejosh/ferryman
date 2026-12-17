@@ -1557,6 +1557,26 @@ pub fn is_worker_wrapper_cmd(cmd: &[String]) -> bool {
 /// rather than starting a copy that fights the task for the worker lock.
 #[must_use]
 pub fn under_worker_wrapper() -> bool {
+    started_by(is_worker_wrapper_cmd)
+}
+
+/// Whether this process would stay stopped if it exited to be started again: it runs under
+/// a hidden console (`conhost --headless`), which reports 0 whatever the exit code, and not
+/// under the worker's own task, whose five-minute timer starts it again regardless. A
+/// second worker is started that way, and it stayed off on 16 Dec.
+#[must_use]
+pub fn exit_code_is_lost() -> bool {
+    cfg!(windows) && started_by(is_hidden_console_cmd) && !under_worker_wrapper()
+}
+
+fn is_hidden_console_cmd(cmd: &[String]) -> bool {
+    cmd.first()
+        .is_some_and(|exe| exe.to_lowercase().contains("conhost"))
+        && cmd.iter().any(|part| part == "--headless")
+}
+
+/// Whether a parent of this process, up to eight back, has a command line like `wanted`.
+fn started_by(wanted: fn(&[String]) -> bool) -> bool {
     use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
     let mut system = System::new();
     system.refresh_processes_specifics(
@@ -1580,7 +1600,7 @@ pub fn under_worker_wrapper() -> bool {
             .iter()
             .map(|part| part.to_string_lossy().into_owned())
             .collect();
-        if is_worker_wrapper_cmd(&cmd) {
+        if wanted(&cmd) {
             return true;
         }
         at = process.parent();

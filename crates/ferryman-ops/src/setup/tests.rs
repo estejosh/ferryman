@@ -357,6 +357,17 @@ fn the_task_wrapper_is_recognised_among_a_processs_ancestors_by_its_command_line
         r"X:\ferry\service\ferryman-syncthing.ps1"
     ])));
     assert!(!is_worker_wrapper_cmd(&args(&["pwsh.exe"])));
+    // The hidden console that loses a worker's exit code, as Windows reports it.
+    assert!(is_hidden_console_cmd(&args(&[
+        r"C:\WINDOWS\System32\conhost.exe",
+        "--headless",
+        "powershell.exe"
+    ])));
+    // The console window every ordinary program gets is not one.
+    assert!(!is_hidden_console_cmd(&args(&[
+        r"\??\C:\WINDOWS\system32\conhost.exe",
+        "0x4"
+    ])));
     // This test process's parents are cargo and a shell, never the wrapper.
     assert!(!under_worker_wrapper());
 }

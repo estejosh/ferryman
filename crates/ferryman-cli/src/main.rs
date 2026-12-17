@@ -9488,11 +9488,19 @@ async fn run_fleet(
         let settled = found.is_some() && std::mem::replace(&mut last_found, found) == found;
         if leaving.is_none() && settled && found != build {
             build = found;
-            report.info(&format!(
-                "another build was installed; restarting on it once {} running project(s) finish",
-                busy.count()
-            ));
-            leaving = Some("another build was installed".to_owned());
+            if ferryman_ops::setup::exit_code_is_lost() {
+                report.info(
+                    "another build was installed; nothing would start this worker again if it \
+                     stopped, so it carries on until its task is restarted",
+                );
+            } else {
+                report.info(&format!(
+                    "another build was installed; restarting on it once {} running project(s) \
+                     finish",
+                    busy.count()
+                ));
+                leaving = Some("another build was installed".to_owned());
+            }
         }
         // Nothing new starts while leaving, so this is reached within one job's budget. The
         // lanes finish their own job and exit by themselves.
