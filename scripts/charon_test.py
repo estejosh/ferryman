@@ -1334,6 +1334,12 @@ out = charon.split_big()
 filed = [c for c in calls if c[:2] == ("channel", "order")]
 assert len(filed) == 1 and "b1-p1" in filed[0] and "--priority" in filed[0], (out, filed)
 assert any(c[:4] == ("channel", "interrupt", "--order", "b1") and "kill" in c for c in calls), calls
+for pr, want in (("high", True), ("normal", False)):  # one Charon reissued keeps its place in line
+    big(f"b1{pr}", None); _o = ORD / f"b1{pr}" / "order.json"
+    _o.write_text(json.dumps(json.loads(_o.read_text()) | {"issued_by": "charon", "priority": pr}))
+    calls.clear(); charon.file_part(ST, f"b1{pr}", 1, "Build", "nothing yet")
+    assert ("--priority" in calls[-1]) is want, (pr, calls)
+    __import__("shutil").rmtree(ORD / f"b1{pr}")
 assert charon.stuck_cause({"orders": [charon.facts(ST, "b2")]}, {})[0] == "held", "a hold is not handed to someone else"
 big("b1-p1", "", "Part 1\n" + charon.PART_MARK + "\nBuild the whole thing")
 (ORD / "b1-p1" / "result.w.001.json").write_text(json.dumps({"payload": {"output": "did a\nLEFT: do b"}}))

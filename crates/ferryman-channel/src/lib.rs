@@ -1540,13 +1540,7 @@ pub(crate) fn agent_task_dir(route: &ProjectRoute, order_id: &str, agent: &str) 
 /// Temp-then-rename because Syncthing may copy the directory at any instant, and a
 /// half-written order read by a peer is worse than no order at all.
 pub(crate) fn write_task_file<T: Serialize>(path: &Path, value: &T) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let temporary = path.with_extension("tmp");
-    fs::write(&temporary, serde_json::to_vec_pretty(value)?)?;
-    fs::rename(&temporary, path)?;
-    Ok(())
+    atomic_json(path, value)
 }
 
 /// Issue an order into the channel.

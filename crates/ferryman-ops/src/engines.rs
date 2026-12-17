@@ -1108,10 +1108,29 @@ impl Ledger {
     /// Read the ledger. A missing or unreadable one is empty: nothing known yet.
     #[must_use]
     pub fn load(agent: &str) -> Self {
-        ledger_path(agent)
-            .and_then(|path| std::fs::read_to_string(path).ok())
-            .and_then(|text| serde_json::from_str(&text).ok())
-            .unwrap_or_default()
+        Self::read(agent).unwrap_or_default()
+    }
+
+    /// Read the ledger, telling a missing one (empty) from one that could not be read. A
+    /// file another process is replacing can be unreadable for a moment, so it is tried
+    /// again before that is believed.
+    fn read(agent: &str) -> Result<Self> {
+        let Some(path) = ledger_path(agent) else {
+            return Ok(Self::default());
+        };
+        let once = || match std::fs::read(&path) {
+            Ok(bytes) => serde_json::from_slice(&bytes)
+                .with_context(|| format!("{} does not parse", path.display())),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(error) => Err(error).with_context(|| format!("read {}", path.display())),
+        };
+        for _ in 0..20 {
+            if let Ok(ledger) = once() {
+                return Ok(ledger);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        once()
     }
 
     pub fn save(&self, agent: &str) -> Result<()> {
@@ -1121,7 +1140,8 @@ impl Ledger {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let temp = path.with_extension("json.tmp");
+        // Its own temporary: several processes of one agent save this file.
+        let temp = path.with_extension(format!("{}.tmp", std::process::id()));
         std::fs::write(&temp, serde_json::to_vec_pretty(self)?)?;
         std::fs::rename(&temp, &path).with_context(|| format!("write {}", path.display()))
     }
@@ -1147,10 +1167,34 @@ pub fn update(agent: &str, change: impl FnOnce(&mut Ledger)) {
     let _one = ONE_AT_A_TIME
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut ledger = Ledger::load(agent);
-    change(&mut ledger);
-    if let Err(error) = ledger.save(agent) {
-        tracing::warn!("could not save the engine ledger for {agent}: {error:#}");
+    // And one process at a time: a walled project is worked by a process of its own, and
+    // the machine's updater marks engines here too, under this same lock file. Two of them
+    // sharing a temporary wiped every limit on 16 Dec, and Opus ran past its weekly cap.
+    let changed = (|| -> Result<()> {
+        let lock = ledger_path(agent)
+            .map(|path| -> Result<std::fs::File> {
+                if let Some(parent) = path.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                let file = std::fs::OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .truncate(false)
+                    .open(path.with_extension("json.selfheal.lock"))?;
+                file.lock()?;
+                Ok(file)
+            })
+            .transpose()?;
+        // One that cannot be read is left as it is: writing an empty one over it would
+        // forget what has been spent.
+        let mut ledger = Ledger::read(agent)?;
+        change(&mut ledger);
+        let saved = ledger.save(agent);
+        drop(lock);
+        saved
+    })();
+    if let Err(error) = changed {
+        tracing::warn!("could not update the engine ledger for {agent}: {error:#}");
     }
 }
 
@@ -4337,6 +4381,29 @@ engine.local.tier = "chore"
         assert_eq!(state.requests, 200, "{state:?}");
         assert_eq!(state.verified, 8, "{state:?}");
         assert!((state.spend_usd - 2.0).abs() < 1e-6, "{state:?}");
+    }
+
+    #[test]
+    fn a_ledger_that_cannot_be_read_is_never_replaced_by_an_empty_one() {
+        let agent = format!("half-written-{}", std::process::id());
+        mark_exhausted(
+            &agent,
+            "opus",
+            Utc::now() + chrono::Duration::hours(1),
+            "cap",
+        );
+        let path = ledger_path(&agent).unwrap();
+        let whole = std::fs::read(&path).unwrap();
+        let half = &whole[..whole.len() / 2];
+        std::fs::write(&path, half).unwrap();
+        update(&agent, |ledger| ledger.entry("opus").requests += 1);
+        assert_eq!(std::fs::read(&path).unwrap(), half, "left as it was");
+        // Whoever was writing it finishes, and nothing was lost.
+        std::fs::write(&path, &whole).unwrap();
+        update(&agent, |ledger| ledger.entry("opus").requests += 1);
+        let state = Ledger::load(&agent).state("opus");
+        assert_eq!(state.requests, 1);
+        assert!(state.exhausted_until.is_some());
     }
 
     #[test]

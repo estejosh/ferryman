@@ -1950,7 +1950,10 @@ def file_part(ch, root, n, whole, before):
             f"{PART_MARK}\n{whole}")
     f = scratch(f"{new}.md", task)
     try:
-        prio = ["--priority", "high"] if o.get("issued_by") in PERSON_CHATS else []
+        # A part keeps its whole's place in line: Josh's job, reissued by Charon as high, was filed
+        # as ordinary parts and waited behind weeks of background work (16 Dec).
+        high = o.get("issued_by") in PERSON_CHATS or o.get("priority") == "high"
+        prio = ["--priority", "high"] if high else []
         ok, out = ferry("channel", "order", "--id", new, "--to", o.get("assigned_to") or ROUTABLE["Crane"],
                         "--task-file", str(f), "--requires-review", "--agent", "charon", *prio, ch=ch)
     finally:
