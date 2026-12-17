@@ -941,3 +941,67 @@ fn a_channel_only_project_is_not_served_until_it_has_a_checkout_and_then_it_is()
     let pass = fleet::newly_served(&f.g.root, &home_dir, &config, &running.served).unwrap();
     assert_eq!(pass.served.len(), 1, "{:?}", pass.skipped);
 }
+
+const G_DEVICE: &str = "AAAAAAA-BBBBBBB-CCCCCCC-DDDDDDD-EEEEEEE-FFFFFFF-GGGGGGG-HHHHHHH";
+
+#[test]
+fn a_channel_is_shared_with_every_other_machine_that_has_a_device_id() {
+    let f = fleet();
+    project(
+        &f.b,
+        "snifrig",
+        &josh(),
+        "https://github.com/estejosh/snifrig.git",
+    );
+    remember_worker(&f.g.root, &f.g.worker);
+    let mut facts = crate::fleethome::basic_facts(&f.g.root, Vec::new());
+    facts.syncthing = Some(G_DEVICE.into());
+    let _ = crate::fleethome::publish(&f.g.root, &f.g.machine, "grouchly", &facts);
+    sync_fleet(&f.g, &f.b);
+
+    let plan = share_plan(&f.b.root, "beastly");
+    assert_eq!(plan.len(), 1);
+    assert_eq!(plan[0].route.project_id, "snifrig");
+    assert_eq!(plan[0].devices, vec![(G_DEVICE.into(), "grouchly".into())]);
+    // Off by default: Syncthing is not touched.
+    assert!(share_channels(&f.b.root, "beastly").is_empty());
+}
+
+#[test]
+fn a_channel_on_one_machine_only_is_flagged() {
+    let f = fleet();
+    project(
+        &f.b,
+        "snifrig",
+        &josh(),
+        "https://github.com/estejosh/snifrig.git",
+    );
+    publish(&f.b);
+    let check = |root: &Root| {
+        crate::layout::inspect(root, &Default::default())
+            .checks
+            .into_iter()
+            .find(|c| c.name == "channels")
+            .unwrap()
+    };
+    // grouchly is admitted and has said nothing here: that is not a pass.
+    assert!(check(&f.b.root).detail.contains("grouchly is admitted"));
+    publish(&f.g);
+    sync_fleet(&f.g, &f.b);
+    let flagged = check(&f.b.root);
+    assert!(!flagged.ok);
+    assert!(
+        flagged
+            .detail
+            .contains("snifrig is only on beastly, not on grouchly"),
+        "{}",
+        flagged.detail
+    );
+}
+
+#[test]
+fn only_a_real_device_id_is_published() {
+    assert!(home::is_device_id(G_DEVICE));
+    assert!(!home::is_device_id("phone"));
+    assert!(!home::is_device_id(&G_DEVICE.to_lowercase()));
+}

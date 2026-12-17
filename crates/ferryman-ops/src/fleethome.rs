@@ -67,7 +67,18 @@ pub fn publish(root: &Root, identity: &AgentIdentity, machine: &str, facts: &Fac
     if facts.worker.is_none() {
         facts.worker = crate::propagate::own_worker(root);
     }
-    facts.excludes = crate::rootconfig::RootConfig::load(root).swarm_exclude;
+    let config = crate::rootconfig::RootConfig::load(root);
+    if facts.syncthing.is_none() && config.syncthing_enabled {
+        // A Syncthing that is down for a minute must not take the id out of the record.
+        facts.syncthing = ferryman_channel::syncthing_my_id().ok().or_else(|| {
+            home::read_machines(root)
+                .0
+                .into_iter()
+                .find(|row| row.body.machine.eq_ignore_ascii_case(machine))
+                .and_then(|row| row.body.syncthing)
+        });
+    }
+    facts.excludes = config.swarm_exclude;
     facts
         .excludes
         .retain(|project| ferryman_channel::is_safe_component(project));
@@ -94,6 +105,7 @@ pub fn basic_facts(root: &Root, engines: Vec<String>) -> Facts {
             .map(|entry| entry.project_id)
             .collect(),
         excludes: Vec::new(),
+        syncthing: None,
     }
 }
 

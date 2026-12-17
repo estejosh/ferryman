@@ -679,6 +679,7 @@ pub fn inspect_with(root: &Root, scan: &Scan, folders: Option<&[Folder]>) -> Rep
     checks.push(data_check(root));
     if ferryman_channel::fleethome::exists(root) {
         checks.push(fleet_check(root));
+        checks.push(one_machine_check(root));
     }
     checks.push(keys_and_levels(root, folders.is_some()));
     Report { checks, stale }
@@ -739,6 +740,88 @@ pub fn fix_fleet_stignore(root: &Root) -> Vec<String> {
         Ok(true) => vec![format!("wrote {}", dir.join(".stignore").display())],
         Ok(false) => Vec::new(),
         Err(error) => vec![format!("fleet .stignore not written: {error:#}")],
+    }
+}
+
+/// Channels only one machine has, by the fleet's signed directory; and machines the master
+/// admitted whose record is missing or old here, since their channels cannot be compared.
+fn one_machine_check(root: &Root) -> Check {
+    use ferryman_channel::fleethome as home;
+    let (machines, _) = home::read_machines(root);
+    let now = chrono::Utc::now();
+    let mut problems: Vec<String> = Vec::new();
+    for name in home::Trust::load(&root.fleet_dir())
+        .admitted()
+        .values()
+        .flatten()
+        .collect::<std::collections::BTreeSet<_>>()
+    {
+        match machines
+            .iter()
+            .find(|row| row.body.machine.eq_ignore_ascii_case(name))
+        {
+            None => problems.push(format!(
+                "{name} is admitted but has no record here (is the fleet folder syncing?)"
+            )),
+            Some(row) if (now - row.body.last_seen).num_days() >= 1 => problems.push(format!(
+                "{name}'s record here is {} day(s) old (is the fleet folder syncing?)",
+                (now - row.body.last_seen).num_days()
+            )),
+            Some(_) => {}
+        }
+    }
+    let mut compared = 0_usize;
+    for (project, by_machine) in home::read_directory(root).projects {
+        if project == home::PROJECT {
+            continue;
+        }
+        let live: Vec<&String> = by_machine
+            .iter()
+            .filter(|(_, entry)| entry.body.lifecycle == "live")
+            .map(|(machine, _)| machine)
+            .collect();
+        let [only] = live.as_slice() else {
+            compared += usize::from(!live.is_empty());
+            continue;
+        };
+        compared += 1;
+        let missing: Vec<&str> = machines
+            .iter()
+            .map(|row| &row.body)
+            .filter(|body| !body.machine.eq_ignore_ascii_case(only))
+            .filter(|body| {
+                !body
+                    .excludes
+                    .iter()
+                    .any(|e| e.eq_ignore_ascii_case(&project))
+            })
+            // Filed there but archived is not missing.
+            .filter(|body| {
+                !by_machine
+                    .keys()
+                    .any(|m| m.eq_ignore_ascii_case(&body.machine))
+            })
+            .map(|body| body.machine.as_str())
+            .collect();
+        if !missing.is_empty() {
+            problems.push(format!(
+                "{project} is only on {only}, not on {}",
+                missing.join(", ")
+            ));
+        }
+    }
+    Check {
+        name: "channels",
+        ok: problems.is_empty(),
+        detail: if problems.is_empty() {
+            format!("no channel is on only one machine ({compared} compared)")
+        } else {
+            problems.join("; ")
+        },
+        fix: Some(
+            "the fleet folder must sync both ways; then a running worker files the project on the machine that lacks it"
+                .into(),
+        ),
     }
 }
 

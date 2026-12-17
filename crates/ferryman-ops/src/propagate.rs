@@ -448,6 +448,142 @@ pub fn receive(root: &Root, machine: &str, worker: &AgentIdentity) -> Vec<Event>
 }
 
 // ---------------------------------------------------------------------------------------
+// C2. Share channel folders over Syncthing
+
+/// One channel this machine should be sharing, and the fleet devices it should reach.
+#[derive(Debug, Clone)]
+pub struct Share {
+    pub route: ferryman_channel::ProjectRoute,
+    /// `(device id, machine name)`.
+    pub devices: Vec<(String, String)>,
+}
+
+/// Which channel folders go to which machines: every project this machine files that is live,
+/// in the swarm and mastered by the fleet's master, to every admitted machine that published a
+/// Syncthing device id and does not keep the project out. A project that just arrived is filed,
+/// so sharing it here is also how the receiving machine accepts it.
+#[must_use]
+pub fn share_plan(root: &Root, machine: &str) -> Vec<Share> {
+    if !home::exists(root) {
+        return Vec::new();
+    }
+    let trust = Trust::load(&root.fleet_dir());
+    let Some(fleet_master) = trust.master().map(str::to_owned) else {
+        return Vec::new();
+    };
+    let config = RootConfig::load(root);
+    let (machines, _) = home::read_machines(root);
+    let mut plan = Vec::new();
+    for entry in root.projects() {
+        let id = &entry.project_id;
+        if !is_safe_component(id) || id == home::PROJECT || config.excluded(id) || entry.swarm_off()
+        {
+            continue;
+        }
+        match ferry::master_of(&entry.channel) {
+            Ok(Some(master)) if canonical_agent_name(&master) == fleet_master => {}
+            _ => continue,
+        }
+        let devices: Vec<(String, String)> = machines
+            .iter()
+            .map(|row| &row.body)
+            .filter(|body| !body.machine.eq_ignore_ascii_case(machine))
+            .filter(|body| !body.excludes.iter().any(|e| e.eq_ignore_ascii_case(id)))
+            .filter_map(|body| Some((body.syncthing.clone()?, body.machine.clone())))
+            .filter(|(device, _)| !config.syncthing_retired.contains(device))
+            .collect();
+        if devices.is_empty() {
+            continue;
+        }
+        // The checkout's own route knows the folder id; a project without one uses the default.
+        let Ok((route, _)) = entry.route(root).or_else(|_| {
+            Entry {
+                repo: None,
+                ..entry.clone()
+            }
+            .route(root)
+        }) else {
+            continue;
+        };
+        plan.push(Share { route, devices });
+    }
+    plan
+}
+
+/// Do [`share_plan`] on this machine's Syncthing. Nothing unless `[syncthing] enabled`; writes
+/// only what is missing, and never moves a folder registered somewhere else.
+#[must_use]
+pub fn share_channels(root: &Root, machine: &str) -> Vec<Event> {
+    let mut events = Vec::new();
+    if !RootConfig::load(root).syncthing_enabled {
+        return events;
+    }
+    let plan = share_plan(root, machine);
+    if plan.is_empty() {
+        return events;
+    }
+    let Ok(known) = ferryman_channel::syncthing_peers() else {
+        events.push(Event::warn(
+            "share:syncthing",
+            "Syncthing is on in ferry.toml but does not answer; channels are not shared",
+        ));
+        return events;
+    };
+    let mut added = BTreeSet::new();
+    for Share { route, devices } in plan {
+        let id = &route.project_id;
+        let state = ferryman_channel::syncthing_channel_state(&route);
+        if let Some(state) = &state
+            && !state.syncs(&route.communications)
+        {
+            events.push(Event::warn(
+                format!("share:{id}"),
+                format!(
+                    "{id}: not shared, Syncthing syncs {} under this channel's id",
+                    state.registered_path
+                ),
+            ));
+            continue;
+        }
+        let shared = state
+            .as_ref()
+            .and_then(|_| ferryman_channel::syncthing_folder_device_ids(&route).ok())
+            .unwrap_or_default();
+        let missing: Vec<&(String, String)> = devices
+            .iter()
+            .filter(|(device, _)| !shared.contains(device))
+            .collect();
+        if missing.is_empty() {
+            continue;
+        }
+        let done = (|| -> Result<()> {
+            for (device, name) in &missing {
+                if !known.iter().any(|peer| &peer.device_id == device) && !added.contains(device) {
+                    ferryman_channel::syncthing_add_device(device, name)?;
+                    added.insert(device.clone());
+                }
+            }
+            let ids: Vec<String> = missing.iter().map(|(device, _)| device.clone()).collect();
+            let folder = ferryman_channel::syncthing_share_folder(&route, &ids)?;
+            anyhow::ensure!(folder.available, "{}", folder.note);
+            Ok(())
+        })();
+        let names: Vec<&str> = missing.iter().map(|(_, name)| name.as_str()).collect();
+        events.push(match done {
+            Ok(()) => Event::info(
+                format!("share:{id}:{}", names.join(",")),
+                format!("{id}: channel folder shared with {}", names.join(", ")),
+            ),
+            Err(error) => Event::warn(
+                format!("share:{id}"),
+                format!("{id}: channel folder not shared: {error:#}"),
+            ),
+        });
+    }
+    events
+}
+
+// ---------------------------------------------------------------------------------------
 // D. Clone what arrived
 
 /// The projects that are filed, have a channel here and no checkout attached: what `repos

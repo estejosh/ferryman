@@ -4860,6 +4860,7 @@ async fn run(cli: Cli) -> Result<()> {
             // The fleet folder, when there is one, learns where this project lives.
             if let Some(root) = ferryman_channel::ferry::find_root() {
                 fleethome::publish_quiet(&root);
+                fleethome::share_quiet(&root, as_json);
             }
             if let Some(line) = lane::publish_new_channel(&outcome.route, &outcome.agent)
                 && !as_json
@@ -9928,6 +9929,7 @@ impl Propagation {
             ferryman_ops::propagate::remember_worker(&root, &worker);
             events.extend(ferryman_ops::propagate::make_room(&root, &machine));
             events.extend(ferryman_ops::propagate::receive(&root, &machine, &worker));
+            events.extend(ferryman_ops::propagate::share_channels(&root, &machine));
             events.extend(ferryman_ops::propagate::sync_arrivals(
                 &root,
                 &mut state,

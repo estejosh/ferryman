@@ -734,6 +734,20 @@ pub fn publish_quiet(root: &Root) {
     }
 }
 
+/// Share the channel folders with the fleet now rather than at the worker's next pass.
+pub fn share_quiet(root: &Root, quiet: bool) {
+    let Ok(machine) = ferryman_ops::identity::machine_name() else {
+        return;
+    };
+    for event in ferryman_ops::propagate::share_channels(root, &machine) {
+        if event.warn {
+            eprintln!("  {}", event.line);
+        } else if !quiet {
+            println!("  {}", event.line);
+        }
+    }
+}
+
 // --- the worker ------------------------------------------------------------------------------
 
 /// What a worker remembers between passes, so it says each thing once.

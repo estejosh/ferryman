@@ -392,6 +392,7 @@ fn seat(project: &str, requester: Option<&str>) -> Result<()> {
         );
         return Ok(());
     };
+    crate::fleethome::share_quiet(&root, false);
     if let Some(requester) = requester {
         match entry
             .route(&root)

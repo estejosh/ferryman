@@ -1069,6 +1069,22 @@ pub struct MachineBody {
     /// so a peer does not make room for a worker that will never serve them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub excludes: Vec<String>,
+    /// This machine's Syncthing device id, when its operator turned Syncthing on, so peers
+    /// can share their channel folders with it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub syncthing: Option<String>,
+}
+
+/// Whether `id` is a Syncthing device id as Syncthing writes one: eight groups of seven.
+#[must_use]
+pub fn is_device_id(id: &str) -> bool {
+    id.split('-').count() == 8
+        && id.split('-').all(|group| {
+            group.len() == 7
+                && group
+                    .bytes()
+                    .all(|b| b.is_ascii_uppercase() || (b'2'..=b'7').contains(&b))
+        })
 }
 
 /// A worker identity as a machine record names it: the name and the public half of its key.
@@ -1102,6 +1118,8 @@ pub struct Facts {
     pub worker: Option<WorkerId>,
     /// The projects this machine keeps out of its swarm.
     pub excludes: Vec<String>,
+    /// This machine's Syncthing device id, when Syncthing is on here.
+    pub syncthing: Option<String>,
 }
 
 /// Publish this machine's record. Returns whether anything was written (a record that says
@@ -1135,6 +1153,7 @@ pub fn publish_machine(
         orders_done: done,
         worker: facts.worker.clone().filter(WorkerId::is_well_formed),
         excludes: facts.excludes.clone(),
+        syncthing: facts.syncthing.clone().filter(|id| is_device_id(id)),
     };
     let body = serde_json::to_value(body)?;
     let path = dir.join(MACHINES).join(format!("{machine}.json"));
@@ -1187,6 +1206,7 @@ pub fn read_machines(root: &Root) -> (Vec<MachineRow>, Findings) {
         // Text another machine wrote: a worker that is not a name and a key is dropped (the
         // record still counts for everything else), and so is an exclusion that is not a name.
         body.worker.take_if(|worker| !worker.is_well_formed());
+        body.syncthing.take_if(|id| !is_device_id(id));
         body.excludes
             .retain(|project| crate::is_safe_component(project));
         if !body.machine.eq_ignore_ascii_case(&name) || safe_path(&body.root).is_err() {
