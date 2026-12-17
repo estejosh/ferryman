@@ -2890,6 +2890,12 @@ fn release_own_dead_runs(
         if process_alive(heartbeat.pid) && may_kill_orphan(heartbeat.pid, &config.command) {
             kill_pid(heartbeat.pid);
         }
+        // Handed in, so not dead, whatever heartbeat was left behind. Releasing it put finished
+        // work back in the queue to be done again (16 Dec, at every start of a walled lane).
+        if task.handed_in_since_claim(&config.agent) {
+            ferryman_channel::remove_heartbeat(route, &task.order.id, &config.agent);
+            continue;
+        }
         if task
             .holder()
             .is_some_and(|held| held.eq_ignore_ascii_case(&config.agent))
@@ -2898,7 +2904,7 @@ fn release_own_dead_runs(
                 route,
                 &task.order.id,
                 &config.agent,
-                "worker died mid-run",
+                ferryman_channel::DIED_MID_RUN,
                 identity,
             ) {
                 Ok(_) => {
@@ -3024,6 +3030,15 @@ fn reclaim_own_orphans(
         if !task
             .holder()
             .is_some_and(|held| held.eq_ignore_ascii_case(&config.agent))
+        {
+            continue;
+        }
+        // An order only addressed to this worker was never taken, so there is nothing to give
+        // back: that wrote a signed release at every start of a walled lane.
+        if !task
+            .claims
+            .iter()
+            .any(|claim| claim.agent.eq_ignore_ascii_case(&config.agent))
         {
             continue;
         }
@@ -6723,6 +6738,33 @@ async fn ask_judge(
             .as_ref()
             .map_or_else(|| using.command.clone(), |engine| engine.name.clone())
     };
+    // The plain configured command is no engine of the list, so nothing else keeps count of
+    // its failures: it was started again for every waiting hand-in (16 Dec, 24 in a row).
+    let uncounted = using.active.is_none().then(|| using.engine().name);
+    if let Some(command) = &uncounted {
+        let now = chrono::Utc::now();
+        let state = crate::engines::Ledger::load(&using.agent).state(command);
+        if let Some(until) = state.cooloff_until.filter(|until| *until > now) {
+            return Err(anyhow::anyhow!(
+                "'{command}' failed its last {} review(s); not tried again before {}",
+                state.fail_streak,
+                until.format("%H:%MZ")
+            )
+            .context(JudgeDown(name())));
+        }
+    }
+    let failed = |why: &str| {
+        if let Some(command) = &uncounted {
+            crate::engines::record_run_failure(
+                &using.agent,
+                command,
+                (using.model.as_deref(), id),
+                why,
+                u32::MAX,
+                chrono::Utc::now(),
+            );
+        }
+    };
     let (credentials, key) = engine_credentials(route, using)?;
     let run = run_engine(
         using,
@@ -6733,6 +6775,7 @@ async fn ask_judge(
         None,
     )
     .await
+    .inspect_err(|error| failed(&format!("{error:#}")))
     .with_context(|| JudgeDown(name()))?;
     count_use(
         route,
@@ -6742,8 +6785,12 @@ async fn ask_judge(
         reported_cost(&run),
     );
     if run.ok {
+        if let Some(command) = &uncounted {
+            crate::engines::record_run_success(&using.agent, command, chrono::Utc::now());
+        }
         return Ok(run);
     }
+    failed(&engine_failure_detail(&run));
     if let Some(skip) = unavailable(using, &run) {
         return Err(skip.into());
     }
@@ -10092,6 +10139,10 @@ mod tests {
         reviewer.engines = vec![dead.clone()];
         let none = review_where(&route, &reviewer, &crate::Silent, wanted).await;
         assert_eq!(none.unwrap(), 0, "no judge is up: left waiting");
+        // Two hand-ins waited and the command that will not start was tried for the first only.
+        let state = crate::engines::Ledger::load(&reviewer.agent).state(&reviewer.engine().name);
+        assert_eq!(state.failed_orders.len(), 1, "{:?}", state.failed_orders);
+        assert!(state.cooloff_until.is_some_and(|t| t > chrono::Utc::now()));
 
         reviewer.engines = vec![dead.clone(), up];
         let pinned = reviewer.with_engine(&dead);
@@ -11814,6 +11865,60 @@ engine.coder.model = "big-coder"
             stale_reason(&task, "wisp", limit, later, |_| true)
                 .is_some_and(|why| why.contains("timeout plus grace"))
         );
+    }
+
+    /// 16 Dec: every start of a walled lane released jobs already handed in, and did them again.
+    #[test]
+    fn starting_again_never_gives_back_work_that_is_handed_in_or_was_never_taken() {
+        hermetic_machine();
+        let comms = tempfile::tempdir().unwrap();
+        let (route, config) = channel_with_order_for_wisp(comms.path(), "t-done", NO_ENGINE);
+        let wisp = AgentIdentity::from_seed("wisp", [7; 32]);
+        let released = || {
+            ferryman_channel::read_task(&route, "t-done")
+                .unwrap()
+                .released("wisp")
+        };
+        // Addressed to it, never taken.
+        let orphans = reclaim_own_orphans(&route, &config, &wisp, &crate::Silent).unwrap();
+        assert_eq!((orphans, released()), (0, false));
+
+        let beat = ferryman_channel::Heartbeat {
+            order_id: "t-done".into(),
+            agent: "wisp".into(),
+            run: "r1".into(),
+            pid: u32::MAX - 1,
+            at: chrono::Utc::now(),
+        };
+        let recover = || {
+            ferryman_channel::write_heartbeat(&route, &beat).unwrap();
+            release_own_dead_runs(&route, &config, &wisp, &crate::Silent).unwrap()
+        };
+        ferryman_channel::claim_order(&route, "t-done", "wisp").unwrap();
+        let mut result = ferryman_channel::TaskResult {
+            order_id: "t-done".into(),
+            agent: "wisp".into(),
+            revision: 1,
+            submitted_at: chrono::Utc::now(),
+            payload: json!({ "output": "done" }),
+            signed_by: None,
+            signature: None,
+        };
+        wisp.sign_result(&mut result);
+        ferryman_channel::submit_result(&route, &result).unwrap();
+        assert_eq!((recover(), released()), (0, false), "handed in, not dead");
+        let left = ferryman_channel::read_heartbeat(&route, "t-done", "wisp").unwrap();
+        assert!(left.is_none(), "the leftover heartbeat is gone");
+
+        // One an older worker already wrote does not put the finished work back either.
+        let give_back = |why: &str| {
+            ferryman_channel::release_own_claim(&route, "t-done", "wisp", why, &wisp).unwrap();
+        };
+        give_back(ferryman_channel::DIED_MID_RUN);
+        assert!(!released());
+        // Any other release still counts.
+        give_back("could not finish");
+        assert!(released());
     }
 
     #[test]

@@ -1007,6 +1007,9 @@ pub struct Heartbeat {
     pub at: DateTime<Utc>,
 }
 
+/// Why a worker gives back its own claim when it finds the run behind it dead.
+pub const DIED_MID_RUN: &str = "worker died mid-run";
+
 /// A signed, recorded release of a claim.
 ///
 /// The claim file is kept beside the release on purpose: the history should say who
@@ -1203,18 +1206,36 @@ impl Task {
     /// task Offered to the agent for good, and the worker claimed it again on every
     /// poll: one machine wrote 33,608 identical "claimed order" entries into the
     /// signed ledger over a week, every one synced to every machine.
+    ///
+    /// A [`DIED_MID_RUN`] release of work already handed in counts for nothing: restarts
+    /// wrote them for any leftover heartbeat, and about 125 finished jobs went back in the
+    /// queue to be done again (16 Dec).
     #[must_use]
     pub fn released(&self, agent: &str) -> bool {
-        let claimed = self
-            .claims
-            .iter()
-            .filter(|claim| claim.agent.eq_ignore_ascii_case(agent))
-            .map(|claim| claim.claimed_at)
-            .max();
+        let claimed = self.last_claimed(agent);
         self.releases.iter().any(|release| {
             release.released.eq_ignore_ascii_case(agent)
                 && claimed.is_none_or(|claimed_at| release.at >= claimed_at)
+                && !(release.reason == DIED_MID_RUN && self.handed_in_since_claim(agent))
         })
+    }
+
+    fn last_claimed(&self, agent: &str) -> Option<DateTime<Utc>> {
+        self.claims
+            .iter()
+            .filter(|claim| claim.agent.eq_ignore_ascii_case(agent))
+            .map(|claim| claim.claimed_at)
+            .max()
+    }
+
+    /// Whether `agent` has handed in a result since it last claimed this task.
+    #[must_use]
+    pub fn handed_in_since_claim(&self, agent: &str) -> bool {
+        let claimed = self.last_claimed(agent);
+        self.results
+            .iter()
+            .filter(|result| result.agent.eq_ignore_ascii_case(agent))
+            .any(|result| claimed.is_none_or(|at| result.submitted_at >= at))
     }
 
     /// The claims that still count: every claim except one its holder has released.
