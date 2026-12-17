@@ -99,6 +99,14 @@ def conv():
     return c.jlines(STATE / "conversation.jsonl")
 
 
+# ---- walled client work is never listed
+for p, mark in (("client-a", "WALLED"), ("client-b", "ONLY_AGENTS"), ("convergent", None), ("open-one", None)):
+    d = c.COMMS / f"{p}-ferryman"
+    d.mkdir(parents=True, exist_ok=True)
+    if mark:
+        (d / mark).write_text("")
+assert "open-one" in c.projects() and not {"client-a", "client-b", "convergent"} & set(c.projects())
+
 # ---- action validation
 known = ["birderlands", "hone"]
 for p in ("hone", "birderlands"):
