@@ -1658,4 +1658,10 @@ charon.signed_out = lambda *a: False
 assert "card closed" in charon.signin_cards()[0] and "--close" in calls[-1], calls
 charon.subprocess.run, charon.signed_out = _run, _so
 
+# 18 Dec: a merge request is routine whatever its product says in the body; tier words in its title still go to Josh.
+assert not charon.josh_only("[prism] Review and merge branch work/m4-part2 (client firms)\n\n"
+                            "role prism_owner (password devonly); stale locks are safe to delete.")
+assert charon.josh_only("[prism] Merge and release to the public store")
+assert charon.josh_only("Send the client our account password")
+
 print("charon_test: ok")

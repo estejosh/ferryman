@@ -2373,18 +2373,25 @@ pub fn review_hold(waiting: usize, cap: usize) -> Option<String> {
 /// is never asked.
 #[must_use]
 pub fn review_hold_in(route: &ProjectRoute, order: &crate::Order) -> Option<String> {
-    if crate::evidence::is_verification(&order.payload) {
-        return None;
-    }
     let master = crate::ferry::master_of(&route.communications)
         .ok()
         .flatten();
-    if master.as_deref() == Some(order.issued_by.as_str()) {
+    if review_exempt(order, master.as_deref()) {
         return None;
     }
     let (policy, _) = effective(&route.communications, &route.project_id);
     let tasks = crate::list_tasks(route).ok()?;
     review_hold_among(&tasks, policy.waiting_cap())
+}
+
+/// Orders the review limit never holds: a verification, the master's own order, and a
+/// High-priority one. High is Josh's own request routed by Charon (SYSTEMDIRECTIVES v35);
+/// held behind a project's backlog, Prism's merge requests waited three days (18 Dec).
+#[must_use]
+pub fn review_exempt(order: &crate::Order, master: Option<&str>) -> bool {
+    crate::evidence::is_verification(&order.payload)
+        || master == Some(order.issued_by.as_str())
+        || order.priority == Some(crate::Priority::High)
 }
 
 /// [`review_hold`] counted from `tasks`.
@@ -5541,6 +5548,15 @@ mod tests {
             "a limit of 0 never stops an empty queue"
         );
         assert!(review_hold(1, 0).is_some());
+    }
+
+    #[test]
+    fn josh_s_urgent_orders_are_never_held_by_the_review_limit() {
+        let mut order = task("r", "build", false, None).order;
+        assert!(!review_exempt(&order, Some("josh")), "a normal order waits");
+        assert!(review_exempt(&order, Some("boss")), "the master's own order");
+        order.priority = Some(crate::Priority::High);
+        assert!(review_exempt(&order, Some("josh")), "a High-priority request");
     }
 
     #[test]

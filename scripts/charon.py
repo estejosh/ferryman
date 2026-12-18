@@ -2392,9 +2392,19 @@ JOSH_WORDS = TIER_WORDS + ("release", "public", "publish", "post to", "password"
                            "hardware", "firmware", "radio", "lora", "nebra")
 
 
+# "[prism] Review and merge branch work/m5-web ...": merging reviewed code that passes its tests is
+# standing approval (SYSTEMDIRECTIVES v26). Its body is a product's own words ("client firms", "safe to
+# delete", "password devonly" for a test database), so only its title is read, and only for tier words:
+# matched against the whole text, Prism's three merges went to Josh as taps (18 Dec).
+MERGE_REQUEST = re.compile(r"^\s*(\[[\w.-]+\]\s*)?(review (and|&) )?merge\b", re.I)
+
+
 def josh_only(text):
     """Whether an ask is tier 2 or 3 and stays on Josh's list. ponytail: keyword match, errs toward Josh."""
     low = (text or "").lower()
+    if MERGE_REQUEST.match(low):
+        title = low.strip().splitlines()[0]
+        return any(w in title for w in TIER_WORDS + ("release", "publish"))
     return any(w in low for w in JOSH_WORDS)
 
 
@@ -3690,7 +3700,9 @@ def wake(reason="n8n"):
     if month >= lim["per_month_usd"]:
         once(f"month-cap-{now():%Y-%m}", level="urgent", state="waiting", subject="limit",
              text=f"Charon hit its monthly limit (${month:.2f} of ${lim['per_month_usd']:.0f}) and stopped until next month. {len(items)} items waiting.")
-        return {"ran": False, "why": "month limit", "month": month}
+        # Out of money for the month, requests are still queued without a model, as past the day
+        # cap: from 16 Dec nothing new was routed at all, so requests sat until their deadline tapped Josh.
+        return {"ran": False, "why": "month limit", "month": month, "done": queue_requests_free(items, seen, today)}
     if day >= lim["per_day_usd"]:
         once(f"day-cap-{today}", level="act", state="waiting", subject="limit",
              text=f"Charon hit today's limit (${day:.2f} of ${lim['per_day_usd']:.2f}) and resumes tomorrow. {len(items)} items waiting.")
