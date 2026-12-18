@@ -1325,6 +1325,9 @@ IN_TITLE = (("usb:flipper", r"\bflipper\b"), ("usb:heltec", r"\bheltec\b"), ("us
             ("ssh:nebra", r"(?<![\w/-])nebra\b(?!-)"), ("storage", r"\bs4\b|\bmega (storage|object)|object storage"),
             ("gpu", r"\b(gpu|3090|cuda|comfyui)\b"), ("n8n", r"\bn8n\b"), ("windows", r"\bwindows (build|app|installer|service)\b"),
             ("android build", r"\b(apk|gradle|android)\b"), ("merge", r"\b(merge|land)\b"))
+# The card is often named in the aside or the steps ("boss sheets (GPU)", "render them in ComfyUI"), which the
+# title alone missed: Idle-ish's art went to grouchly, which has no card, for a week (16 Dec).
+GPU_JOB = re.compile(r"\A[^\n]*\([^)\n]*(?<!no )(?<!without )\b(gpu|3090)\b|\b(?<!no )(?<!without )comfyui\b|\bferry gpu run\b", re.I)
 SOFT = {"android build", "windows"}                 # better there, but not a reason to call a job impossible
 
 
@@ -1370,6 +1373,8 @@ def needs(ch, text):
     for need, pat in IN_TITLE:
         if re.search(pat, title, re.I):
             (better if need in SOFT else must).add(need)
+    if GPU_JOB.search(text):
+        must.add("gpu")
     if any(n.startswith("ssh:") for n in must):
         must.discard("n8n")                         # the server runs an n8n of its own
     if "ssh:nebra" in must and (grouchly or "merge" in must) and not re.search(r"(?<![\w/-])nebra\b(?!-)(?!['\u2019]s)", title, re.I):

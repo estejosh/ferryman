@@ -132,7 +132,10 @@ def probes():
     out["linux"] = lambda: (platform.system() == "Linux", platform.system())
     for kind in ("creative", "products", "studio", "markets"):
         for d in sorted((ROOT / kind).glob("*/")):
-            out[f"folder:{d.name.lower()}"] = lambda d=d: (d.is_dir(), str(d))
+            out[f"folder:{d.name.lower()}"] = lambda d=d: (
+                # A folder holding only the synced _project notes is not the project: grouchly had just that
+                # for Idle-ish and was sent its art for a week (16 Dec).
+                any(p.name != "_project" for p in d.iterdir()), str(d))
     if not WIN:
         out["n8n"] = lambda: (run("curl", "-fsS", "-m", "5", "http://127.0.0.1:5678/healthz")[0] == 0, "asked its health page")
     return out
