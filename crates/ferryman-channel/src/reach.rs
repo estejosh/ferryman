@@ -96,12 +96,15 @@ fn elsewhere(
     ))
 }
 
-/// Whether `shelf` holds a folder of this name, whatever its case.
+/// Whether `shelf` holds a folder of this name, whatever its case, with more in it than the
+/// synced `_project` notes: those alone are not the project's files.
 fn on_disk(shelf: &Path, name: &str) -> bool {
     std::fs::read_dir(shelf).is_ok_and(|entries| {
         entries
             .flatten()
-            .any(|e| e.file_name().to_string_lossy().to_lowercase() == name && e.path().is_dir())
+            .filter(|e| e.file_name().to_string_lossy().to_lowercase() == name)
+            .filter_map(|e| std::fs::read_dir(e.path()).ok())
+            .any(|mut inside| inside.any(|e| e.is_ok_and(|e| e.file_name() != "_project")))
     })
 }
 
@@ -114,7 +117,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (root, maps) = (dir.path(), dir.path().join("head"));
         std::fs::create_dir_all(&maps).unwrap();
-        std::fs::create_dir_all(root.join("products/Twerp")).unwrap();
+        std::fs::create_dir_all(root.join("products/Twerp/repo")).unwrap();
+        std::fs::create_dir_all(root.join("creative/tyca/_project")).unwrap();
         std::fs::write(
             maps.join("capabilities-beastly.json"),
             r#"{"can":{"folder:tyca":{"ok":true},"folder:podcast":{"ok":true},"folder:twerp":{"ok":true},"folder:gone":{"ok":false}}}"#,

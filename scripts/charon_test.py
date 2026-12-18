@@ -1482,6 +1482,10 @@ charon.STATE.mkdir(parents=True, exist_ok=True)
 charon.gone = lambda alias: alias == "Ichabod"        # as it was: beastly's worker had been down for 63 hours
 # 16 Dec: a project's files are on one PC only. The job goes there even when that worker is the quiet one.
 assert charon.able(FR, r"read the chats in X:\ferry\products\fructly\_history and write the brief") == (["Ichabod"], [])
+# Art went to the PC with no card because the first line said it in brackets, or only the steps did.
+for t in ("Boss damage sheets (GPU)", "Boss damage sheets\n\nRender them in ComfyUI.", "Sheets\nuse `ferry gpu run --tenant art`"):
+    assert charon.able(FR, t) == (["Ichabod"], []), t
+assert "gpu" not in charon.needs(FR, "Fix the page (no GPU)")[0]
 assert charon.needs(FR, r"read X:\ferry\markets\newthing\_history")[0] == set(), "a folder nobody reports stops nothing"
 # Birderlands: its server work is its own now; it is told so at once, and nothing lands in anyone's line.
 for i, t in enumerate(("vps: deploy the server and publish the signed app",

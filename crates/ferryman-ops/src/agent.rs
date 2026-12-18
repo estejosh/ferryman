@@ -4908,7 +4908,14 @@ async fn attempt(
         ));
         let mut effective = config.with_engine_effort(&engine, Some(effort));
         // Each order runs for its own budget, not one flat limit for every job.
-        effective.timeout = job_budget(routing.as_ref(), config.timeout);
+        // An order the operator's own engine order took has no routing decision, so its
+        // classification says what it is: without it, every such job got the bare floor.
+        let work = ferryman_channel::work::classify_cached(&task.order, route);
+        let (kind, size) = routing.as_ref().map_or_else(
+            || (work.needs.kind.as_str(), work.needs.size.as_str()),
+            |d| (d.kind.as_str(), d.size.as_str()),
+        );
+        effective.timeout = job_budget(kind, size, config.timeout);
         unfinished =
             crate::engines::run_started(&config.agent, &engine.name, &run_key, chrono::Utc::now());
         let done = do_work(
@@ -5046,26 +5053,21 @@ async fn attempt(
     }
 }
 
-/// How long one order may run: by what the router says it is, never less than the
-/// configured `timeout_secs` and never more than two hours. The flat 900 s limit cut long
-/// builds off at fifteen minutes however steadily they were working; a job that is stuck
-/// is caught by the stall guard (no output for `stall_secs`, 20 minutes by default).
-fn job_budget(routing: Option<&ferryman_channel::router::Decision>, floor: Duration) -> Duration {
+/// How long one order may run: by the kind and size of the work (the router's, or the order's
+/// own classification when no router ran), never less than the configured `timeout_secs` and
+/// never more than two hours. The flat 900 s limit cut long builds off at fifteen minutes
+/// however steadily they were working, and renders with them (Idle-ish, Oct-Dec 2026); a job
+/// that is stuck is caught by the stall guard (no output for `stall_secs`, 20 minutes by
+/// default).
+fn job_budget(kind: &str, size: &str, floor: Duration) -> Duration {
     const CEILING: Duration = Duration::from_secs(2 * 3600);
-    let minutes = match routing {
-        Some(d) if matches!(d.kind.as_str(), "code-change" | "plan" | "tests") => {
-            match d.size.as_str() {
-                "small" => 45,
-                "medium" => 90,
-                _ => 120,
-            }
-        }
-        Some(d) => match d.size.as_str() {
-            "small" => 20,
-            "medium" => 40,
-            _ => 60,
-        },
-        None => 0,
+    let minutes = match (kind, size) {
+        ("code-change" | "plan" | "tests" | "image" | "video" | "audio", "small") => 45,
+        ("code-change" | "plan" | "tests" | "image" | "video" | "audio", "medium") => 90,
+        ("code-change" | "plan" | "tests" | "image" | "video" | "audio", _) => 120,
+        (_, "small") => 20,
+        (_, "medium") => 40,
+        _ => 60,
     };
     Duration::from_secs(minutes * 60)
         .max(floor)
@@ -5076,44 +5078,19 @@ fn job_budget(routing: Option<&ferryman_channel::router::Decision>, floor: Durat
 mod job_budget_tests {
     use super::*;
 
-    fn said(kind: &str, size: &str) -> ferryman_channel::router::Decision {
-        ferryman_channel::router::Decision {
-            routing: "smart".into(),
-            role: "build".into(),
-            kind: kind.into(),
-            size: size.into(),
-            needs: Vec::new(),
-            threshold: 0.75,
-            candidates: Vec::new(),
-            winner: None,
-            reason: String::new(),
-            failed: Vec::new(),
-            must_beat: None,
-        }
-    }
-
     #[test]
-    fn a_long_build_gets_past_fifteen_minutes_and_nothing_past_two_hours() {
+    fn a_long_job_gets_past_fifteen_minutes_and_nothing_past_two_hours() {
         let floor = Duration::from_secs(900);
-        assert_eq!(job_budget(None, floor), floor);
+        let minutes = |kind, size| job_budget(kind, size, floor).as_secs() / 60;
+        assert_eq!(minutes("docs", "small"), 20);
+        assert_eq!(minutes("code-change", "medium"), 90);
+        assert_eq!(minutes("plan", "large"), 120);
+        assert_eq!(minutes("image", "large"), 120, "renders");
+        assert_eq!(minutes("chore", "large"), 60, "was 15: no router ran");
         assert_eq!(
-            job_budget(Some(&said("docs", "small")), floor),
-            Duration::from_secs(20 * 60)
-        );
-        assert_eq!(
-            job_budget(Some(&said("code-change", "medium")), floor),
-            Duration::from_secs(90 * 60)
-        );
-        assert_eq!(
-            job_budget(Some(&said("plan", "large")), floor),
-            Duration::from_secs(2 * 3600)
-        );
-        assert_eq!(
-            job_budget(
-                Some(&said("code-change", "large")),
-                Duration::from_secs(9 * 3600)
-            ),
-            Duration::from_secs(9 * 3600)
+            job_budget("docs", "small", Duration::from_secs(9000)),
+            Duration::from_secs(9000),
+            "the operator's own limit is never cut"
         );
     }
 }
