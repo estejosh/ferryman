@@ -24,7 +24,9 @@ use std::sync::{Arc, Mutex};
 use anyhow::{Context, Result, bail};
 use axum::Router;
 use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, OriginalUri, Path as UrlPath, State};
+use axum::extract::{
+    ConnectInfo, DefaultBodyLimit, Extension, OriginalUri, Path as UrlPath, State,
+};
 use axum::http::{HeaderMap, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
@@ -40,6 +42,11 @@ pub const MAX_APP_FILE: usize = 64 * 1024 * 1024;
 pub const MAX_BLOBS: usize = 10_000;
 /// And at most this many bytes of them: 10,000 full blobs would be 10 GB on a small VPS.
 pub const MAX_BYTES: u64 = 1024 * 1024 * 1024;
+/// Per owner, inside the global limits above.
+pub const OWNER_MAX_BLOBS: usize = 2_000;
+pub const OWNER_MAX_BYTES: u64 = 100 * 1024 * 1024;
+/// Mailboxes one client address may open in a day.
+pub const NEW_OWNERS_PER_DAY: u32 = 5;
 pub const KEEP_DAYS: i64 = 30;
 /// Requests a minute per key. The phone polls every 15 minutes and a home machine syncs
 /// once a minute with a handful of requests, so this only stops a runaway or a thief.
@@ -57,6 +64,8 @@ struct Owner {
 
 struct Inner {
     owners: HashMap<String, Owner>,
+    /// Per client address: the day and how many mailboxes it opened.
+    opened: HashMap<String, (i64, u32)>,
     /// Signatures already accepted, with their time, so a captured request cannot be sent
     /// again inside the five-minute window.
     seen: HashMap<String, i64>,
@@ -96,6 +105,7 @@ impl RelayState {
             release: release.clone(),
             inner: Arc::new(Mutex::new(Inner {
                 owners: HashMap::from([(release, first)]),
+                opened: HashMap::new(),
                 seen: HashMap::new(),
                 rate: HashMap::new(),
             })),
@@ -194,6 +204,20 @@ fn owner_of(state: &RelayState, params: &Params) -> Result<String, Refusal> {
 
 fn arg(params: &Params, name: &str) -> String {
     params.get(name).cloned().unwrap_or_default()
+}
+
+/// Who is asking: caddy's `X-Forwarded-For` (its last entry is the one caddy saw), else the peer.
+fn client_ip(
+    headers: &HeaderMap,
+    peer: Option<Extension<ConnectInfo<std::net::SocketAddr>>>,
+) -> String {
+    headers
+        .get("x-forwarded-for")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.rsplit(',').next())
+        .map(|ip| ip.trim().to_string())
+        .or_else(|| peer.map(|Extension(ConnectInfo(a))| a.ip().to_string()))
+        .unwrap_or_default()
 }
 
 /// Check a request's signature, time, freshness and rate against `owner`'s keys; the
@@ -318,9 +342,12 @@ fn usage(dir: &Path) -> (usize, u64) {
     (count, bytes)
 }
 
-/// Refuse a new blob (507) if the relay is full.
+/// Refuse a new blob (507) if `owner` is full, or the relay is; nobody else is touched.
 fn make_room(state: &RelayState, owner: &str) -> Result<(), Refusal> {
     let (mine, my_bytes) = usage(&state.odir(owner));
+    if mine >= OWNER_MAX_BLOBS || my_bytes >= OWNER_MAX_BYTES {
+        return Err((StatusCode::INSUFFICIENT_STORAGE, "this mailbox is full"));
+    }
     let owners: Vec<String> = state.lock().owners.keys().cloned().collect();
     let (mut count, mut bytes) = (0, 0u64);
     for id in owners.iter().filter(|id| *id != owner) {
@@ -382,6 +409,7 @@ fn refused(refusal: Refusal) -> Response {
 async fn put_keys(
     State(state): State<RelayState>,
     UrlPath(params): UrlPath<Params>,
+    peer: Option<Extension<ConnectInfo<std::net::SocketAddr>>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
@@ -418,11 +446,18 @@ async fn put_keys(
         }
         let folder = state.odir(&owner);
         if !inner.owners.contains_key(&owner) {
+            let (day, ip) = (Utc::now().timestamp() / 86_400, client_ip(&headers, peer));
+            inner.opened.retain(|_, (d, _)| *d == day);
+            let slot = inner.opened.entry(ip).or_insert((day, 0));
+            if slot.1 >= NEW_OWNERS_PER_DAY {
+                return Err((StatusCode::TOO_MANY_REQUESTS, "too many new mailboxes"));
+            }
             for sub in ["asks", "answers"] {
                 std::fs::create_dir_all(folder.join(sub))
                     .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "could not store"))?;
             }
             store(&folder.join("master.key"), key.as_bytes())?;
+            slot.1 += 1;
         }
         store(&folder.join("keys.json"), &body)?;
         let entry = Owner {
@@ -633,7 +668,11 @@ pub fn router(state: RelayState) -> Router {
 pub async fn serve(state: RelayState, addr: std::net::SocketAddr) -> Result<()> {
     let listener = tokio::net::TcpListener::bind(addr).await?;
     tracing::info!("relay listening on http://{addr}");
-    axum::serve(listener, router(state)).await?;
+    axum::serve(
+        listener,
+        router(state).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .await?;
     Ok(())
 }
 
@@ -1126,7 +1165,33 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn only_the_release_owner_puts_the_app() {
+    async fn a_full_owner_is_refused_and_the_next_is_unaffected() {
+        let f = fixture();
+        admit(&f).await;
+        let b = bob();
+        assert_eq!(
+            open_bob(&f, &b, &b.master, "2.2.2.2").await,
+            StatusCode::NO_CONTENT
+        );
+        let asks = f.state.odir(&b.id).join("asks");
+        for n in 0..OWNER_MAX_BLOBS {
+            std::fs::write(asks.join(format!("filler-{n}")), b"x").unwrap();
+        }
+        let ask = format!("/v1/o/{}/asks/beastly", b.id);
+        assert_eq!(
+            signed(&f.state, &b.home, "PUT", &ask, b"x").await.0,
+            StatusCode::INSUFFICIENT_STORAGE
+        );
+        assert_eq!(
+            signed(&f.state, &f.beastly, "PUT", "/v1/asks/beastly", b"x")
+                .await
+                .0,
+            StatusCode::NO_CONTENT
+        );
+    }
+
+    #[tokio::test]
+    async fn only_the_release_owner_puts_the_app_and_new_owners_are_rationed_per_address() {
         let f = fixture();
         admit(&f).await;
         let b = bob();
@@ -1157,5 +1222,22 @@ mod tests {
             send(s, "GET", "/v1/app/version.json", b"", &[]).await.0,
             StatusCode::OK
         );
+
+        // Five new mailboxes a day from one address, then no more; another address is fine.
+        let mut codes = Vec::new();
+        for n in 0..=NEW_OWNERS_PER_DAY {
+            let m = AgentIdentity::from_seed("m", [40 + u8::try_from(n).unwrap(); 32]);
+            let id = owner_id(&m.public_key_hex());
+            let list = sign_key_list(&m, vec![key(&b.home, ROLE_HOME)]);
+            let headers = [
+                ("x-ferry-owner-key", m.public_key_hex()),
+                ("x-forwarded-for", "9.9.9.9".to_string()),
+            ];
+            let body = serde_json::to_vec(&list).unwrap();
+            let path = format!("/v1/o/{id}/keys");
+            codes.push(send(s, "PUT", &path, &body, &headers).await.0);
+        }
+        assert_eq!(codes[..5], [StatusCode::NO_CONTENT; 5]);
+        assert_eq!(codes[5], StatusCode::TOO_MANY_REQUESTS);
     }
 }
