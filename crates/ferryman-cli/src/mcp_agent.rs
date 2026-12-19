@@ -846,6 +846,54 @@ fn finished(state: &TaskState) -> bool {
     )
 }
 
+/// Finished orders older than this are folded in catchup (the order files stay on disk).
+const FOLD_DAYS: i64 = 14;
+
+/// Splits finished orders into recent rows (newest first, at most `cap`) and a summary of
+/// the ones that finished more than `days` before `now` (title, outcome, ref; newest
+/// first). Open, waiting and claimed orders are never touched: only `finished` states.
+fn fold_finished(
+    tasks: &[Task],
+    now: DateTime<Utc>,
+    days: i64,
+    cap: usize,
+) -> (Vec<Value>, Vec<Value>) {
+    let cutoff = now - chrono::Duration::days(days);
+    let mut done: Vec<(DateTime<Utc>, Value)> = tasks
+        .iter()
+        .filter(|t| finished(&t.state()))
+        .map(|t| {
+            let mut at = t.order.created_at;
+            at = at.max(t.results.iter().map(|r| r.submitted_at).max().unwrap_or(at));
+            at = at.max(t.reviews.iter().map(|r| r.reviewed_at).max().unwrap_or(at));
+            if let TaskState::Killed { at: k, .. } = t.state() {
+                at = at.max(k);
+            }
+            let mut row = json!({
+                "id": t.order.id,
+                "title": title_of(t, TITLE_CHARS),
+                "outcome": state_name(&t.state()),
+            });
+            if let Some(r) = t
+                .results
+                .iter()
+                .max_by_key(|r| r.revision)
+                .and_then(|r| r.payload.get("ref"))
+                .and_then(Value::as_str)
+            {
+                row["ref"] = json!(short(r, 40));
+            }
+            (at, row)
+        })
+        .collect();
+    done.sort_by(|a, b| b.0.cmp(&a.0));
+    let (recent, old): (Vec<_>, Vec<_>) = done.into_iter().partition(|(at, _)| *at >= cutoff);
+    (
+        recent.into_iter().take(cap).map(|(_, r)| r).collect(),
+        old.into_iter().map(|(_, r)| r).collect(),
+    )
+}
+
 fn is_me(a: &str, b: &str) -> bool {
     ferryman_channel::canonical_agent_name(a) == ferryman_channel::canonical_agent_name(b)
 }
@@ -1909,6 +1957,19 @@ impl Agent {
         });
         if open_total > open_cap {
             data["open_total"] = json!(open_total);
+        }
+        let fold_days = std::env::var("FERRY_CATCHUP_FOLD_DAYS")
+            .ok()
+            .and_then(|v| v.trim().parse::<i64>().ok())
+            .filter(|d| *d >= 0)
+            .unwrap_or(FOLD_DAYS);
+        let (recent_done, folded) = fold_finished(&tasks, Utc::now(), fold_days, open_cap);
+        if !recent_done.is_empty() {
+            data["finished"] = json!(recent_done);
+        }
+        if !folded.is_empty() {
+            let shown: Vec<Value> = folded.iter().take(open_cap).cloned().collect();
+            data["folded"] = json!({ "days": fold_days, "count": folded.len(), "items": shown });
         }
         // PATH.md, when the project has one: its stage and the next three steps.
         match ferryman_channel::project_path::read(&route.workspace) {

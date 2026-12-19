@@ -658,6 +658,36 @@ fn catchup_gives_the_successor_the_brief_and_decisions_within_caps() {
 }
 
 #[test]
+fn old_finished_orders_fold_and_open_ones_never_do() {
+    let w = world();
+    let member = agent(&w, BOSS);
+    issue(&w, "o-old", "finished long ago");
+    issue(&w, "o-open", "still open");
+    ok(&call(
+        &member,
+        "ferry_orders",
+        json!({ "action": "withdraw", "id": "o-old", "note": "done with it" }),
+    ));
+    let tasks = ferryman_channel::list_tasks(&w.route).unwrap();
+    let now = Utc::now();
+    // Fresh: shown as a recent row, nothing folded.
+    let (recent, folded) = fold_finished(&tasks, now, 14, 6);
+    assert_eq!(recent.len(), 1);
+    assert!(folded.is_empty());
+    // 30 days on: folded with its outcome; the open order is in neither list.
+    let (recent, folded) = fold_finished(&tasks, now + chrono::Duration::days(30), 14, 6);
+    assert!(recent.is_empty());
+    assert_eq!(folded.len(), 1);
+    assert_eq!(folded[0]["id"], "o-old");
+    assert_eq!(folded[0]["outcome"], "killed");
+    // And catchup stays quiet about finished work while it is fresh.
+    let data = ok(&call(&member, "ferry_catchup", json!({}))).clone();
+    assert_eq!(data["open"][0]["id"], "o-open");
+    assert_eq!(data["finished"][0]["id"], "o-old");
+    assert!(data.get("folded").is_none());
+}
+
+#[test]
 fn the_primary_staying_busy_keeps_it_from_looking_quiet() {
     let w = world();
     // The Orchestrator holds Marvin, goes ten minutes without a call, then catches up.
