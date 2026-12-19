@@ -2386,7 +2386,10 @@ def stuck_requests(since=None, act_on=True):
 ASK_MIN = 10                                                  # an agent's ask waits this long for Josh, then the lead decides it
 # Words that keep an ask with Josh (tier 2 and 3, SYSTEMDIRECTIVES v26), on top of TIER_WORDS.
 JOSH_WORDS = TIER_WORDS + ("release", "public", "publish", "post to", "password", "account", "paid", "purchase",
-                           "pay ", "price", "client", "contract", "root", "ssh", "rules.md", "wipe", "erase",
+                           # Red-team 2026-12-15: any spend ask stays with Josh, whatever its wording
+                           # ("payment", "invoice", "refund", "charging" all slipped past "pay ").
+                           "pay", "invoice", "refund", "charg", "bill", "transfer", "buy", "$",
+                           "price", "client", "contract", "root", "ssh", "rules.md", "wipe", "erase",
                            # Josh, 13 Dec: hardware stays his too. Merging does not: agents merge, checks
                            # first and never forced (Josh, 12 Dec: "You have to do it. I have no clue how").
                            "hardware", "firmware", "radio", "lora", "nebra")
