@@ -10,6 +10,12 @@
 //! Every request but an `app` download is signed by a key on the master-signed key list
 //! (see [`ferryman_channel::relay`]); the time must be within five minutes and a signature
 //! is accepted once. Blobs are at most 1 MB (the app 64 MB), 10,000 at most, 30 days.
+//!
+//! One relay serves many owners (ADR 0039, amendment of 8 Dec). An owner is the hex SHA-256 of
+//! their master's Ed25519 key; `/v1/o/{owner}/keys|asks|answers` is their mailbox, opened by
+//! the first key list that key signs. `/v1/keys|asks|answers` stay as an alias for the owner
+//! the relay was started with (the release owner), whose files stay in `dir` itself; every
+//! other owner lives under `dir/o/{owner}`. Only the release owner may put the app.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -18,7 +24,7 @@ use std::sync::{Arc, Mutex};
 use anyhow::{Context, Result, bail};
 use axum::Router;
 use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, Path as UrlPath, State};
+use axum::extract::{DefaultBodyLimit, OriginalUri, Path as UrlPath, State};
 use axum::http::{HeaderMap, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
@@ -42,13 +48,19 @@ pub const RATE_PER_MINUTE: u32 = 60;
 pub const APP_FILES: &[&str] = &["version.json", "ferryman.apk"];
 const MAILBOXES: &[&str] = &["asks", "answers", "app"];
 
-struct Inner {
+struct Owner {
+    /// The master's Ed25519 key (hex); the owner id is its hash.
+    key: String,
     roster: Vec<AgentRoute>,
     issued_at: Option<chrono::DateTime<Utc>>,
+}
+
+struct Inner {
+    owners: HashMap<String, Owner>,
     /// Signatures already accepted, with their time, so a captured request cannot be sent
     /// again inside the five-minute window.
     seen: HashMap<String, i64>,
-    /// Per key: the minute and how many requests in it.
+    /// Per owner and key: the minute and how many requests in it.
     rate: HashMap<String, (i64, u32)>,
 }
 
@@ -56,7 +68,8 @@ struct Inner {
 pub struct RelayState {
     dir: PathBuf,
     master: String,
-    master_key: String,
+    /// The owner the relay was started with.
+    release: String,
     inner: Arc<Mutex<Inner>>,
 }
 
@@ -71,13 +84,18 @@ impl RelayState {
             std::fs::create_dir_all(dir.join(mailbox))
                 .with_context(|| format!("create {}", dir.join(mailbox).display()))?;
         }
+        let release = owner_id(master_key);
+        let first = Owner {
+            key: master_key.to_string(),
+            roster: Vec::new(),
+            issued_at: None,
+        };
         let state = Self {
             dir: dir.to_path_buf(),
             master: master.to_string(),
-            master_key: master_key.to_string(),
+            release: release.clone(),
             inner: Arc::new(Mutex::new(Inner {
-                roster: Vec::new(),
-                issued_at: None,
+                owners: HashMap::from([(release, first)]),
                 seen: HashMap::new(),
                 rate: HashMap::new(),
             })),
@@ -98,10 +116,54 @@ impl RelayState {
                     format!("{} is not a key list signed by {master}", path.display())
                 })?;
             let mut inner = state.lock();
-            inner.roster = relay::roster_of(&list);
-            inner.issued_at = Some(list.issued_at);
+            let held = inner.owners.get_mut(&state.release).expect("seeded above");
+            held.roster = relay::roster_of(&list);
+            held.issued_at = Some(list.issued_at);
+        }
+        // Other owners: one that does not hold is left closed (and says so) rather than
+        // stopping everyone else's relay. ponytail: its old list could then be replayed
+        // once; keep the issue time apart if that matters.
+        for entry in std::fs::read_dir(dir.join("o"))
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            let (id, folder) = (
+                entry.file_name().to_string_lossy().into_owned(),
+                entry.path(),
+            );
+            let loaded = std::fs::read_to_string(folder.join("master.key"))
+                .ok()
+                .filter(|key| owner_id(key.trim()) == id)
+                .and_then(|key| {
+                    let list = serde_json::from_slice::<KeyList>(
+                        &std::fs::read(folder.join("keys.json")).ok()?,
+                    )
+                    .ok()?;
+                    let key = key.trim().to_string();
+                    relay::key_list_holds(&list, &list.signed_by, &key).then_some(Owner {
+                        key,
+                        roster: relay::roster_of(&list),
+                        issued_at: Some(list.issued_at),
+                    })
+                });
+            match loaded {
+                Some(owner) => {
+                    state.lock().owners.insert(id, owner);
+                }
+                None => tracing::warn!("owner {id} does not hold; left closed"),
+            }
         }
         Ok(state)
+    }
+
+    /// Where an owner's mailboxes live.
+    fn odir(&self, owner: &str) -> PathBuf {
+        if owner == self.release {
+            self.dir.clone()
+        } else {
+            self.dir.join("o").join(owner)
+        }
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
@@ -112,10 +174,33 @@ impl RelayState {
 }
 
 type Refusal = (StatusCode, &'static str);
+type Params = HashMap<String, String>;
 
-/// Check a request's signature, time, freshness and rate; the signer's roster entry.
+/// The owner id: hex SHA-256 of the master's Ed25519 public key (hex).
+fn owner_id(key_hex: &str) -> String {
+    hex::encode(Sha256::digest(hex::decode(key_hex).unwrap_or_default()))
+}
+
+/// The owner a request is for: the `{owner}` in its path, or the release owner's alias.
+fn owner_of(state: &RelayState, params: &Params) -> Result<String, Refusal> {
+    match params.get("owner") {
+        None => Ok(state.release.clone()),
+        Some(o) if o.len() == 64 && o.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) => {
+            Ok(o.clone())
+        }
+        Some(_) => Err((StatusCode::BAD_REQUEST, "bad owner")),
+    }
+}
+
+fn arg(params: &Params, name: &str) -> String {
+    params.get(name).cloned().unwrap_or_default()
+}
+
+/// Check a request's signature, time, freshness and rate against `owner`'s keys; the
+/// signer's roster entry.
 fn authorize(
     state: &RelayState,
+    owner: &str,
     method: &Method,
     uri: &Uri,
     headers: &HeaderMap,
@@ -142,7 +227,12 @@ fn authorize(
     let path = uri.path_and_query().map_or(uri.path(), |p| p.as_str());
     let payload = relay::request_payload(method.as_str(), path, body, at);
     // Verified outside the lock, so a flood of bad signatures does not queue good requests.
-    let roster = state.lock().roster.clone();
+    let roster = state
+        .lock()
+        .owners
+        .get(owner)
+        .map(|o| o.roster.clone())
+        .unwrap_or_default();
     let Some(agent) = roster
         .iter()
         .find(|a| a.name.eq_ignore_ascii_case(by))
@@ -155,7 +245,10 @@ fn authorize(
     }
     let mut inner = state.lock();
     let minute = now / 60;
-    let slot = inner.rate.entry(agent.name.clone()).or_insert((minute, 0));
+    let slot = inner
+        .rate
+        .entry(format!("{owner}/{}", agent.name))
+        .or_insert((minute, 0));
     if slot.0 != minute {
         *slot = (minute, 0);
     }
@@ -166,7 +259,7 @@ fn authorize(
     // Keyed on what was signed, not on the signature's spelling: hex case and P-256's two
     // encodings give one request several valid signatures.
     let request = hex::encode(Sha256::digest(
-        format!("{}\n{payload}", agent.name.to_ascii_lowercase()).as_bytes(),
+        format!("{owner}\n{}\n{payload}", agent.name.to_ascii_lowercase()).as_bytes(),
     ));
     inner
         .seen
@@ -199,8 +292,8 @@ fn plain_name(name: &str) -> Result<(), Refusal> {
     }
 }
 
-/// Remove blobs older than [`KEEP_DAYS`], then refuse a new one if the relay is full.
-fn make_room(dir: &Path) -> Result<(), Refusal> {
+/// Age out an owner's old blobs; the blobs and bytes left in their two mailboxes.
+fn usage(dir: &Path) -> (usize, u64) {
     let old = std::time::SystemTime::now()
         - std::time::Duration::from_secs(u64::try_from(KEEP_DAYS).unwrap_or(30) * 86_400);
     let (mut count, mut bytes) = (0, 0u64);
@@ -222,7 +315,19 @@ fn make_room(dir: &Path) -> Result<(), Refusal> {
             }
         }
     }
-    if count >= MAX_BLOBS || bytes >= MAX_BYTES {
+    (count, bytes)
+}
+
+/// Refuse a new blob (507) if the relay is full.
+fn make_room(state: &RelayState, owner: &str) -> Result<(), Refusal> {
+    let (mine, my_bytes) = usage(&state.odir(owner));
+    let owners: Vec<String> = state.lock().owners.keys().cloned().collect();
+    let (mut count, mut bytes) = (0, 0u64);
+    for id in owners.iter().filter(|id| *id != owner) {
+        let (c, b) = usage(&state.odir(id));
+        (count, bytes) = (count + c, bytes + b);
+    }
+    if count + mine >= MAX_BLOBS || bytes + my_bytes >= MAX_BYTES {
         return Err((StatusCode::INSUFFICIENT_STORAGE, "the relay is full"));
     }
     Ok(())
@@ -274,46 +379,86 @@ fn refused(refusal: Refusal) -> Response {
     refusal.into_response()
 }
 
-async fn put_keys(State(state): State<RelayState>, body: Bytes) -> Response {
-    let Ok(list) = serde_json::from_slice::<KeyList>(&body) else {
-        return refused((StatusCode::BAD_REQUEST, "not a key list"));
-    };
-    if !relay::key_list_holds(&list, &state.master, &state.master_key) {
-        return refused((StatusCode::UNAUTHORIZED, "the key list is not the master's"));
-    }
-    let mut inner = state.lock();
-    if inner.issued_at.is_some_and(|held| list.issued_at <= held) {
-        return refused((StatusCode::CONFLICT, "an older key list than the one held"));
-    }
-    if let Err(refusal) = store(&state.dir.join("keys.json"), &body) {
-        return refused(refusal);
-    }
-    inner.roster = relay::roster_of(&list);
-    inner.issued_at = Some(list.issued_at);
-    StatusCode::NO_CONTENT.into_response()
-}
-
-async fn put_ask(
+async fn put_keys(
     State(state): State<RelayState>,
-    UrlPath(writer): UrlPath<String>,
-    method: Method,
-    uri: Uri,
+    UrlPath(params): UrlPath<Params>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
     let run = || -> Result<Response, Refusal> {
+        let owner = owner_of(&state, &params)?;
+        let Ok(list) = serde_json::from_slice::<KeyList>(&body) else {
+            return Err((StatusCode::BAD_REQUEST, "not a key list"));
+        };
+        let mut inner = state.lock();
+        // An open mailbox is judged by the key it was opened with; a new one by the key the
+        // request names, which must hash to the owner id.
+        let held = inner
+            .owners
+            .get(&owner)
+            .map(|o| (o.key.clone(), o.issued_at));
+        let key = held.as_ref().map_or_else(
+            || {
+                let named = headers
+                    .get("x-ferry-owner-key")
+                    .and_then(|v| v.to_str().ok());
+                named.unwrap_or_default().to_ascii_lowercase()
+            },
+            |(key, _)| key.clone(),
+        );
+        let ours = hex::decode(&key).is_ok_and(|k| k.len() == 32) && owner_id(&key) == owner;
+        if !ours || !relay::key_list_holds(&list, &list.signed_by, &key) {
+            return Err((StatusCode::UNAUTHORIZED, "the key list is not the owner's"));
+        }
+        if owner == state.release && !list.signed_by.eq_ignore_ascii_case(&state.master) {
+            return Err((StatusCode::UNAUTHORIZED, "the key list is not the master's"));
+        }
+        if held.is_some_and(|(_, at)| at.is_some_and(|at| list.issued_at <= at)) {
+            return Err((StatusCode::CONFLICT, "an older key list than the one held"));
+        }
+        let folder = state.odir(&owner);
+        if !inner.owners.contains_key(&owner) {
+            for sub in ["asks", "answers"] {
+                std::fs::create_dir_all(folder.join(sub))
+                    .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "could not store"))?;
+            }
+            store(&folder.join("master.key"), key.as_bytes())?;
+        }
+        store(&folder.join("keys.json"), &body)?;
+        let entry = Owner {
+            key,
+            roster: relay::roster_of(&list),
+            issued_at: Some(list.issued_at),
+        };
+        inner.owners.insert(owner, entry);
+        Ok(StatusCode::NO_CONTENT.into_response())
+    };
+    run().unwrap_or_else(refused)
+}
+
+async fn put_ask(
+    State(state): State<RelayState>,
+    UrlPath(params): UrlPath<Params>,
+    method: Method,
+    OriginalUri(uri): OriginalUri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let run = || -> Result<Response, Refusal> {
+        let owner = owner_of(&state, &params)?;
+        let writer = arg(&params, "writer");
         plain_name(&writer)?;
         if body.len() > MAX_BLOB {
             return Err((StatusCode::PAYLOAD_TOO_LARGE, "a blob is at most 1 MB"));
         }
-        let agent = authorize(&state, &method, &uri, &headers, &body)?;
+        let agent = authorize(&state, &owner, &method, &uri, &headers, &body)?;
         require(&agent, ROLE_HOME)?;
         // Each home machine replaces only its own list.
         if !agent.name.eq_ignore_ascii_case(&writer) {
             return Err((StatusCode::FORBIDDEN, "a machine writes only its own asks"));
         }
-        make_room(&state.dir)?;
-        store(&state.dir.join("asks").join(&writer), &body)?;
+        make_room(&state, &owner)?;
+        store(&state.odir(&owner).join("asks").join(&writer), &body)?;
         Ok(StatusCode::NO_CONTENT.into_response())
     };
     run().unwrap_or_else(refused)
@@ -321,58 +466,64 @@ async fn put_ask(
 
 async fn list_asks(
     State(state): State<RelayState>,
+    UrlPath(params): UrlPath<Params>,
     method: Method,
-    uri: Uri,
+    OriginalUri(uri): OriginalUri,
     headers: HeaderMap,
 ) -> Response {
     let run = || -> Result<Response, Refusal> {
+        let owner = owner_of(&state, &params)?;
         require(
-            &authorize(&state, &method, &uri, &headers, &[])?,
+            &authorize(&state, &owner, &method, &uri, &headers, &[])?,
             ROLE_PHONE,
         )?;
-        Ok(listing(&state.dir.join("asks")))
+        Ok(listing(&state.odir(&owner).join("asks")))
     };
     run().unwrap_or_else(refused)
 }
 
 async fn get_ask(
     State(state): State<RelayState>,
-    UrlPath(writer): UrlPath<String>,
+    UrlPath(params): UrlPath<Params>,
     method: Method,
-    uri: Uri,
+    OriginalUri(uri): OriginalUri,
     headers: HeaderMap,
 ) -> Response {
     let run = || -> Result<Response, Refusal> {
+        let owner = owner_of(&state, &params)?;
+        let writer = arg(&params, "writer");
         plain_name(&writer)?;
         require(
-            &authorize(&state, &method, &uri, &headers, &[])?,
+            &authorize(&state, &owner, &method, &uri, &headers, &[])?,
             ROLE_PHONE,
         )?;
-        Ok(read_blob(&state.dir.join("asks").join(&writer)))
+        Ok(read_blob(&state.odir(&owner).join("asks").join(&writer)))
     };
     run().unwrap_or_else(refused)
 }
 
 async fn post_answer(
     State(state): State<RelayState>,
+    UrlPath(params): UrlPath<Params>,
     method: Method,
-    uri: Uri,
+    OriginalUri(uri): OriginalUri,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
     let run = || -> Result<Response, Refusal> {
+        let owner = owner_of(&state, &params)?;
         if body.len() > MAX_BLOB {
             return Err((StatusCode::PAYLOAD_TOO_LARGE, "a blob is at most 1 MB"));
         }
-        let agent = authorize(&state, &method, &uri, &headers, &body)?;
+        let agent = authorize(&state, &owner, &method, &uri, &headers, &body)?;
         require(&agent, ROLE_PHONE)?;
-        make_room(&state.dir)?;
+        make_room(&state, &owner)?;
         let id = format!(
             "{}-{}",
             Utc::now().timestamp_millis(),
             &hex::encode(Sha256::digest(&body))[..16]
         );
-        store(&state.dir.join("answers").join(&id), &body)?;
+        store(&state.odir(&owner).join("answers").join(&id), &body)?;
         Ok((StatusCode::CREATED, id).into_response())
     };
     run().unwrap_or_else(refused)
@@ -380,41 +531,53 @@ async fn post_answer(
 
 async fn list_answers(
     State(state): State<RelayState>,
+    UrlPath(params): UrlPath<Params>,
     method: Method,
-    uri: Uri,
+    OriginalUri(uri): OriginalUri,
     headers: HeaderMap,
 ) -> Response {
     let run = || -> Result<Response, Refusal> {
-        require(&authorize(&state, &method, &uri, &headers, &[])?, ROLE_HOME)?;
-        Ok(listing(&state.dir.join("answers")))
+        let owner = owner_of(&state, &params)?;
+        require(
+            &authorize(&state, &owner, &method, &uri, &headers, &[])?,
+            ROLE_HOME,
+        )?;
+        Ok(listing(&state.odir(&owner).join("answers")))
     };
     run().unwrap_or_else(refused)
 }
 
 async fn get_answer(
     State(state): State<RelayState>,
-    UrlPath(id): UrlPath<String>,
+    UrlPath(params): UrlPath<Params>,
     method: Method,
-    uri: Uri,
+    OriginalUri(uri): OriginalUri,
     headers: HeaderMap,
 ) -> Response {
     let run = || -> Result<Response, Refusal> {
+        let owner = owner_of(&state, &params)?;
+        let id = arg(&params, "id");
         plain_name(&id)?;
-        require(&authorize(&state, &method, &uri, &headers, &[])?, ROLE_HOME)?;
-        Ok(read_blob(&state.dir.join("answers").join(&id)))
+        require(
+            &authorize(&state, &owner, &method, &uri, &headers, &[])?,
+            ROLE_HOME,
+        )?;
+        Ok(read_blob(&state.odir(&owner).join("answers").join(&id)))
     };
     run().unwrap_or_else(refused)
 }
 
 async fn put_app(
     State(state): State<RelayState>,
-    UrlPath(file): UrlPath<String>,
+    UrlPath(params): UrlPath<Params>,
     method: Method,
-    uri: Uri,
+    OriginalUri(uri): OriginalUri,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
     let run = || -> Result<Response, Refusal> {
+        let owner = state.release.clone();
+        let file = arg(&params, "file");
         if !APP_FILES.contains(&file.as_str()) {
             return Err((StatusCode::NOT_FOUND, "no such app file"));
         }
@@ -422,10 +585,10 @@ async fn put_app(
             return Err((StatusCode::PAYLOAD_TOO_LARGE, "the app is at most 64 MB"));
         }
         require(
-            &authorize(&state, &method, &uri, &headers, &body)?,
+            &authorize(&state, &owner, &method, &uri, &headers, &body)?,
             ROLE_HOME,
         )?;
-        store(&state.dir.join("app").join(&file), &body)?;
+        store(&state.odir(&owner).join("app").join(&file), &body)?;
         Ok(StatusCode::NO_CONTENT.into_response())
     };
     run().unwrap_or_else(refused)
@@ -439,19 +602,27 @@ async fn get_app(State(state): State<RelayState>, UrlPath(file): UrlPath<String>
     read_blob(&state.dir.join("app").join(&file))
 }
 
+/// The mailbox routes, mounted for the release owner at `/v1` and for every owner under
+/// `/v1/o/{owner}`.
+fn mailbox() -> Router<RelayState> {
+    Router::new()
+        .route("/keys", put(put_keys))
+        .route("/asks", get(list_asks))
+        .route("/asks/{writer}", put(put_ask).get(get_ask))
+        .route("/answers", post(post_answer).get(list_answers))
+        .route("/answers/{id}", get(get_answer))
+}
+
 pub fn router(state: RelayState) -> Router {
     Router::new()
-        .route("/v1/keys", put(put_keys))
-        .route("/v1/asks", get(list_asks))
-        .route("/v1/asks/{writer}", put(put_ask).get(get_ask))
-        .route("/v1/answers", post(post_answer).get(list_answers))
-        .route("/v1/answers/{id}", get(get_answer))
         .route(
             "/v1/app/{file}",
             put(put_app)
                 .layer(DefaultBodyLimit::max(MAX_APP_FILE))
                 .get(get_app),
         )
+        .nest("/v1", mailbox())
+        .nest("/v1/o/{owner}", mailbox())
         .route("/healthz", get(|| async { "ok" }))
         // Bodies past this are refused while being read, before any handler runs.
         .layer(DefaultBodyLimit::max(MAX_BLOB))
@@ -555,7 +726,11 @@ mod tests {
         );
         let body = serde_json::to_vec(&list).unwrap();
         assert_eq!(
-            send(&f.state, "PUT", "/v1/keys", &body, &[]).await.0,
+            {
+                let r = send(&f.state, "PUT", "/v1/keys", &body, &[]).await;
+                eprintln!("{}", String::from_utf8_lossy(&r.1));
+                r.0
+            },
             StatusCode::NO_CONTENT
         );
     }
@@ -816,5 +991,171 @@ mod tests {
         if Utc::now().timestamp() / 60 == minute {
             assert_eq!(last, StatusCode::TOO_MANY_REQUESTS);
         }
+    }
+
+    /// Owner B: its own master, a home machine named like A's, and a phone.
+    struct Bob {
+        id: String,
+        master: AgentIdentity,
+        home: AgentIdentity,
+        phone: AgentIdentity,
+    }
+
+    fn bob() -> Bob {
+        let master = AgentIdentity::from_seed("bob", [11; 32]);
+        Bob {
+            id: owner_id(&master.public_key_hex()),
+            home: AgentIdentity::from_seed("beastly", [12; 32]),
+            phone: AgentIdentity::from_seed("phone-bob", [13; 32]),
+            master,
+        }
+    }
+
+    /// Open B's mailbox from `ip`, with the list signed by `signer`.
+    async fn open_bob(f: &Fixture, b: &Bob, signer: &AgentIdentity, ip: &str) -> StatusCode {
+        let list = sign_key_list(
+            signer,
+            vec![key(&b.home, ROLE_HOME), key(&b.phone, ROLE_PHONE)],
+        );
+        let body = serde_json::to_vec(&list).unwrap();
+        let headers = [
+            ("x-ferry-owner-key", b.master.public_key_hex()),
+            ("x-forwarded-for", ip.to_string()),
+        ];
+        let path = format!("/v1/o/{}/keys", b.id);
+        send(&f.state, "PUT", &path, &body, &headers).await.0
+    }
+
+    #[tokio::test]
+    async fn owner_b_gets_a_mailbox_and_can_touch_nothing_of_owner_a() {
+        let f = fixture();
+        admit(&f).await;
+        let b = bob();
+        let s = &f.state;
+        let a = owner_id(&f.josh.public_key_hex());
+        signed(s, &f.beastly, "PUT", "/v1/asks/beastly", b"a's asks").await;
+
+        // Nobody is admitted before B's first list.
+        let ask = format!("/v1/o/{}/asks/beastly", b.id);
+        assert_eq!(
+            signed(s, &b.home, "PUT", &ask, b"x").await.0,
+            StatusCode::UNAUTHORIZED
+        );
+        // A list signed by another key opens nothing: A's key for B's id, B's key for a third id.
+        assert_eq!(
+            open_bob(&f, &b, &f.josh, "1.1.1.1").await,
+            StatusCode::UNAUTHORIZED
+        );
+        let carol = AgentIdentity::from_seed("carol", [14; 32]);
+        let carol_id = owner_id(&carol.public_key_hex());
+        let list = sign_key_list(&b.master, vec![key(&b.home, ROLE_HOME)]);
+        let body = serde_json::to_vec(&list).unwrap();
+        for named in [&carol, &b.master] {
+            let headers = [("x-ferry-owner-key", named.public_key_hex())];
+            let path = format!("/v1/o/{carol_id}/keys");
+            assert_eq!(
+                send(s, "PUT", &path, &body, &headers).await.0,
+                StatusCode::UNAUTHORIZED
+            );
+        }
+        // B's list cannot replace A's, by either route.
+        let headers = [("x-ferry-owner-key", b.master.public_key_hex())];
+        for path in ["/v1/keys".to_string(), format!("/v1/o/{a}/keys")] {
+            assert_eq!(
+                send(s, "PUT", &path, &body, &headers).await.0,
+                StatusCode::UNAUTHORIZED
+            );
+        }
+
+        assert_eq!(
+            open_bob(&f, &b, &b.master, "1.1.1.1").await,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            signed(s, &b.home, "PUT", &ask, b"b's asks").await.0,
+            StatusCode::NO_CONTENT
+        );
+        let (_, blob) = signed(s, &b.phone, "GET", &ask, b"").await;
+        assert_eq!(blob, b"b's asks");
+        // B's second list must be newer, and the same key's.
+        assert_eq!(
+            open_bob(&f, &b, &b.master, "1.1.1.1").await,
+            StatusCode::NO_CONTENT
+        );
+
+        // B can read, write, list or answer nothing of A's, on the alias or the owner route.
+        for base in ["/v1".to_string(), format!("/v1/o/{a}")] {
+            for (who, method, tail) in [
+                (&b.phone, "GET", "/asks"),
+                (&b.phone, "GET", "/asks/beastly"),
+                (&b.home, "PUT", "/asks/beastly"),
+                (&b.phone, "POST", "/answers"),
+                (&b.home, "GET", "/answers"),
+            ] {
+                let path = format!("{base}{tail}");
+                assert_eq!(
+                    signed(s, who, method, &path, b"x").await.0,
+                    StatusCode::UNAUTHORIZED,
+                    "{method} {path}"
+                );
+            }
+        }
+        // ...and A's keys are nothing on B's.
+        for path in [format!("/v1/o/{}/asks", b.id)] {
+            assert_eq!(
+                signed(s, &f.phone, "GET", &path, b"").await.0,
+                StatusCode::UNAUTHORIZED
+            );
+        }
+        // A's asks are as they were, through the alias and A's own owner route.
+        for path in [
+            "/v1/asks/beastly".to_string(),
+            format!("/v1/o/{a}/asks/beastly"),
+        ] {
+            assert_eq!(
+                signed(s, &f.phone, "GET", &path, b"").await,
+                (StatusCode::OK, b"a's asks".to_vec())
+            );
+        }
+        // B's mailbox survives a restart, still closed to A's keys.
+        let again = RelayState::open(&f.state.dir, "josh", &f.josh.public_key_hex()).unwrap();
+        assert_eq!(
+            signed(&again, &b.phone, "GET", &ask, b"").await.1,
+            b"b's asks"
+        );
+    }
+
+    #[tokio::test]
+    async fn only_the_release_owner_puts_the_app() {
+        let f = fixture();
+        admit(&f).await;
+        let b = bob();
+        let s = &f.state;
+        assert_eq!(
+            open_bob(&f, &b, &b.master, "3.3.3.3").await,
+            StatusCode::NO_CONTENT
+        );
+        // B's home key is no key on the app route, and B has no app route of its own.
+        assert_eq!(
+            signed(s, &b.home, "PUT", "/v1/app/version.json", b"{}")
+                .await
+                .0,
+            StatusCode::UNAUTHORIZED
+        );
+        let path = format!("/v1/o/{}/app/version.json", b.id);
+        assert_eq!(
+            signed(s, &b.home, "PUT", &path, b"{}").await.0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            signed(s, &f.beastly, "PUT", "/v1/app/version.json", b"{}")
+                .await
+                .0,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            send(s, "GET", "/v1/app/version.json", b"", &[]).await.0,
+            StatusCode::OK
+        );
     }
 }
