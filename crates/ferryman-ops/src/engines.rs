@@ -2787,6 +2787,15 @@ pub async fn probe(spec: &EngineSpec, key: Option<&str>) -> Probe {
 /// [`probe`], waiting at most `deadline` for the completion.
 pub async fn probe_within(spec: &EngineSpec, key: Option<&str>, deadline: Duration) -> Probe {
     let mut found = probe_endpoint(spec, key, deadline).await;
+    // A GPU engine's server is started on demand with its grant and stopped when idle, so
+    // finding it not running says nothing against it: it is unprobed until it next runs.
+    if found.down.is_some()
+        && found.proof == Proof::Unprobed
+        && crate::gpu::is_gpu_engine(&spec.name)
+    {
+        found.down = None;
+        found.proof = Proof::Unprobed;
+    }
     if proved_by_cli(spec) && found.proof == Proof::Answered {
         found.proof = Proof::Reachable;
     }

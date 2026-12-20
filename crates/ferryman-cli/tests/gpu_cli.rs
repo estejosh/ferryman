@@ -169,3 +169,58 @@ fn the_full_stop_shows_in_status_until_it_is_lifted() {
         "{status}"
     );
 }
+
+#[test]
+fn a_queued_job_runs_on_its_own_and_shows_in_the_usage() {
+    let w = world();
+    let ferry = env!("CARGO_BIN_EXE_ferry");
+    let add = w.ferry(&[
+        "gpu",
+        "queue",
+        "add",
+        "--for",
+        "natv",
+        "--vram",
+        "1000",
+        "--model",
+        "wan",
+        "--id",
+        "natv-test",
+        "--",
+        ferry,
+        "gpu",
+        "status",
+    ]);
+    assert!(add.status.success(), "{}", err(&add));
+    assert!(out(&add).contains("queued natv-test"), "{}", out(&add));
+    // Queuing it started `ferry gpu serve` in the background; wait for the job to end.
+    let mut done = false;
+    for _ in 0..150 {
+        let list = w.ferry(&["gpu", "queue", "list", "--json"]);
+        let json: serde_json::Value = serde_json::from_slice(&list.stdout).unwrap();
+        if json["done"].as_array().is_some_and(|d| !d.is_empty()) {
+            assert_eq!(json["done"][0]["exit"], 0, "{json}");
+            assert_eq!(json["serving"], true, "{json}");
+            done = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    assert!(done, "the job never ended");
+    let usage = w.ferry(&["gpu", "usage", "--days", "1", "--json"]);
+    let days: serde_json::Value = serde_json::from_slice(&usage.stdout).unwrap();
+    assert_eq!(days[0]["grants"], 1, "{days}");
+    assert!(days[0]["by_who"]["natv"].is_number(), "{days}");
+    // Stop the background serve this test started.
+    let beat: serde_json::Value =
+        serde_json::from_slice(&w.ferry(&["gpu", "queue", "list", "--json"]).stdout).unwrap();
+    if let Some(pid) = beat["beat"]["pid"].as_u64() {
+        let _ = if cfg!(windows) {
+            Command::new("taskkill")
+                .args(["/PID", &pid.to_string(), "/F"])
+                .output()
+        } else {
+            Command::new("kill").arg(pid.to_string()).output()
+        };
+    }
+}

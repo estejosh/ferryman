@@ -33,6 +33,7 @@ pub mod fleet;
 pub mod fleethome;
 pub mod governor;
 pub mod gpu;
+pub mod gpu_jobs;
 pub mod grade;
 pub mod health;
 pub mod heavy;

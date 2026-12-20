@@ -9629,6 +9629,13 @@ async fn run_fleet(
                 }
                 Err(error) => report.warn(&format!("gpu lane: {error:#}")),
             }
+            // The GPU job queue runs on its own; this is one of its watchdogs (the operating
+            // system is the other). Cheap: a lock check when it is already running.
+            match ferryman_ops::gpu_jobs::ensure(lane.dir()) {
+                Ok(true) => report.info("gpu queue: `ferry gpu serve` was not running; started it"),
+                Ok(false) => {}
+                Err(error) => report.warn(&format!("gpu queue: {error:#}")),
+            }
         }
 
         // The projects the fleet is focused on are looked at first, then the rest,

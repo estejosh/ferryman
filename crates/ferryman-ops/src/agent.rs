@@ -4916,6 +4916,45 @@ async fn attempt(
             |d| (d.kind.as_str(), d.size.as_str()),
         );
         effective.timeout = job_budget(kind, size, config.timeout);
+        // A GPU engine (a local model on this machine's card, `[gpu.engines]` in ferry.toml)
+        // is one engine among the others, not a last resort (Josh, 20 Dec 2026: "a resort
+        // among many"). It runs the order when the lane grants it the card at once, beside
+        // whatever the cloud engines are doing, and holds the card until the run ends. When
+        // the card is booked, or the person is at the machine and the model is over the light
+        // budget, the order goes straight to the next engine instead of waiting.
+        let asked = if crate::gpu::is_gpu_engine(&engine.name) {
+            let name = engine.name.clone();
+            tokio::task::spawn_blocking(move || crate::gpu::hold_for_engine(&name))
+                .await
+                .unwrap_or_else(|join| Err(anyhow::anyhow!("the gpu lane check stopped: {join}")))
+        } else {
+            Ok(None)
+        };
+        let _card = match asked {
+            Ok(None) => None,
+            Ok(Some(Some(hold))) => {
+                report.info(&format!(
+                    "  {id}: {} has the card ({})",
+                    engine.name,
+                    hold.id()
+                ));
+                Some(hold)
+            }
+            Ok(Some(None)) => {
+                report.info(&format!(
+                    "  {id}: {} runs on the GPU and the card is not free for it now; trying the next engine",
+                    engine.name
+                ));
+                continue;
+            }
+            Err(error) => {
+                report.warn(&format!(
+                    "  {id}: {} runs on the GPU and the gpu lane could not be asked ({error:#}); trying the next engine",
+                    engine.name
+                ));
+                continue;
+            }
+        };
         unfinished =
             crate::engines::run_started(&config.agent, &engine.name, &run_key, chrono::Utc::now());
         let done = do_work(

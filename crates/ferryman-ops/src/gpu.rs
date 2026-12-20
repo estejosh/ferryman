@@ -69,6 +69,39 @@ pub struct GpuConfig {
     /// Process names (a part is enough) that are a foreground GPU app, such as a game. While
     /// one runs, no light work is admitted.
     pub foreground: Vec<String>,
+    /// Engines (by their name in `agent.toml`) that run on this card, such as a local model
+    /// server. The worker routes to one like any other engine, beside the cloud ones, but
+    /// only when the lane grants it the card at once; otherwise the order goes to the next
+    /// engine. See [`GpuEngine`].
+    pub engines: BTreeMap<String, GpuEngine>,
+    /// What says someone is at the machine. `input` (the default): keyboard and mouse
+    /// alone, when they can be read. `full`: also a full-screen window, a call, snifrig.
+    pub presence: String,
+}
+
+/// `[gpu.engines.<name>]`: what an engine needs from the card while it runs an order.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct GpuEngine {
+    /// Video memory it needs, MB. Over the light budget, it gets the card only while the
+    /// person is away; under it, also while they are at the machine.
+    pub vram_mb: u64,
+    /// Its place in the lane. Lower than every booked job (the default, -10, is below the
+    /// lowest order priority), so it only fills time the card has nothing else to do.
+    pub priority: Option<i64>,
+    /// The `[gpu.tenants]` server it needs (started with the grant, stopped when idle or in
+    /// the way of the next job). Empty means the engine's own name.
+    pub tenant: String,
+}
+
+impl GpuEngine {
+    /// The default lane priority of a GPU engine: under every booked job.
+    pub const PRIORITY: i64 = -10;
+
+    #[must_use]
+    pub fn priority(&self) -> i64 {
+        self.priority.unwrap_or(Self::PRIORITY)
+    }
 }
 
 impl Default for GpuConfig {
@@ -86,6 +119,8 @@ impl Default for GpuConfig {
             light_start_mb: 8 * 1024,
             light_step_mb: 2 * 1024,
             foreground: Vec::new(),
+            engines: BTreeMap::new(),
+            presence: "input".into(),
         }
     }
 }
@@ -268,6 +303,22 @@ impl Light {
         };
         self.away = !self.stopped && !call && fullscreen.is_none() && !present;
         self.foreground = self.stopped || call || sense.foreground;
+        // Josh, 20 Dec 2026: "If the mouse is not working recently, I'm not using pc." With
+        // `presence = "input"` (the default) keyboard and mouse decide alone whenever they
+        // can be read: no input for `active_secs` is away, whatever a full-screen window, a
+        // microphone or snifrig says. Only the full stop still holds the card.
+        // `presence = "full"` keeps those other signs as present too.
+        if config.presence != "full"
+            && let Some(idle) = sense.input_idle_secs
+        {
+            self.away = !self.stopped && idle >= config.active_secs;
+            if !self.stopped {
+                self.reason = format!("input idle {idle}s");
+            }
+            if self.away {
+                self.foreground = false;
+            }
+        }
         self.input_idle_secs = sense.input_idle_secs;
         self.sensed_at = now;
     }
@@ -522,6 +573,12 @@ impl Gpu {
         Self { dir, config }
     }
 
+    /// Where the lane keeps its state.
+    #[must_use]
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
     /// This machine's lane: the config from the ferry root, the state in the per-user folder.
     ///
     /// # Errors
@@ -569,7 +626,15 @@ impl Gpu {
             .unwrap_or_default();
         lane.limits = self.config.limits();
         lane.limits.cap = light.cap(&self.config);
+        let before: Vec<crate::sched::Grant> = lane.grants().to_vec();
         let out = f(&mut lane, &mut light);
+        // Every grant that ended under this lock goes in the history, the one record of
+        // how much the card was used and by whom (`ferry gpu usage`).
+        let ended: Vec<&crate::sched::Grant> =
+            before.iter().filter(|g| !lane.holds(&g.id)).collect();
+        if !ended.is_empty() {
+            record_ended(&self.dir, &ended, now(), light.away);
+        }
         let tmp = self.dir.join("lane.json.tmp");
         fs::write(&tmp, serde_json::to_vec_pretty(&lane)?)?;
         fs::rename(&tmp, &path)?;
@@ -667,7 +732,10 @@ impl Gpu {
     pub fn tick(&self, now: u64, alive: impl Fn(u32) -> bool) -> Result<Vec<TenantAction>> {
         self.locked(|lane, light| {
             lane.reap(now, alive);
-            let mut actions = lane.schedule(now);
+            let starts = lane.schedule(now);
+            // A warm server in the way of the job that now has the card stops first.
+            let mut actions = lane.stop_tenants_in_the_way();
+            actions.extend(starts);
             actions.extend(if light.stopped {
                 lane.stop_all_tenants()
             } else {
@@ -775,6 +843,24 @@ impl Gpu {
         }
     }
 
+    /// Ask for the card without waiting: granted now (the id), or None, having left the line.
+    ///
+    /// For work that has somewhere else to go (a local model engine next to cloud engines):
+    /// it takes the card only when nothing booked is ahead of it and the mode allows it,
+    /// and otherwise goes elsewhere instead of holding up the line.
+    ///
+    /// # Errors
+    /// Refused at enqueue, or the state is unwritable.
+    pub fn try_acquire(&self, ask: &Ask) -> Result<Option<String>> {
+        self.enqueue(ask, now())?;
+        self.step()?;
+        if self.with(|lane| lane.holds(&ask.id))? {
+            return Ok(Some(ask.id.clone()));
+        }
+        self.with(|lane| lane.cancel(&ask.id))?;
+        Ok(None)
+    }
+
     /// Give the card back (or leave the line), then let the next in line have it.
     ///
     /// # Errors
@@ -844,6 +930,124 @@ impl Gpu {
             &|pid| parents.get(&pid).copied(),
         ))
     }
+}
+
+/// One ended grant in `<gpu dir>/history.jsonl`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Used {
+    pub id: String,
+    /// The tenant, or who asked (the id without its `-<pid>-<n>` tail).
+    pub who: String,
+    pub vram_mb: u64,
+    pub waited_secs: u64,
+    pub started: u64,
+    pub ended: u64,
+    /// The machine was sensed away when it ended.
+    pub away: bool,
+}
+
+/// The id without the `-<pid>-<n>` that [`Gpu::new_id`] adds.
+#[must_use]
+pub fn who_of(id: &str) -> String {
+    let mut parts: Vec<&str> = id.rsplitn(3, '-').collect();
+    if parts.len() == 3
+        && parts[0].chars().all(|c| c.is_ascii_digit())
+        && parts[1].chars().all(|c| c.is_ascii_digit())
+    {
+        return parts.remove(2).to_string();
+    }
+    id.to_string()
+}
+
+fn record_ended(dir: &Path, ended: &[&crate::sched::Grant], now: u64, away: bool) {
+    use std::io::Write as _;
+    let Ok(mut file) = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("history.jsonl"))
+    else {
+        return;
+    };
+    for g in ended {
+        let used = Used {
+            id: g.id.clone(),
+            who: g.tenant.clone().unwrap_or_else(|| who_of(&g.id)),
+            vram_mb: g.cost,
+            waited_secs: g.waited_secs,
+            started: g.granted_at,
+            ended: now,
+            away,
+        };
+        if let Ok(line) = serde_json::to_string(&used) {
+            let _ = writeln!(file, "{line}");
+        }
+    }
+}
+
+/// The ended grants since `since` (unix seconds), oldest first. Lines that do not read are
+/// skipped.
+#[must_use]
+pub fn history(dir: &Path, since: u64) -> Vec<Used> {
+    fs::read_to_string(dir.join("history.jsonl"))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Used>(line).ok())
+        .filter(|u| u.ended >= since)
+        .collect()
+}
+
+/// One UTC day of card use.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct Day {
+    /// `YYYY-MM-DD`, UTC.
+    pub day: String,
+    pub grants: usize,
+    /// Seconds grants were held, split over the days a grant spans. Two grants at once
+    /// (a card wider than one) each count.
+    pub busy_secs: u64,
+    /// Busy share of the day, 0 to 1 (of the part of today that has passed).
+    pub busy_share: f64,
+    /// Seconds held per user of the card.
+    pub by_who: BTreeMap<String, u64>,
+}
+
+/// Card use per UTC day, from `used`, for the days from `since` to `now`.
+#[must_use]
+pub fn usage(used: &[Used], since: u64, now: u64) -> Vec<Day> {
+    let first = since - since % DAY_SECS;
+    let mut days: Vec<Day> = (0..)
+        .map(|n| first + n * DAY_SECS)
+        .take_while(|start| *start <= now)
+        .map(|start| Day {
+            day: chrono::DateTime::from_timestamp(i64::try_from(start).unwrap_or(0), 0)
+                .map(|t| t.format("%Y-%m-%d").to_string())
+                .unwrap_or_default(),
+            ..Day::default()
+        })
+        .collect();
+    for u in used {
+        for (n, day) in days.iter_mut().enumerate() {
+            let start = first + n as u64 * DAY_SECS;
+            let end = start + DAY_SECS;
+            let from = u.started.max(start);
+            let to = u.ended.min(end);
+            if to > from {
+                day.busy_secs += to - from;
+                *day.by_who.entry(u.who.clone()).or_default() += to - from;
+            }
+            if (start..end).contains(&u.started) {
+                day.grants += 1;
+            }
+        }
+    }
+    for (n, day) in days.iter_mut().enumerate() {
+        let start = first + n as u64 * DAY_SECS;
+        let span = now.saturating_sub(start).clamp(1, DAY_SECS);
+        #[allow(clippy::cast_precision_loss)]
+        let share = (day.busy_secs as f64 / span as f64).min(1.0);
+        day.busy_share = share;
+    }
+    days
 }
 
 /// A grant being held: the lease is renewed until this drops, then the card is released.
@@ -1000,6 +1204,44 @@ pub fn unmanaged_holders(
         .collect()
 }
 
+/// The card for one order run on a GPU engine (`[gpu.engines.<engine>]`), without waiting.
+///
+/// `Ok(None)` when `engine` is not a GPU engine on this machine: it runs as any engine does.
+/// `Ok(Some(None))` when it is, but the card is not free for it right now (booked work is
+/// ahead, the person is at the machine and it is too big for the light budget, a full stop):
+/// the order goes to the next engine. `Ok(Some(Some(hold)))` when it may run; the hold keeps
+/// the grant (and the engine's server) until it drops.
+///
+/// # Errors
+/// The lane could not be opened.
+pub fn hold_for_engine(engine: &str) -> Result<Option<Option<Hold>>> {
+    let gpu = Gpu::open()?;
+    let Some(need) = gpu.config.engines.get(engine).cloned() else {
+        return Ok(None);
+    };
+    let who = if need.tenant.is_empty() {
+        engine.to_string()
+    } else {
+        need.tenant.clone()
+    };
+    let ask = Ask {
+        id: Gpu::new_id(&who),
+        who,
+        vram_mb: need.vram_mb,
+        priority: need.priority(),
+        pid: Some(std::process::id()),
+    };
+    Ok(Some(gpu.try_acquire(&ask)?.map(|id| Hold::new(&gpu, id))))
+}
+
+/// Whether `engine` is a GPU engine on this machine (`[gpu.engines.<engine>]`).
+#[must_use]
+pub fn is_gpu_engine(engine: &str) -> bool {
+    ferryman_channel::ferry::find_root()
+        .and_then(|root| GpuConfig::load(&root.path).ok())
+        .is_some_and(|config| config.engines.contains_key(engine))
+}
+
 /// What the worker calls before it starts an order that needs the card: the order's
 /// `gpu_mem_gb` hint says it does. Waits in the line; the returned [`Hold`] keeps the
 /// grant until the order's run ends. None when the order does not need the card.
@@ -1101,12 +1343,104 @@ mod tests {
     }
 
     /// (away, light paused, stopped, reason) after one sense.
+    /// Under `presence = "full"`: every sign of someone at the machine counts.
     fn decide(s: &Sense) -> (bool, bool, bool, String) {
-        let config = GpuConfig::default();
+        let config = GpuConfig {
+            presence: "full".into(),
+            ..GpuConfig::default()
+        };
         let mut light = Light::default();
         light.sense(&config, s, 100);
         let paused = light.cap(&config).is_some_and(|c| c.paused);
         (light.away, paused, light.stopped, light.reason)
+    }
+
+    #[test]
+    fn a_gpu_engine_takes_the_card_only_when_it_is_free_and_never_waits() {
+        let dir = tempfile::tempdir().unwrap();
+        let gpu = gpu(dir.path(), "");
+        let engine = |id: &str| Ask {
+            priority: GpuEngine::PRIORITY,
+            ..ask(id, "local-model", 0)
+        };
+        // Free card: granted at once.
+        let first = gpu.try_acquire(&engine("local-model-7-0")).unwrap();
+        assert_eq!(first.as_deref(), Some("local-model-7-0"));
+        // Busy card: not granted, and not left waiting in the line.
+        assert_eq!(gpu.try_acquire(&engine("local-model-7-1")).unwrap(), None);
+        assert_eq!(gpu.snapshot(now()).unwrap().0.len(), 1);
+        gpu.release("local-model-7-0").unwrap();
+        // The ended grant is in the history with who used it.
+        let used = history(gpu.dir(), 0);
+        assert_eq!((used.len(), used[0].who.as_str()), (1, "local-model"));
+        let days = usage(&used, now() - 60, now());
+        assert_eq!(days.last().unwrap().grants, 1);
+    }
+
+    #[test]
+    fn usage_splits_a_grant_over_the_days_it_spans() {
+        let used = [Used {
+            id: "natv-1-0".into(),
+            who: "natv".into(),
+            vram_mb: 0,
+            waited_secs: 0,
+            started: DAY_SECS - 3_600,
+            ended: DAY_SECS + 7_200,
+            away: true,
+        }];
+        let days = usage(&used, 0, 2 * DAY_SECS - 1);
+        assert_eq!(days.len(), 2);
+        assert_eq!((days[0].busy_secs, days[0].grants), (3_600, 1));
+        assert_eq!((days[1].busy_secs, days[1].grants), (7_200, 0));
+        assert_eq!(days[1].by_who["natv"], 7_200);
+        assert_eq!(who_of("idleish-art-1234-0"), "idleish-art");
+        assert_eq!(who_of("plain"), "plain");
+    }
+
+    #[test]
+    fn by_default_only_keyboard_and_mouse_say_someone_is_at_the_machine() {
+        // Josh, 20 Dec 2026: "If the mouse is not working recently, I'm not using pc."
+        let config = GpuConfig::default();
+        let idle = Some(config.active_secs);
+        let check = |s: &Sense| {
+            let mut light = Light::default();
+            light.sense(&config, s, 100);
+            (light.away, light.stopped)
+        };
+        for sign in [
+            Sense {
+                fullscreen: Some("video.exe".into()),
+                ..sense(idle, false)
+            },
+            Sense {
+                call: true,
+                ..sense(idle, false)
+            },
+            Sense {
+                snifrig: Some(Snifrig {
+                    present: true,
+                    reason: "fullscreen".into(),
+                }),
+                ..sense(idle, true)
+            },
+        ] {
+            assert_eq!(check(&sign), (true, false), "{sign:?}");
+        }
+        assert_eq!(check(&sense(Some(5), false)), (false, false));
+        // The full stop still holds the card.
+        let stop = Sense {
+            stop: Some("meeting".into()),
+            ..sense(idle, false)
+        };
+        assert_eq!(check(&stop), (false, true));
+        // Input that cannot be read falls back to the other signs.
+        assert!(
+            !check(&Sense {
+                call: true,
+                ..sense(None, false)
+            })
+            .0
+        );
     }
 
     #[test]
