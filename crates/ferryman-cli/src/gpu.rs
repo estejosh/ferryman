@@ -74,6 +74,69 @@ pub enum GpuCommand {
         #[arg(long)]
         priority: Option<i64>,
     },
+    /// How much the card was used, per day and by whom, from the lane's own history.
+    Usage {
+        /// Days back, today included.
+        #[arg(long, default_value_t = 7)]
+        days: u64,
+        #[arg(long)]
+        json: bool,
+    },
+    /// The GPU job queue: jobs that need only the card, run by `ferry gpu serve` on their
+    /// own, with no worker, lead or model involved.
+    #[command(subcommand)]
+    Queue(QueueCommand),
+    /// Run the GPU job queue on this machine until stopped. One per machine.
+    Serve {
+        /// Start it in the background only if it is not running, then return.
+        #[arg(long)]
+        ensure: bool,
+        /// Make the operating system keep it running (no window, no administrator), then
+        /// start it.
+        #[arg(long)]
+        install: bool,
+    },
+}
+
+#[derive(Subcommand, Debug, Clone)]
+pub enum QueueCommand {
+    /// Queue a job. It runs as soon as the gpu lane allows: heavy work while the person is
+    /// away, light work also while they are at the machine.
+    Add {
+        /// Who it is for (a project, or a `[gpu.tenants]` server it needs).
+        #[arg(long = "for")]
+        who: String,
+        /// Video memory it needs, MB.
+        #[arg(long, default_value_t = 0)]
+        vram: u64,
+        /// Higher goes first. Orders use 0 (low), 10 (normal), 20 (high).
+        #[arg(long, default_value_t = 0)]
+        priority: i64,
+        /// Stop it after this many seconds of running. 0 means no limit.
+        #[arg(long, default_value_t = 0)]
+        max_secs: u64,
+        /// Run it in this folder.
+        #[arg(long)]
+        cwd: Option<String>,
+        /// A fixed id (letters, digits, '-', '_'), so queuing the same job twice is refused.
+        #[arg(long)]
+        id: Option<String>,
+        #[arg(long, default_value = "")]
+        note: String,
+        /// What it loads onto the card (a model name). Jobs on the model loaded last are
+        /// batched, so the card is not reloaded between them.
+        #[arg(long, default_value = "")]
+        model: String,
+        #[arg(last = true, required = true)]
+        command: Vec<String>,
+    },
+    /// Waiting, running and recently ended jobs.
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Take a waiting job out of the queue (a running one is stopped by its own limit).
+    Cancel { id: String },
 }
 
 fn wait_for(secs: Option<u64>) -> Wait {
@@ -193,6 +256,32 @@ pub fn command(command: GpuCommand) -> Result<i32> {
             println!("gpu: light budget is {budget} MB and stays there (it no longer rises)");
             Ok(0)
         }
+        GpuCommand::Usage { days, json } => usage(&gpu, days, json),
+        GpuCommand::Queue(queue) => queue_command(&gpu, queue),
+        GpuCommand::Serve { ensure, install } => {
+            if install {
+                let exe = std::env::current_exe().context("find this program")?;
+                let done = ferryman_ops::gpu_jobs::install(gpu.dir(), &exe)?;
+                for path in &done.wrote {
+                    println!("wrote {}", path.display());
+                }
+                for (command, ok) in &done.ran {
+                    println!("{} {command}", if *ok { "ran" } else { "FAILED" });
+                }
+                return Ok(0);
+            }
+            if ensure {
+                if ferryman_ops::gpu_jobs::ensure(gpu.dir())? {
+                    println!("gpu queue: started `ferry gpu serve`");
+                } else {
+                    println!("gpu queue: already running");
+                }
+                return Ok(0);
+            }
+            let stop = std::sync::atomic::AtomicBool::new(false);
+            ferryman_ops::gpu_jobs::serve(&gpu, &stop, &|line| eprintln!("{line}"))?;
+            Ok(0)
+        }
         GpuCommand::Status { json } => {
             let now = ferryman_ops::gpu::now();
             gpu.refresh(now, 0)?;
@@ -254,6 +343,120 @@ pub fn command(command: GpuCommand) -> Result<i32> {
                     "holding memory with no grant: pid {} {} ({} MB)",
                     p.pid, p.name, p.vram_mb
                 );
+            }
+            Ok(0)
+        }
+    }
+}
+
+fn usage(gpu: &Gpu, days: u64, json: bool) -> Result<i32> {
+    let now = ferryman_ops::gpu::now();
+    let since = now.saturating_sub(days.max(1).saturating_sub(1) * ferryman_ops::gpu::DAY_SECS);
+    let since = since - since % ferryman_ops::gpu::DAY_SECS;
+    let used = ferryman_ops::gpu::history(gpu.dir(), since);
+    let days = ferryman_ops::gpu::usage(&used, since, now);
+    if json {
+        println!("{}", serde_json::to_string_pretty(&days)?);
+        return Ok(0);
+    }
+    println!("gpu use per day (UTC), from the lane's history:");
+    for day in &days {
+        let who: Vec<String> = day
+            .by_who
+            .iter()
+            .map(|(who, secs)| format!("{who} {:.1} h", *secs as f64 / 3600.0))
+            .collect();
+        println!(
+            "  {}  {:>5.1} h busy ({:>3.0}%)  {:>3} grants  {}",
+            day.day,
+            day.busy_secs as f64 / 3600.0,
+            day.busy_share * 100.0,
+            day.grants,
+            who.join(", ")
+        );
+    }
+    Ok(0)
+}
+
+fn queue_command(gpu: &Gpu, command: QueueCommand) -> Result<i32> {
+    let queue = ferryman_ops::gpu_jobs::Queue::new(gpu.dir());
+    match command {
+        QueueCommand::Add {
+            who,
+            vram,
+            priority,
+            max_secs,
+            cwd,
+            id,
+            note,
+            model,
+            command,
+        } => {
+            let id = queue.add(ferryman_ops::gpu_jobs::Job {
+                id: id.unwrap_or_default(),
+                who,
+                command,
+                cwd,
+                vram_mb: vram,
+                priority,
+                max_secs,
+                note,
+                model,
+                queued_at: 0,
+                attempts: 0,
+            })?;
+            let started = ferryman_ops::gpu_jobs::ensure(gpu.dir()).unwrap_or(false);
+            println!(
+                "queued {id}{}",
+                if started {
+                    " (started `ferry gpu serve`)"
+                } else {
+                    ""
+                }
+            );
+            Ok(0)
+        }
+        QueueCommand::Cancel { id } => {
+            if !queue.cancel(&id)? {
+                bail!("'{id}' is not waiting in the gpu queue");
+            }
+            println!("cancelled {id}");
+            Ok(0)
+        }
+        QueueCommand::List { json } => {
+            let (queued, running, done) = (queue.queued(), queue.running(), queue.done());
+            let beat = ferryman_ops::gpu_jobs::beat(gpu.dir());
+            let serving = ferryman_ops::gpu_jobs::serving(gpu.dir());
+            if json {
+                let out = json!({
+                    "serving": serving,
+                    "beat": beat,
+                    "queued": queued,
+                    "running": running,
+                    "done": done.iter().take(50).collect::<Vec<_>>(),
+                });
+                println!("{}", serde_json::to_string_pretty(&out)?);
+                return Ok(0);
+            }
+            println!(
+                "gpu queue: {}",
+                if serving {
+                    "serving"
+                } else {
+                    "NOT running (`ferry gpu serve --install` keeps it up)"
+                }
+            );
+            for job in &running {
+                println!("  running  {}  for {}  {} MB", job.id, job.who, job.vram_mb);
+            }
+            for job in &queued {
+                println!(
+                    "  waiting  {}  for {}  {} MB  priority {}",
+                    job.id, job.who, job.vram_mb, job.priority
+                );
+            }
+            for ended in done.iter().take(10) {
+                println!("  ended    {}  {}", ended.job.id, ended.outcome);
             }
             Ok(0)
         }
