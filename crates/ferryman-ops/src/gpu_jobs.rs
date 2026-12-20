@@ -512,19 +512,38 @@ pub fn ensure(gpu_dir: &Path) -> Result<bool> {
         return Ok(false);
     }
     let exe = std::env::current_exe().context("find this program")?;
-    let mut command = ferryman_channel::proc::command(&exe);
+    // On Windows a child inherits every inheritable handle of its parent, whatever its own
+    // stdio is set to, and this crate cannot call SetHandleInformation (no unsafe). So a
+    // long-lived `serve` spawned straight from here would keep the caller's output pipe open,
+    // and whoever captures this command's output (a script, a test, the worker) would wait
+    // until `serve` exits. wscript starts it through the shell instead, which inherits no
+    // handles, and exits at once. No window either way.
+    #[cfg(windows)]
+    let mut command = {
+        use std::os::windows::process::CommandExt as _;
+        fs::create_dir_all(gpu_dir)?;
+        let vbs = gpu_dir.join("start-serve.vbs");
+        let body = windows_start_vbs(&exe);
+        if fs::read_to_string(&vbs).ok().as_deref() != Some(body.as_str()) {
+            fs::write(&vbs, body)?;
+        }
+        let mut command = ferryman_channel::proc::command("wscript.exe");
+        command
+            .args(["//B", "//Nologo"])
+            .arg(&vbs)
+            .creation_flags(ferryman_channel::proc::CREATE_NO_WINDOW);
+        command
+    };
+    #[cfg(not(windows))]
+    let mut command = {
+        let mut command = ferryman_channel::proc::command(&exe);
+        command.args(["gpu", "serve"]);
+        command
+    };
     command
-        .args(["gpu", "serve"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt as _;
-        // Its own process group, no window, not tied to the console of whoever started it.
-        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-        command.creation_flags(ferryman_channel::proc::CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
-    }
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt as _;
@@ -630,6 +649,16 @@ pub fn windows_vbs(exe: &Path) -> String {
     format!(
         "' Ferryman GPU queue watchdog: starts `ferry gpu serve` when it is not running. No window.\r\n\
          CreateObject(\"WScript.Shell\").Run \"\"\"{exe}\"\" gpu serve --ensure\", 0, False\r\n"
+    )
+}
+
+/// The script [`ensure`] runs on Windows: start `serve` hidden, through the shell, and return.
+#[must_use]
+pub fn windows_start_vbs(exe: &Path) -> String {
+    let exe = exe.display().to_string().replace('"', "");
+    format!(
+        "' Ferryman: start `ferry gpu serve` with no window and none of the caller's handles.\r\n\
+         CreateObject(\"WScript.Shell\").Run \"\"\"{exe}\"\" gpu serve\", 0, False\r\n"
     )
 }
 
@@ -840,6 +869,9 @@ mod tests {
     fn the_watchdog_files_start_serve_hidden_and_keep_it_running() {
         let exe = Path::new("/opt/ferry/ferry");
         assert!(windows_vbs(exe).contains("gpu serve --ensure\", 0, False"));
+        let start = windows_start_vbs(exe);
+        assert!(start.contains("gpu serve\", 0, False"), "{start}");
+        assert!(!start.contains("--ensure"), "{start}");
         assert!(systemd_unit(exe).contains("Restart=always"));
         assert!(launchd_plist(exe).contains("<key>KeepAlive</key><true/>"));
     }
