@@ -113,7 +113,8 @@ last resort. Name it in `agent.toml` like any http (or cli) engine, then tell th
 
 ```toml
 [gpu.tenants.local-model]          # the server, started with a grant and stopped when idle
-start = "start-local-model"        # must return once the server answers
+start = "start-local-model"        # must return only once the server answers a request
+                                   # (a lazily loaded model answers /health before it can)
 stop = "stop-local-model"
 process = "llama-server"
 
@@ -121,6 +122,8 @@ process = "llama-server"
 vram_mb = 22000                    # over the light budget: it runs only while away
 priority = -10                     # the default: below every booked job
 tenant = "local-model"             # the default is the engine's own name
+away_only = true                   # only while nobody is at the machine, whatever the light
+                                   # budget says: for a model that would crowd out their apps
 ```
 
 When the router picks it, the worker asks the lane for the card without waiting. Granted,

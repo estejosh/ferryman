@@ -92,6 +92,18 @@ pub struct GpuEngine {
     /// The `[gpu.tenants]` server it needs (started with the grant, stopped when idle or in
     /// the way of the next job). Empty means the engine's own name.
     pub tenant: String,
+    /// Only while nobody is at the machine, whatever the light budget allows. For a model
+    /// big enough to crowd out the person's own apps (Josh, 1 Dec: big jobs never while he
+    /// is using the PC).
+    pub away_only: bool,
+}
+
+impl GpuEngine {
+    /// Whether it may ask for the card now, given whether the person is away.
+    #[must_use]
+    pub fn may_ask(&self, away: bool) -> bool {
+        away || !self.away_only
+    }
 }
 
 impl GpuEngine {
@@ -1219,6 +1231,12 @@ pub fn hold_for_engine(engine: &str) -> Result<Option<Option<Hold>>> {
     let Some(need) = gpu.config.engines.get(engine).cloned() else {
         return Ok(None);
     };
+    if need.away_only {
+        gpu.refresh(now(), SENSE_EVERY_SECS)?;
+        if !need.may_ask(gpu.light()?.away) {
+            return Ok(Some(None));
+        }
+    }
     let who = if need.tenant.is_empty() {
         engine.to_string()
     } else {
@@ -1375,6 +1393,22 @@ mod tests {
         assert_eq!((used.len(), used[0].who.as_str()), (1, "local-model"));
         let days = usage(&used, now() - 60, now());
         assert_eq!(days.last().unwrap().grants, 1);
+    }
+
+    #[test]
+    fn an_away_only_engine_never_asks_while_someone_is_at_the_machine() {
+        let config: GpuConfig = toml::from_str(
+            "[engines.big]\nvram_mb = 22000\naway_only = true\n[engines.small]\nvram_mb = 4000\n",
+        )
+        .unwrap();
+        let (big, small) = (&config.engines["big"], &config.engines["small"]);
+        assert!(big.away_only && !small.away_only);
+        assert!(
+            !big.may_ask(false),
+            "present: the big model waits for the person to leave"
+        );
+        assert!(big.may_ask(true));
+        assert!(small.may_ask(false) && small.may_ask(true));
     }
 
     #[test]
