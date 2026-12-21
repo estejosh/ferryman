@@ -22,6 +22,7 @@
 //! sandbox flags over trusting this process to hold it back.
 
 use crate::Progress;
+use crate::pulse::{Life, Pulse};
 use anyhow::{Context, Result, anyhow, bail};
 use ferryman_channel::interrupt::InterruptAction;
 use ferryman_channel::{
@@ -33,8 +34,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
@@ -242,6 +242,10 @@ pub struct AgentConfig {
     /// frozen one is silent, and left alone it holds the claim while the machine stays
     /// busy for nothing. 0 turns the watchdog off (timeout_secs still bounds the run).
     pub stall: Duration,
+    /// How long a tool may do nothing but report that it is still running before the run is
+    /// killed as stuck. Long, because a build or a render looks the same; after `stall` it is
+    /// only warned about. Never less than `stall`. 0 never kills for this.
+    pub tool_stall: Duration,
     pub review: ReviewMode,
     /// Megabytes of memory to leave available on this machine. Below this the agent
     /// does not claim a new task - it stays open for a machine with room - and a task
@@ -555,6 +559,7 @@ impl AgentConfig {
             mounts: parse_mounts(fields.get("mounts").map(String::as_str).unwrap_or(""))?,
             timeout: Duration::from_secs(number("timeout_secs", 900)?),
             stall: Duration::from_secs(number("stall_secs", 1200)?),
+            tool_stall: Duration::from_secs(number("tool_stall_secs", 3600)?),
             review: ReviewMode::parse(
                 &fields
                     .get("review")
@@ -729,6 +734,12 @@ timeout_secs = "900"
 # healthy agent streams progress; a frozen one goes silent. Set 0 to turn the
 # watchdog off. timeout_secs still bounds the whole run either way.
 stall_secs = "1200"
+
+# While a tool runs, Claude keeps reporting that it is still running. That alone is not
+# progress: after stall_secs of nothing else the worker logs a warning, and after this
+# many seconds the agent CLI is killed as stuck. Keep it longer than your longest single
+# build or render. Set 0 to never kill for this.
+tool_stall_secs = "3600"
 
 # Run each task in its own git worktree when this workspace is a git repo, so
 # parallel agents never collide in the same checkout. The branch name derives
@@ -1604,6 +1615,8 @@ struct TaskHeartbeat {
     agent: String,
     run: String,
     pid: u32,
+    /// What the engine is doing (`Pulse::activity`).
+    activity: Option<String>,
     /// Signs the worker's presence, refreshed with every beat: a pass waits for its slowest
     /// run (up to two hours), and a worker whose presence went quiet meanwhile was taken
     /// for hung and killed with its claims (beastly, 8-9 Dec: 19 kills).
@@ -1618,6 +1631,7 @@ impl TaskHeartbeat {
             run: self.run.clone(),
             pid: self.pid,
             at: chrono::Utc::now(),
+            activity: self.activity.clone(),
         };
         if let Err(error) = ferryman_channel::write_heartbeat(&self.route, &heartbeat) {
             tracing::warn!("could not write heartbeat for {}: {error:#}", self.order_id);
@@ -1797,6 +1811,9 @@ async fn run_agent(
     command.creation_flags(
         crate::priority::BELOW_NORMAL_PRIORITY_CLASS | ferryman_channel::proc::no_window_flags(),
     );
+    // Its own process group, so that killing it reaches everything it started (`kill_child`).
+    #[cfg(unix)]
+    command.process_group(0);
     let mut child = command
         .spawn()
         .with_context(|| format!("start '{binary}'; is it installed and on PATH?"))?;
@@ -1808,7 +1825,7 @@ async fn run_agent(
     // ADR 0011: write the heartbeat carrying this run's id and the child's pid. The
     // pid is local truth, read back only by this machine; the file is removed when the
     // heartbeat drops, so one left behind can only mean the worker died mid-run.
-    let heartbeat = heartbeat.map(|mut heartbeat| {
+    let mut heartbeat = heartbeat.map(|mut heartbeat| {
         heartbeat.pid = child.id().unwrap_or_else(std::process::id);
         heartbeat.write();
         heartbeat
@@ -1818,24 +1835,23 @@ async fn run_agent(
     let stdout_pipe = child.stdout.take().ok_or_else(|| anyhow!("no stdout"))?;
     let stderr_pipe = child.stderr.take().ok_or_else(|| anyhow!("no stderr"))?;
 
-    // Two readers pull both streams concurrently and stamp a shared clock on every
-    // byte. A frozen agent - alive, but silent - is then distinguishable from one that
-    // is merely slow, because "slow" keeps the clock moving.
-    let clock_start = Instant::now();
-    let last_output = Arc::new(AtomicU64::new(0));
-    let stdout_task = drain_pipe(stdout_pipe, Arc::clone(&last_output), clock_start);
-    let stderr_task = drain_pipe(stderr_pipe, Arc::clone(&last_output), clock_start);
+    // Two readers pull both streams concurrently and keep a shared pulse. A frozen agent -
+    // alive, but silent - is then distinguishable from one that is merely slow, and a tool
+    // that only says it is still running from one that is getting somewhere (`pulse`).
+    let pulse = Arc::new(Pulse::new(Instant::now()));
+    let stdout_drain = Drain::start(stdout_pipe, Arc::clone(&pulse));
+    let stderr_drain = Drain::start(stderr_pipe, Arc::clone(&pulse));
 
     // The watchdog poll. A few times a second is invisible while a task runs - and this
     // function only runs while a task runs - but bounds how long a freeze can last.
     let mut poll = tokio::time::interval(Duration::from_millis(500));
     poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let deadline = Instant::now() + config.timeout;
+    let mut warned = false;
 
     loop {
         if let Some(status) = child.try_wait()? {
-            let stdout = stdout_task.await??;
-            let stderr = stderr_task.await??;
+            let (stdout, stderr) = tokio::join!(stdout_drain.finish(), stderr_drain.finish());
             let mut run = AgentRun {
                 stdout,
                 stderr,
@@ -1849,49 +1865,68 @@ async fn run_agent(
         }
         poll.tick().await;
 
-        if let Some(heartbeat) = &heartbeat
-            && Instant::now() >= next_beat
+        let now = Instant::now();
+        if let Some(heartbeat) = &mut heartbeat
+            && now >= next_beat
         {
+            heartbeat.activity = Some(pulse.activity(now));
             heartbeat.write();
-            next_beat = Instant::now()
-                + Duration::from_secs(ferryman_channel::HEARTBEAT_INTERVAL_SECS as u64);
+            next_beat = now + Duration::from_secs(ferryman_channel::HEARTBEAT_INTERVAL_SECS as u64);
         }
 
         // A frozen agent holds the claim forever while the machine stays busy for
-        // nothing. Kill it; the task fails and can be retried by someone else.
-        if !config.stall.is_zero() {
-            let silent_ms =
-                clock_start.elapsed().as_millis() as u64 - last_output.load(Ordering::Relaxed);
-            if silent_ms >= config.stall.as_millis() as u64 {
-                kill_child(&mut child).await;
-                let _ = stdout_task.await;
-                let _ = stderr_task.await;
-                return Err(anyhow::Error::new(RunFault {
-                    kind: FaultKind::Stalled,
-                    message: format!(
-                        "'{}' printed nothing for {}s and was killed as frozen",
-                        config.command,
-                        config.stall.as_secs()
-                    ),
-                }));
-            }
-        }
-
-        // An agent that keeps printing but never finishes must not hold the claim
-        // forever either. This is the overall bound, distinct from the stall guard.
-        if Instant::now() >= deadline {
-            kill_child(&mut child).await;
-            let _ = stdout_task.await;
-            let _ = stderr_task.await;
-            return Err(anyhow::Error::new(RunFault {
+        // nothing. Kill it; the task fails and can be retried by someone else. A run past
+        // its overall bound goes the same way: one that keeps printing but never finishes
+        // must not hold the claim forever either.
+        let life = pulse.life(now, config.stall, config.tool_stall);
+        let fault = match life {
+            Life::Frozen => Some(RunFault {
+                kind: FaultKind::Stalled,
+                message: format!(
+                    "'{}' printed nothing for {}s and was killed as frozen",
+                    config.command,
+                    config.stall.as_secs()
+                ),
+            }),
+            Life::Stuck => Some(RunFault {
+                kind: FaultKind::Stalled,
+                message: format!(
+                    "'{}' made no progress for {}s and was killed as stuck ({})",
+                    config.command,
+                    config.tool_stall.max(config.stall).as_secs(),
+                    pulse.activity(now)
+                ),
+            }),
+            _ if now >= deadline => Some(RunFault {
                 kind: FaultKind::TimedOut,
                 message: format!(
                     "'{}' ran past {}s and was killed",
                     config.command,
                     config.timeout.as_secs()
                 ),
-            }));
+            }),
+            _ => None,
+        };
+        if let Some(fault) = fault {
+            kill_child(&mut child).await;
+            // Not read, only let go of: the readers end when the pipes close, or here.
+            tokio::join!(stdout_drain.finish(), stderr_drain.finish());
+            return Err(anyhow::Error::new(fault));
         }
+        // Once per quiet spell. It may be a long build or render, so it is left alone.
+        if life == Life::Slow && !warned {
+            tracing::warn!(
+                "'{}'{} has made no progress for {}s: {}",
+                config.command,
+                heartbeat
+                    .as_ref()
+                    .map(|beat| format!(" on {}", beat.order_id))
+                    .unwrap_or_default(),
+                config.stall.as_secs(),
+                pulse.activity(now)
+            );
+        }
+        warned = life == Life::Slow;
 
         // There is deliberately NO memory check here. See the note below.
     }
@@ -1932,10 +1967,32 @@ async fn run_agent(
 // If a hard memory ceiling is ever genuinely wanted, it belongs to the OS: a cgroup or a
 // container memory limit, applied to the child, where exceeding it is unambiguous.
 
-/// Kill a child and wait for it to be reaped, so no zombie is left behind.
+/// Kill a child and everything it started, and wait for it to be reaped, so no zombie is
+/// left behind. Killing the child alone left the real engine running behind its wrapper
+/// (powershell -> cmd -> node). Every wait is bounded: a kill must never hang the worker.
 async fn kill_child(child: &mut tokio::process::Child) {
+    if let Some(pid) = child.id() {
+        // Before the child itself: on Windows the tree is found through its living parent.
+        let tree = tokio::task::spawn_blocking(move || kill_tree(pid));
+        let _ = tokio::time::timeout(Duration::from_secs(10), tree).await;
+    }
     let _ = child.start_kill();
-    let _ = child.wait().await;
+    let _ = tokio::time::timeout(PIPE_GRACE, child.wait()).await;
+}
+
+/// Kill the process group (Unix) or process tree (Windows) of an engine this worker started
+/// and has not yet reaped, so the pid is certainly still its own.
+fn kill_tree(pid: u32) {
+    #[cfg(unix)]
+    let _ = ferryman_channel::proc::command("kill")
+        .args(["-KILL", "--", &format!("-{pid}")])
+        .output();
+    #[cfg(windows)]
+    let _ = ferryman_channel::proc::command("taskkill")
+        .args(["/PID", &pid.to_string(), "/T", "/F"])
+        .output();
+    #[cfg(not(any(unix, windows)))]
+    let _ = pid;
 }
 
 /// Claude's `--output-format stream-json` run, folded back to what a plain run prints: the
@@ -1988,32 +2045,52 @@ fn fold_event_stream(run: &mut AgentRun) {
     }
 }
 
-/// Read a pipe to EOF into a string, stamping `last_output` (milliseconds since
-/// `clock_start`, monotonic) on every chunk so the watchdog can tell a silent child
-/// from a slow one.
-fn drain_pipe<R>(
-    mut pipe: R,
-    last_output: Arc<AtomicU64>,
-    clock_start: Instant,
-) -> tokio::task::JoinHandle<std::io::Result<String>>
-where
-    R: AsyncRead + Unpin + Send + 'static,
-{
-    tokio::spawn(async move {
-        let mut buffer = vec![0u8; 8192];
-        let mut out = String::new();
-        loop {
-            match pipe.read(&mut buffer).await {
-                Ok(0) => break,
-                Ok(n) => {
-                    last_output.store(clock_start.elapsed().as_millis() as u64, Ordering::Relaxed);
-                    out.push_str(&String::from_utf8_lossy(&buffer[..n]));
+/// How long the pipes get to close once the engine itself has ended.
+const PIPE_GRACE: Duration = Duration::from_secs(5);
+
+/// One of the engine's pipes, read as it is written, with every chunk shown to the pulse.
+struct Drain {
+    task: tokio::task::JoinHandle<()>,
+    out: Arc<Mutex<Vec<u8>>>,
+}
+
+impl Drain {
+    fn start<R>(mut pipe: R, pulse: Arc<Pulse>) -> Self
+    where
+        R: AsyncRead + Unpin + Send + 'static,
+    {
+        let out = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&out);
+        let task = tokio::spawn(async move {
+            let mut buffer = vec![0u8; 8192];
+            let mut pending = Vec::new();
+            while let Ok(n) = pipe.read(&mut buffer).await {
+                if n == 0 {
+                    break;
                 }
-                Err(_) => break,
+                pulse.feed(&mut pending, &buffer[..n], Instant::now());
+                sink.lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .extend_from_slice(&buffer[..n]);
             }
+        });
+        Self { task, out }
+    }
+
+    /// What was printed. A pipe closes only when every process holding it has ended, so a
+    /// process the engine left behind would keep this waiting for as long as it lives, and
+    /// the worker with it. After [`PIPE_GRACE`] what has been read is the answer.
+    async fn finish(mut self) -> String {
+        if tokio::time::timeout(PIPE_GRACE, &mut self.task)
+            .await
+            .is_err()
+        {
+            self.task.abort();
+            tracing::warn!("a process the engine started is still holding its output open");
         }
-        Ok(out)
-    })
+        let out = std::mem::take(&mut *self.out.lock().unwrap_or_else(PoisonError::into_inner));
+        String::from_utf8_lossy(&out).into_owned()
+    }
 }
 
 /// Run any engine (agent CLI) over a prompt and return what it printed.
@@ -5934,6 +6011,7 @@ async fn do_work(
         agent: config.agent.clone(),
         run: ferryman_channel::new_run_id(),
         pid: 0,
+        activity: None,
         identity: Some(identity.clone()),
     };
     // The read receipt, at the last moment before the engine is given the order: from
@@ -8558,6 +8636,103 @@ mod tests {
             "expected the stall watchdog, got: {error:#}"
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// An engine that runs `script` through the platform's shell.
+    fn shell_engine(script: &str, limits: &str) -> AgentConfig {
+        let (command, flag) = if cfg!(windows) {
+            ("cmd.exe", "/c")
+        } else {
+            ("sh", "-c")
+        };
+        AgentConfig::parse(&format!(
+            "agent = \"w\"\ncommand = \"{command}\"\nargs = [\"{flag}\", \"{script}\"]\n{limits}"
+        ))
+        .unwrap()
+    }
+
+    /// Kill every process whose command line holds `marker`; how many there were.
+    fn end_marked(marker: &str) -> usize {
+        use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+        let mut system = System::new();
+        system.refresh_processes_specifics(
+            ProcessesToUpdate::All,
+            true,
+            ProcessRefreshKind::nothing().with_cmd(UpdateKind::Always),
+        );
+        system
+            .processes()
+            .values()
+            .filter(|p| p.cmd().iter().any(|a| a.to_string_lossy().contains(marker)))
+            .filter(|p| p.kill())
+            .count()
+    }
+
+    #[tokio::test]
+    async fn a_tool_that_never_ends_is_killed_though_it_keeps_reporting() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = if cfg!(windows) {
+            "for /l %i in (1,1,90) do @(echo [claude] tool_progress & ping -n 2 127.0.0.1 >nul)"
+        } else {
+            "while true; do echo '[claude] tool_progress'; sleep 1; done"
+        };
+        // Roomy: on a busy machine a process can take seconds to print its first line.
+        let config = shell_engine(
+            script,
+            "timeout_secs = \"80\"\nstall_secs = \"20\"\ntool_stall_secs = \"21\"\n",
+        );
+        let error = run_agent(&config, dir.path(), "hello", &[], None)
+            .await
+            .unwrap_err();
+        assert!(format!("{error}").contains("stuck"), "{error:#}");
+    }
+
+    /// 20 Dec: the wrapper was killed, the engine behind it lived on, and the worker waited
+    /// for it to close its output.
+    #[tokio::test]
+    async fn killing_a_run_kills_what_it_started() {
+        let dir = tempfile::tempdir().unwrap();
+        // Two shells deep, and marked so that no other test's process is mistaken for it.
+        let (marker, script) = if cfg!(windows) {
+            let marker = format!("127.77.{}.{}", std::process::id() % 250, 1);
+            let script = format!("cmd.exe /c ping -n 60 {marker} & exit");
+            (marker, script)
+        } else {
+            let marker = format!("60.{:07}1", std::process::id());
+            let script = format!("sh -c 'sleep {marker}; true'; true");
+            (marker, script)
+        };
+        let config = shell_engine(&script, "timeout_secs = \"3\"\nstall_secs = \"0\"\n");
+        let started = Instant::now();
+        let error = run_agent(&config, dir.path(), "hello", &[], None)
+            .await
+            .unwrap_err();
+        let (took, left) = (started.elapsed(), end_marked(&marker));
+        assert!(format!("{error}").contains("ran past 3s"), "{error:#}");
+        assert_eq!(left, 0, "the grandchild outlived the kill");
+        assert!(took < Duration::from_secs(30), "took {took:?}");
+    }
+
+    #[tokio::test]
+    async fn a_process_left_behind_does_not_hold_the_worker() {
+        let dir = tempfile::tempdir().unwrap();
+        let (marker, script) = if cfg!(windows) {
+            let marker = format!("127.77.{}.{}", std::process::id() % 250, 2);
+            let script = format!("start /b ping -n 60 {marker} & echo done");
+            (marker, script)
+        } else {
+            let marker = format!("60.{:07}2", std::process::id());
+            let script = format!("sleep {marker} & echo done");
+            (marker, script)
+        };
+        let config = shell_engine(&script, "timeout_secs = \"50\"\n");
+        let started = Instant::now();
+        let run = run_agent(&config, dir.path(), "hello", &[], None).await;
+        let (took, left) = (started.elapsed(), end_marked(&marker));
+        let run = run.unwrap();
+        assert!(run.ok && run.stdout.contains("done"), "{}", run.stdout);
+        assert_eq!(left, 1, "the test needs a process that is still there");
+        assert!(took < Duration::from_secs(30), "took {took:?}");
     }
 
     #[test]
@@ -11869,6 +12044,7 @@ engine.coder.model = "big-coder"
             run: "r1".into(),
             pid: 4242,
             at: now,
+            activity: None,
         };
         ferryman_channel::write_heartbeat(&route, &beat).unwrap();
         let task = ferryman_channel::read_task(&route, "t-stale").unwrap();
@@ -11905,6 +12081,7 @@ engine.coder.model = "big-coder"
             run: "r1".into(),
             pid: u32::MAX - 1,
             at: chrono::Utc::now(),
+            activity: None,
         };
         let recover = || {
             ferryman_channel::write_heartbeat(&route, &beat).unwrap();

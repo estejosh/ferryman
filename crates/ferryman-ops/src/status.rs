@@ -27,6 +27,8 @@ pub struct CurrentTask {
     /// engine is running; a lapsed beat is exactly what the channel reads as
     /// `Stale`, and this reports the same evidence rather than a new opinion.
     pub heartbeat_age_secs: Option<i64>,
+    /// What that heartbeat said the engine was doing, when its worker is new enough to say.
+    pub activity: Option<String>,
 }
 
 /// Everything that decides whether work happens on this machine right now.
@@ -101,17 +103,17 @@ pub fn current_task(
         if found.as_ref().is_some_and(|(when, _)| *when >= claimed_at) {
             continue;
         }
-        let age = task
+        let beat = task
             .heartbeats
             .iter()
             .filter(|h| h.agent == agent)
-            .max_by_key(|h| h.at)
-            .map(|h| (now - h.at).num_seconds());
+            .max_by_key(|h| h.at);
         found = Some((
             claimed_at,
             CurrentTask {
                 order_id: task.order.id.clone(),
-                heartbeat_age_secs: age,
+                heartbeat_age_secs: beat.map(|h| (now - h.at).num_seconds()),
+                activity: beat.and_then(|h| h.activity.clone()),
             },
         ));
     }
@@ -261,6 +263,7 @@ mod tests {
                 run: "run-1".into(),
                 pid: 4242,
                 at: now - chrono::Duration::seconds(12),
+                activity: Some("tool-running Bash 340s".into()),
             }],
         };
 
@@ -268,6 +271,7 @@ mod tests {
             .expect("the held task must be reported");
         assert_eq!(current.order_id, "t-hold");
         assert_eq!(current.heartbeat_age_secs, Some(12));
+        assert_eq!(current.activity.as_deref(), Some("tool-running Bash 340s"));
 
         // Another agent's hold is not ours.
         assert!(current_task(std::slice::from_ref(&task), "someone-else", now).is_none());

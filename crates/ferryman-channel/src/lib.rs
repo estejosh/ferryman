@@ -1005,6 +1005,10 @@ pub struct Heartbeat {
     pub run: String,
     pub pid: u32,
     pub at: DateTime<Utc>,
+    /// What the run was doing: `working`, `tool-running <name> <secs>s` or `silent <secs>s`.
+    /// Display only. Absent from older workers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activity: Option<String>,
 }
 
 /// Why a worker gives back its own claim when it finds the run behind it dead.
@@ -11112,6 +11116,7 @@ mod work_over_files_tests {
                     - chrono::Duration::seconds(
                         HEARTBEAT_INTERVAL_SECS * HEARTBEAT_STALE_MULTIPLE + 60,
                     ),
+                activity: None,
             },
         )
         .unwrap();

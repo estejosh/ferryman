@@ -47,6 +47,7 @@ pub mod omniroute;
 pub mod orders;
 pub mod priority;
 pub mod propagate;
+mod pulse;
 pub mod repos;
 pub mod rescue;
 pub mod rootconfig;

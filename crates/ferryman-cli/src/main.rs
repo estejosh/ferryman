@@ -10619,7 +10619,12 @@ async fn agent_command(command: Agent) -> Result<()> {
                         Some(secs) => format!("heartbeat {secs}s ago"),
                         None => "no heartbeat yet".to_string(),
                     };
-                    println!("  working    {} ({beat})", task.order_id);
+                    let doing = task
+                        .activity
+                        .as_deref()
+                        .map(|doing| format!(", {doing}"))
+                        .unwrap_or_default();
+                    println!("  working    {} ({beat}{doing})", task.order_id);
                 }
                 None => println!("  working    nothing held right now"),
             }

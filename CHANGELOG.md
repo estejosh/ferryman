@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+A hung command no longer looks like work (20 Dec, Josh).
+- **"Still running" is not progress.** Claude reports every 30 seconds that a tool is still running, and the stall guard counted that as output, so a hung command held its order until the overall limit, up to two hours. After `stall_secs` of nothing else the worker now logs a warning; after the new `tool_stall_secs` (default 3600, 0 = never) it kills the run as stuck. An engine that prints nothing at all is still killed at `stall_secs`.
+- **Heartbeats say what the run is doing**: `working`, `tool-running <name> <secs>s` or `silent <secs>s`, never the command itself. `ferry agent status` shows it.
+- **A kill reaches everything the engine started**, not only the outer wrapper: the process tree on Windows, the process group elsewhere. On Linux and macOS, Ctrl-C on a worker run by hand therefore no longer stops the engine with it; the worker's next start cleans that up.
+- **A process left behind cannot hold the worker.** Once the engine has ended, its output pipes get five seconds to close.
+
 One long job no longer holds up a whole machine, client work has a wall, and a run is checked before it is paid for (16 Dec, Josh, 371-373).
 - **Projects side by side.** The all-projects worker gives each project its own pass. Choosing and claiming happen one project at a time; running does not wait. `max_parallel` is still the whole worker's limit, and no project takes its last place.
 - **The client wall** (`ferryman_channel::wall`). A project is walled when its channel holds a `WALLED` or `ONLY_AGENTS` file, or its checkout is under the root's `law` folder. The worker never opens its orders; a process of its own (`ferry agent lane`, started by the worker) runs them one at a time, with no folder but its own. An order in an open project that names a client's folder is held. An agent whose `ONLY_AGENTS` line says `# only here` takes nothing in other channels but orders addressed to it by name. The wall is between Ferryman's processes, prompts and folders, not an operating-system sandbox: the engines still run as the same user.
