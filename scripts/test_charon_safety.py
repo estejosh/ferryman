@@ -257,5 +257,26 @@ class SafetyTests(unittest.TestCase):
         judge.assert_not_called()
 
 
+class ReadListTests(unittest.TestCase):
+    """A project name in brackets made the whole reply unreadable, and every verdict in it was lost."""
+    ONE = [{"id": "t1", "project": "ferryman", "verdict": "accept", "note": "checked [src/a.rs]"}]
+
+    def test_plain_list(self):
+        self.assertEqual(charon.read_list(json.dumps(self.ONE)), self.ONE)
+
+    def test_bracketed_project_before_the_list(self):
+        self.assertEqual(charon.read_list("[ferryman] t1 is fine.\n" + json.dumps(self.ONE)), self.ONE)
+
+    def test_bracketed_project_after_the_list(self):
+        self.assertEqual(charon.read_list(json.dumps(self.ONE) + "\nThat settles [ferryman]."), self.ONE)
+
+    def test_other_json_lists_are_not_verdicts(self):
+        self.assertEqual(charon.read_list('[1] ["ferryman"] ```json\n' + json.dumps(self.ONE) + "\n``` [2]"), self.ONE)
+
+    def test_no_list_or_a_cut_off_one_gives_nothing(self):
+        for text in ("", "[ferryman] nothing to do", "[]", json.dumps(self.ONE)[:-1]):
+            self.assertEqual(charon.read_list(text), [], text)
+
+
 if __name__ == "__main__":
     unittest.main()
