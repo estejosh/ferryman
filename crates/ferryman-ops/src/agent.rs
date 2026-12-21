@@ -2985,6 +2985,20 @@ fn release_stale_runs(
     let mut released = 0;
     for task in tasks {
         let id = &task.order.id;
+        // A claim this worker is holding on purpose - backing off after a failed run, or
+        // given up on (see "Why the claim is NOT released when we give up") - has no run and
+        // an ageing claim by design. Reading that as stale released it, the same pass
+        // claimed it again with a fresh clock, and it went round every timeout+grace
+        // (feraltrek, 6-7 Dec: 887528 and four more, never run).
+        let held_back = attempt_ledger()
+            .lock()
+            .map(|ledger| {
+                ledger.may_attempt(&route.project_id, id, worker_uptime()) != Attempt::Now
+            })
+            .unwrap_or(false);
+        if held_back {
+            continue;
+        }
         let Some(why) = stale_reason(task, &config.agent, limit, now, process_alive) else {
             continue;
         };
@@ -11935,6 +11949,28 @@ engine.coder.model = "big-coder"
         // Any other release still counts.
         give_back("could not finish");
         assert!(released());
+    }
+
+    #[test]
+    fn a_claim_held_back_by_backoff_is_not_released_as_stale() {
+        hermetic_machine();
+        let comms = tempfile::tempdir().unwrap();
+        let (route, mut config) = channel_with_order_for_wisp(comms.path(), "t-held", NO_ENGINE);
+        ferryman_channel::claim_order(&route, "t-held", "wisp").unwrap();
+        config.timeout = Duration::from_millis(5);
+        config.claim_grace = Duration::ZERO;
+        std::thread::sleep(Duration::from_millis(60));
+        attempt_ledger()
+            .lock()
+            .unwrap()
+            .failed(&route.project_id, "t-held", worker_uptime());
+        let wisp = AgentIdentity::from_seed("wisp", [7; 32]);
+        let tasks = ferryman_channel::list_tasks(&route).unwrap();
+        assert_eq!(
+            release_stale_runs(&route, &config, &wisp, &tasks, &crate::Silent),
+            0
+        );
+        assert!(!ferryman_channel::read_task(&route, "t-held").unwrap().released("wisp"));
     }
 
     #[test]
