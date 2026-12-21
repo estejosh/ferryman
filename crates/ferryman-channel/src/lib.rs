@@ -63,6 +63,7 @@ pub mod models;
 pub mod notices;
 pub mod offer;
 pub mod order_files;
+pub mod order_summary;
 pub mod overlap;
 pub mod owner;
 pub mod policy;
