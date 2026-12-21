@@ -61,7 +61,9 @@ try {
     }
     Say 'checksum verified'
 
-    Expand-Archive $zip -DestinationPath (Join-Path $work 'x') -Force
+    # Not Expand-Archive: on current runner images it fails with a .NET overload error under pwsh 7.
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    [System.IO.Compression.ZipFile]::ExtractToDirectory($zip, (Join-Path $work 'x'))
     $exe = Get-ChildItem (Join-Path $work 'x') -Recurse -Filter 'ferry.exe' | Select-Object -First 1
     if (-not $exe) { throw "ferryman: $asset did not contain ferry.exe" }
 
