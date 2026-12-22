@@ -1952,7 +1952,7 @@ fn mcp_budget() {
             };
             for (name, was, now) in pairs {
                 assert!(
-                    (was - now).abs() <= 24, // the machine label and ids differ by platform
+                    (was - now).abs() <= 40, // ids, ages and temp-dir paths differ by platform (up to ~30 tokens)
                     "{key}.{name} was {was}, is {now}: {hint}"
                 );
             }

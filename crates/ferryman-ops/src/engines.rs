@@ -914,6 +914,27 @@ impl EngineState {
         recorded.max(self.measured_today(now).unwrap_or(0.0))
     }
 
+    /// What the runs going on now will add to it, at what a run has cost this week. A run
+    /// says what it cost only when it ends, so six at once all started under a $10 day and
+    /// spent $18 of it (16 Dec).
+    /// ponytail: orders started in the same instant still do not see each other; reserve at
+    /// the start of a run if that ever costs more than a run or two.
+    fn still_to_spend(&self, now: DateTime<Utc>) -> f64 {
+        if self.requests == 0 {
+            return 0.0;
+        }
+        let going = self
+            .unfinished
+            .values()
+            .filter(|(_, at)| (now - *at).num_minutes() < 60)
+            .count();
+        #[allow(clippy::cast_precision_loss)]
+        let each = self.spend_usd / self.requests as f64;
+        #[allow(clippy::cast_precision_loss)]
+        let going = going as f64;
+        going * each
+    }
+
     /// [`Self::spent_today`] for the ISO week.
     #[must_use]
     pub fn spent_week(&self, now: DateTime<Utc>) -> f64 {
@@ -1108,10 +1129,29 @@ impl Ledger {
     /// Read the ledger. A missing or unreadable one is empty: nothing known yet.
     #[must_use]
     pub fn load(agent: &str) -> Self {
-        ledger_path(agent)
-            .and_then(|path| std::fs::read_to_string(path).ok())
-            .and_then(|text| serde_json::from_str(&text).ok())
-            .unwrap_or_default()
+        Self::read(agent).unwrap_or_default()
+    }
+
+    /// Read the ledger, telling a missing one (empty) from one that could not be read. A
+    /// file another process is replacing can be unreadable for a moment, so it is tried
+    /// again before that is believed.
+    fn read(agent: &str) -> Result<Self> {
+        let Some(path) = ledger_path(agent) else {
+            return Ok(Self::default());
+        };
+        let once = || match std::fs::read(&path) {
+            Ok(bytes) => serde_json::from_slice(&bytes)
+                .with_context(|| format!("{} does not parse", path.display())),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(error) => Err(error).with_context(|| format!("read {}", path.display())),
+        };
+        for _ in 0..20 {
+            if let Ok(ledger) = once() {
+                return Ok(ledger);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        once()
     }
 
     pub fn save(&self, agent: &str) -> Result<()> {
@@ -1121,7 +1161,8 @@ impl Ledger {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let temp = path.with_extension("json.tmp");
+        // Its own temporary: several processes of one agent save this file.
+        let temp = path.with_extension(format!("{}.tmp", std::process::id()));
         std::fs::write(&temp, serde_json::to_vec_pretty(self)?)?;
         std::fs::rename(&temp, &path).with_context(|| format!("write {}", path.display()))
     }
@@ -1147,20 +1188,68 @@ pub fn update(agent: &str, change: impl FnOnce(&mut Ledger)) {
     let _one = ONE_AT_A_TIME
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut ledger = Ledger::load(agent);
-    change(&mut ledger);
-    if let Err(error) = ledger.save(agent) {
-        tracing::warn!("could not save the engine ledger for {agent}: {error:#}");
+    // And one process at a time: a walled project is worked by a process of its own, and
+    // the machine's updater marks engines here too, under this same lock file. Two of them
+    // sharing a temporary wiped every limit on 16 Dec, and Opus ran past its weekly cap.
+    let changed = (|| -> Result<()> {
+        let lock = ledger_path(agent)
+            .map(|path| -> Result<std::fs::File> {
+                if let Some(parent) = path.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                let file = std::fs::OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .truncate(false)
+                    .open(path.with_extension("json.selfheal.lock"))?;
+                file.lock()?;
+                Ok(file)
+            })
+            .transpose()?;
+        // One that cannot be read is left as it is: writing an empty one over it would
+        // forget what has been spent.
+        let mut ledger = Ledger::read(agent)?;
+        change(&mut ledger);
+        let saved = ledger.save(agent);
+        drop(lock);
+        saved
+    })();
+    if let Err(error) = changed {
+        tracing::warn!("could not update the engine ledger for {agent}: {error:#}");
     }
 }
 
 /// Mark an engine out of credit until `until`.
+///
+/// Each one is also appended to `engines/exhausted.jsonl` beside the ledger, which keeps
+/// only the latest: so how often and when engines run out is measured, not remembered.
 pub fn mark_exhausted(agent: &str, engine: &str, until: DateTime<Utc>, reason: &str) {
     update(agent, |ledger| {
         let state = ledger.entry(engine);
         state.exhausted_until = Some(until);
         state.exhausted_reason = Some(clip(reason));
     });
+    if let Some(dir) = ledger_path(agent).as_deref().and_then(Path::parent) {
+        let line = serde_json::json!({
+            "event": "engine-exhausted",
+            "at": Utc::now(),
+            "agent": agent,
+            "engine": engine,
+            "until": until,
+            "reason": clip(reason),
+        });
+        let appended = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join("exhausted.jsonl"))
+            .and_then(|mut file| {
+                use std::io::Write;
+                writeln!(file, "{line}")
+            });
+        if let Err(error) = appended {
+            tracing::warn!("could not record that {engine} ran out: {error}");
+        }
+    }
 }
 
 /// Count one request, and what it cost, against the engine's week.
@@ -1247,7 +1336,13 @@ pub enum Availability {
 impl Availability {
     #[must_use]
     pub fn usable(&self) -> bool {
-        !matches!(self, Self::Exhausted { .. } | Self::CoolingOff { .. })
+        match self {
+            Self::Exhausted { .. } | Self::CoolingOff { .. } => false,
+            // Its last probe failed, or it failed runs in a row: a run would only spend the
+            // order's time. Low on credit still works, behind every engine that is fine.
+            Self::Down(why) => why.starts_with(LOW_ON_CREDIT),
+            _ => true,
+        }
     }
 
     #[must_use]
@@ -1419,6 +1514,16 @@ pub fn availability(spec: &EngineSpec, state: &EngineState, now: DateTime<Utc>) 
                 reason: format!("daily budget of ${cap:.2} spent (${spent:.2} today)"),
             };
         }
+        let going = state.still_to_spend(now);
+        if going > 0.0 && spent + going >= cap {
+            return Availability::CoolingOff {
+                until: now + chrono::Duration::minutes(5),
+                reason: format!(
+                    "the runs going on now may use the rest of its ${cap:.2} daily budget \
+                     (${spent:.2} spent, about ${going:.2} to come)"
+                ),
+            };
+        }
     }
     let over = match (spec.weekly_requests, spec.weekly_usd) {
         (Some(cap), _) if state.week == iso_week(now) && state.requests >= cap => {
@@ -1450,10 +1555,21 @@ pub fn availability(spec: &EngineSpec, state: &EngineState, now: DateTime<Utc>) 
     if let Some(why) = &state.down {
         return Availability::Down(why.clone());
     }
+    // A GPU engine's server only runs while it holds the card, so a tiny test between runs
+    // can never reach it and a stop would last for ever (20 Dec: local-3090 stuck "down"
+    // all night with the card free). The cool-off above still spaces its retries; its next
+    // real run is its test.
+    if stopped(state) && !crate::gpu::is_gpu_engine(&spec.name) {
+        return Availability::Down(format!(
+            "stopped after {} failed runs in a row, until it answers a tiny test: {}",
+            state.fail_streak,
+            state.last_failure.as_deref().unwrap_or("no reason given")
+        ));
+    }
     // Low on credit: still usable, but behind every engine that is fine, so the work
     // moves to the fallback before this one runs dry.
     if let Some(why) = low_credit(spec, state, now) {
-        return Availability::Down(format!("low on credit: {why}"));
+        return Availability::Down(format!("{LOW_ON_CREDIT}: {why}"));
     }
     if proved_by_cli(spec)
         && let Some(probe) = state.cli_probe.as_ref().filter(|probe| !probe.ok)
@@ -1590,7 +1706,14 @@ pub fn none_can_work(
 ) -> Option<Vec<String>> {
     let mut lines = Vec::new();
     for spec in specs {
-        let availability = availability(spec, &ledger.state(&spec.name), now);
+        let state = ledger.state(&spec.name);
+        let availability = availability(spec, &state, now);
+        // Waiting on the cost of its own runs is working, not an outage.
+        let at_work = matches!(availability, Availability::CoolingOff { .. })
+            && state.still_to_spend(now) > 0.0;
+        if at_work {
+            return None;
+        }
         if !matches!(
             availability,
             Availability::Exhausted { .. }
@@ -2668,6 +2791,15 @@ pub async fn probe(spec: &EngineSpec, key: Option<&str>) -> Probe {
 /// [`probe`], waiting at most `deadline` for the completion.
 pub async fn probe_within(spec: &EngineSpec, key: Option<&str>, deadline: Duration) -> Probe {
     let mut found = probe_endpoint(spec, key, deadline).await;
+    // A GPU engine's server is started on demand with its grant and stopped when idle, so
+    // finding it not running says nothing against it: it is unprobed until it next runs.
+    if found.down.is_some()
+        && found.proof == Proof::Unprobed
+        && crate::gpu::is_gpu_engine(&spec.name)
+    {
+        found.down = None;
+        found.proof = Proof::Unprobed;
+    }
     if proved_by_cli(spec) && found.proof == Proof::Answered {
         found.proof = Proof::Reachable;
     }
@@ -3190,7 +3322,12 @@ pub fn recent_failures(state: &EngineState, now: DateTime<Utc>) -> Option<String
 /// cooling off: nothing is spent on an engine that is being left alone.
 #[must_use]
 pub fn cli_probe_due(spec: &EngineSpec, state: &EngineState, now: DateTime<Utc>) -> bool {
-    if !proved_by_cli(spec) || state.cooloff_until.is_some_and(|until| until > now) {
+    // A subscription CLI is tried only when it is stopped: the tiny test is what starts it again.
+    let provable = proved_by_cli(spec) || (spec.kind == Kind::Cli && stopped(state));
+    if !provable
+        || state.cooloff_until.is_some_and(|until| until > now)
+        || state.exhausted_until.is_some_and(|until| until > now)
+    {
         return false;
     }
     match &state.cli_probe {
@@ -3202,6 +3339,30 @@ pub fn cli_probe_due(spec: &EngineSpec, state: &EngineState, now: DateTime<Utc>)
                 || state.last_failure_at.is_some_and(|failed| failed > last.at)
         }
     }
+}
+
+/// How an engine that is low on credit reads; see [`Availability::usable`].
+const LOW_ON_CREDIT: &str = "low on credit";
+
+/// Failed runs in a row after which an engine gets no work until a check passes (Josh, 16
+/// Dec: "all work is actually useful"). The cool-off alone let it back by the clock.
+pub const STOP_AFTER: u32 = 2;
+
+/// Whether [`STOP_AFTER`] runs in a row failed and nothing has shown the engine working since.
+fn stopped(state: &EngineState) -> bool {
+    let Some(failed) = state
+        .last_failure_at
+        .filter(|_| state.fail_streak >= STOP_AFTER)
+    else {
+        return false;
+    };
+    let tested = state
+        .cli_probe
+        .as_ref()
+        .is_some_and(|probe| probe.ok && probe.at > failed);
+    let answered =
+        state.proof == Some(Proof::Answered) && state.checked_at.is_some_and(|at| at > failed);
+    !tested && !answered
 }
 
 /// Record the outcome of a CLI engine's tiny-prompt run.
@@ -3419,6 +3580,17 @@ engine.local.tier = "chore"
         assert!(
             format!("{error}").contains("secret:NAME or env:NAME"),
             "{error}"
+        );
+    }
+
+    #[test]
+    fn a_daily_budget_refusal_parks_the_engine_until_midnight() {
+        // What SAM's wrapper prints when its $5 a day is spent (run-claude-sam.ps1).
+        let now: DateTime<Utc> = "2026-12-12T15:00:00Z".parse().unwrap();
+        let said = "SAM daily budget: usage limit reached|1797120000 (spent $5.01 of $5.00 today)";
+        assert_eq!(
+            quota_reset(said, now),
+            Some("2026-12-13T00:00:00Z".parse().unwrap())
         );
     }
 
@@ -4263,6 +4435,59 @@ engine.local.tier = "chore"
     }
 
     #[test]
+    fn runs_still_going_count_against_the_daily_budget() {
+        let now = monday_noon();
+        let mut spec = http("sonnet", Tier::Build, "https://example.invalid");
+        spec.daily_usd = Some(10.0);
+        let mut state = EngineState {
+            week: iso_week(now),
+            requests: 10,
+            spend_usd: 20.0,
+            day: utc_day(now),
+            day_spend_usd: 5.0,
+            ..EngineState::default()
+        };
+        let starts = |state: &EngineState| availability(&spec, state, now).usable();
+        state.unfinished.insert("a/1/1".into(), (1, now));
+        state.unfinished.insert("b/1/1".into(), (1, now));
+        assert!(starts(&state), "$5 spent and $4 to come");
+        state.unfinished.insert("c/1/1".into(), (1, now));
+        assert!(!starts(&state), "$5 spent and $6 to come");
+        let mut ledger = Ledger::default();
+        ledger.engines.insert("sonnet".into(), state.clone());
+        let specs = std::slice::from_ref(&spec);
+        assert_eq!(none_can_work(specs, &ledger, now), None, "at work, not out");
+        // A run that died long ago is not still spending.
+        state
+            .unfinished
+            .insert("c/1/1".into(), (1, now - chrono::Duration::hours(2)));
+        assert!(starts(&state));
+    }
+
+    #[test]
+    fn a_ledger_that_cannot_be_read_is_never_replaced_by_an_empty_one() {
+        let agent = format!("half-written-{}", std::process::id());
+        mark_exhausted(
+            &agent,
+            "opus",
+            Utc::now() + chrono::Duration::hours(1),
+            "cap",
+        );
+        let path = ledger_path(&agent).unwrap();
+        let whole = std::fs::read(&path).unwrap();
+        let half = &whole[..whole.len() / 2];
+        std::fs::write(&path, half).unwrap();
+        update(&agent, |ledger| ledger.entry("opus").requests += 1);
+        assert_eq!(std::fs::read(&path).unwrap(), half, "left as it was");
+        // Whoever was writing it finishes, and nothing was lost.
+        std::fs::write(&path, &whole).unwrap();
+        update(&agent, |ledger| ledger.entry("opus").requests += 1);
+        let state = Ledger::load(&agent).state("opus");
+        assert_eq!(state.requests, 1);
+        assert!(state.exhausted_until.is_some());
+    }
+
+    #[test]
     fn outcomes_are_kept_per_kind_fade_with_age_and_ride_the_inventory() {
         use ferryman_channel::evidence::Status;
         let agent = format!("outcomes-{}", std::process::id());
@@ -4698,6 +4923,42 @@ engine.local.tier = "chore"
         assert_eq!(state.fail_streak, 0);
         assert!(state.cooloff_until.is_none() && state.failed_orders.is_empty());
         assert!(availability(&spec, &state, t3 + minutes(2)).usable());
+    }
+
+    #[test]
+    fn two_failed_runs_stop_an_engine_until_a_tiny_test_passes() {
+        let spec = EngineSpec::implicit("claude", &["-p".into(), "{prompt}".into()], None);
+        let now = Utc::now();
+        let failed = now - chrono::Duration::hours(6);
+        let mut state = EngineState {
+            fail_streak: 1,
+            last_failure_at: Some(failed),
+            ..EngineState::default()
+        };
+        assert!(
+            availability(&spec, &state, now).usable(),
+            "one failure only cools it off"
+        );
+        assert!(!cli_probe_due(&spec, &state, now));
+
+        state.fail_streak = STOP_AFTER;
+        state.checked_at = Some(now);
+        assert!(
+            !availability(&spec, &state, now).usable(),
+            "the clock does not start it again"
+        );
+        assert!(cli_probe_due(&spec, &state, now), "a tiny test is due");
+        let probe = |ok| CliProbe {
+            at: now,
+            ok,
+            timed_out: false,
+            ms: Some(1),
+            reason: None,
+        };
+        state.cli_probe = Some(probe(false));
+        assert!(!availability(&spec, &state, now).usable());
+        state.cli_probe = Some(probe(true));
+        assert!(availability(&spec, &state, now).usable(), "it answered");
     }
 
     #[test]

@@ -66,6 +66,16 @@ pub fn matched(order: &Order) -> Vec<&'static str> {
     for safe in NOT_HARDWARE {
         text = text.replace(safe, " ");
     }
+    // Josh, 12 Dec: "merge Forgejo PR 218" reached him as a hardware card because the PR's
+    // description quoted a sudo command. On a merge order, code quoted in backticks describes
+    // the change; anything outside them ("merge PR 5, then reflash the board") still holds.
+    let first = text.lines().next().unwrap_or("");
+    if first.contains("merge")
+        && (first.contains(" pr ") || first.contains("pull request"))
+        && text.matches('`').count().is_multiple_of(2)
+    {
+        text = text.split('`').step_by(2).collect::<Vec<_>>().join(" ");
+    }
     let tokens: std::collections::HashSet<&str> = text
         .split(|c: char| !c.is_ascii_alphanumeric())
         .filter(|t| !t.is_empty())
@@ -139,6 +149,7 @@ pub fn ask(route: &ProjectRoute, identity: &AgentIdentity, order: &Order) -> Res
         return Ok(false);
     }
     let title = crate::register::order_title(order);
+    // Charon reads this wording (ONLY_ROOT in charon.py) and writes the plain card from it.
     let text = format!(
         "Hardware: {title}\n{}\nRecommendation: approve only if this is still wanted; flashing and \
          power changes can drop devices off the network.",
@@ -255,6 +266,17 @@ mod tests {
             question
                 .text
                 .contains("Dry run: order o-1 would run on thinkspeakeasy")
+        );
+        let merge = order(
+            "merge Forgejo PR 218\nThe docs now say to run `sudo reboot`",
+            &crane,
+        );
+        assert!(matched(&merge).is_empty(), "a merge runs no hardware");
+        let both = order("merge Forgejo PR 5, then reflash the Heltec", &crane);
+        assert_eq!(
+            matched(&both),
+            vec!["reflash", "heltec", "flash the "],
+            "still held"
         );
         assert!(
             hold_reason(&route, &flash).is_some(),

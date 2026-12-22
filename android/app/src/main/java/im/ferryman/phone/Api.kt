@@ -12,6 +12,9 @@ object Api {
     /** The computer address of the last call, for the Details line. */
     @Volatile var lastAddress: String = ""
 
+    /** "<device id>/<build>": lets the computer show which build each phone runs (Josh, 15 Dec). */
+    @Volatile var app: String = ""
+
     /** No usable computer address: said plainly, and an IOException so the relay can take over. */
     class NoAddress : java.io.IOException(Address.MISSING)
 
@@ -20,6 +23,7 @@ object Api {
             connectTimeout = timeout
             readTimeout = 60_000
             headers.forEach { (k, v) -> setRequestProperty(k, v) }
+            if (app.isNotEmpty()) setRequestProperty("x-ferry-app", app)
         }
 
     private fun call(url: String, body: JSONObject?, headers: Map<String, String>, method: String? = null): JSONObject =
@@ -35,7 +39,7 @@ object Api {
         val conn = open(url, headers)
         if (method != null) conn.requestMethod = method
         if (body != null) {
-            conn.requestMethod = "POST"
+            conn.requestMethod = method ?: "POST"
             conn.doOutput = true
             conn.setRequestProperty("Content-Type", "application/json")
             conn.outputStream.use { it.write(body.toString().toByteArray()) }
@@ -110,6 +114,16 @@ object Api {
             session(token),
         ).getJSONObject("key_list")
 
+    /**
+     * What is missing before this phone can answer every kind of card, PC on or off: renewing
+     * it as a signer, and the main computer keeping the key that finishes project setups.
+     */
+    fun signerGap(base: String, token: String): SignerGap = signerGap(call("$base/api/custody", null, session(token)))
+
+    fun custodyOn(base: String, token: String) {
+        call("$base/api/custody/on", JSONObject(), session(token))
+    }
+
     /** Admit a browser (phone-josh-web) to the relay key list; the master's signature is the computer's. */
     fun addBrowser(base: String, token: String, signerKey: String, encryptionKey: String): JSONObject =
         call("$base/api/phone/web", JSONObject().put("signer_key", signerKey).put("encryption_key", encryptionKey), session(token))
@@ -121,6 +135,16 @@ object Api {
 
     /** The leftover-allowance reading; null when the computer has none yet. */
     fun allowance(base: String, token: String): Allowance? = Allowance.parse(call("$base/api/allowance", null, session(token)))
+
+    /** What the fleet could not move by itself (Charon's stuck check). */
+    fun stuck(base: String, token: String): JSONObject = call("$base/api/stuck", null, session(token))
+
+    /** Every project's milestones in Josh's order. */
+    fun board(base: String, token: String): JSONObject = call("$base/api/board", null, session(token))
+
+    /** Josh's whole order, column by column; the answer is the board as it now stands. */
+    fun saveOrder(base: String, token: String, order: Order): JSONObject =
+        call("$base/api/board/order", JSONObject().put("columns", Change.orderJson(order)), session(token), "PUT")
 
     /** What waits for approval, read with the notify secret (background, no fingerprint). */
     fun approvalsForNotify(base: String, notifyHeader: String): JSONArray =

@@ -827,6 +827,34 @@ fn the_fleet_visits_a_focus_project_before_a_normal_one() {
     in_focus_order(&mut fleet.served, &focus, now);
     assert_eq!(visited(&fleet), ["mike", "delta", "alpha", "zeta"]);
 
+    // The owner's board order (q330) comes before the focus: zeta, paused, ranked first.
+    let board = dir.path().join("board-priorities.json");
+    fs::write(
+        &board,
+        r#"{"projects":[{"project":"zeta","rank":1},{"project":"alpha","rank":2}]}"#,
+    )
+    .unwrap();
+    for (_, config) in &mut fleet.served {
+        config.limits.board_file = Some(board.clone());
+    }
+    in_focus_order(&mut fleet.served, &focus, now);
+    assert_eq!(visited(&fleet), ["zeta", "alpha", "mike", "delta"]);
+    // No board (unreadable): the focus order again.
+    fs::remove_file(&board).unwrap();
+    in_focus_order(&mut fleet.served, &focus, now);
+    assert_eq!(visited(&fleet), ["mike", "alpha", "delta", "zeta"]);
+    // With no focus set, the board alone orders the projects.
+    fs::write(&board, r#"{"projects":[{"project":"delta","rank":1}]}"#).unwrap();
+    in_focus_order(
+        &mut fleet.served,
+        &ferryman_channel::focus::Focus::default(),
+        now,
+    );
+    assert_eq!(visited(&fleet)[0], "delta");
+    fs::remove_file(&board).unwrap();
+    in_focus_order(&mut fleet.served, &focus, now);
+    assert_eq!(visited(&fleet), ["mike", "delta", "alpha", "zeta"]);
+
     // An archived project is behind every other, whatever its tier.
     root.archive("mike", true, &josh()).unwrap();
     in_focus_order(&mut fleet.served, &focus, now);
@@ -1333,4 +1361,38 @@ fn seating_a_new_project_takes_one_master_signing() {
             .iter()
             .all(|(_, o)| *o == Enrolment::AlreadyThere)
     );
+}
+
+#[test]
+fn a_walled_project_is_served_one_order_at_a_time_and_only_its_own_folder() {
+    hermetic();
+    let dir = tempfile::tempdir().unwrap();
+    let root = Root::create(&dir.path().join("ferry")).unwrap();
+    for id in ["open", "client"] {
+        project(dir.path(), &root, id, &josh(), true);
+    }
+    let walled = root
+        .comms_home("client")
+        .join(ferryman_channel::wall::WALLED);
+    fs::write(walled, "").unwrap();
+    let (_, mut config) = home(dir.path(), "");
+    config.args = ["exec", "--add-dir", "/every/checkout", "{prompt}"]
+        .map(String::from)
+        .to_vec();
+    for (id, width, folder) in [
+        ("open", 4, "/every/checkout".to_string()),
+        (
+            "client",
+            1,
+            dir.path().join("repos/client").display().to_string(),
+        ),
+    ] {
+        let mut config = config.clone();
+        let mut route = route_of(&root, id);
+        route.workspace = folder.clone().into();
+        wall_in(&route, &mut config);
+        assert_eq!(config.max_parallel, width, "{id}");
+        assert_eq!(config.args[2], folder, "{id}");
+        assert!(config.preamble.unwrap().starts_with("CLIENT WALL"));
+    }
 }

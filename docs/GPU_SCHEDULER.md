@@ -41,6 +41,7 @@ active_secs = 1200 # input within this many seconds is "active": light work only
 light_start_mb = 8192  # light budget while active, to begin with
 light_step_mb = 2048   # the light budget rises this much a day until a complaint
 foreground = []    # process names that are a foreground GPU app; light work pauses while one runs
+presence = "input" # "input": only keyboard and mouse say someone is there; "full": also full-screen, calls, snifrig
 
 [gpu.tenants.model-server]
 start = "start-model-server"   # launches the server and returns; safe to run when it is up
@@ -75,6 +76,76 @@ A `[gpu]` table that cannot be read is an error, not a guess. `width = 0` is ref
   stops rising. See [GPU_MODES.md](GPU_MODES.md) for away and active, the light budget and
   foreground apps.
 
+## Keeping the card busy on its own: the GPU job queue
+
+Work that only needs the card (a render batch, a training run, voices, a video, an
+inference sweep) does not have to wait for a worker to claim an order, a lead to answer or
+any model to decide. Queue it, and `ferry gpu serve` runs it through this lane by itself:
+
+```sh
+ferry gpu queue add --for <project> --vram 20000 --model qwen-image \
+    [--priority 10] [--max-secs 7200] [--cwd <dir>] [--id <fixed-id>] -- <command> <args>
+ferry gpu queue list [--json]      # serving or not, running, waiting, recently ended
+ferry gpu queue cancel <id>        # a waiting job
+ferry gpu serve                    # run the queue here (one per machine; a second one leaves)
+ferry gpu serve --ensure           # start it hidden if it is not running
+ferry gpu serve --install          # make the OS keep it running, then start it
+```
+
+- Jobs are files under `<machine state>/gpu/jobs/` (`queued/`, `running/`, `done/`, `logs/`),
+  so anything that can write a JSON file can queue one.
+- One job is in the lane at a time. The queue picks it: the first in priority order that may
+  run now. While someone is at the machine only jobs within the light budget go; a heavy
+  one waits in the queue, never blocking light work. Away, everything may go.
+- Jobs on the model loaded last (`--model`) go ahead of others up to 10 points of priority
+  above them, so the card is not reloaded between jobs that use one model.
+- A job's `serve` dying under it puts it back in the queue on the next start, up to 3 runs.
+- Watchdogs, each enough alone: the operating system (a systemd user unit, a launchd agent,
+  or on Windows a task every five minutes plus a logon entry, all hidden, no administrator),
+  and the all-projects worker, which starts `serve` on any pass that finds it gone.
+- `serve` also turns the lane every few seconds, so idle servers stop and grants whose
+  holder died are taken back even when no worker runs.
+
+## A local model as an engine
+
+A model server on the card can be one of a worker's engines, beside the cloud ones, not a
+last resort. Name it in `agent.toml` like any http (or cli) engine, then tell the lane:
+
+```toml
+[gpu.tenants.local-model]          # the server, started with a grant and stopped when idle
+start = "start-local-model"        # must return only once the server answers a request
+                                   # (a lazily loaded model answers /health before it can)
+stop = "stop-local-model"
+process = "llama-server"
+
+[gpu.engines.local-model]          # the engine's name in agent.toml
+vram_mb = 22000                    # over the light budget: it runs only while away
+priority = -10                     # the default: below every booked job
+tenant = "local-model"             # the default is the engine's own name
+away_only = true                   # only while nobody is at the machine, whatever the light
+                                   # budget says: for a model that would crowd out their apps
+```
+
+When the router picks it, the worker asks the lane for the card without waiting. Granted,
+the order runs on it and holds the card until the run ends; the server stays warm for the
+next order until `idle_secs`, or is stopped at once when the card goes to someone else.
+Not granted (booked work is ahead, the person is at the machine and it is too big for the
+light budget, a full stop), the order goes straight to the next engine. A stopped server
+does not make the engine "down": it starts on demand.
+
+## Presence
+
+`presence = "input"` (the default): keyboard and mouse decide, whenever they can be read. No
+input for `active_secs` is away, whatever else is on the screen. `presence = "full"` also
+counts a full-screen window, a call and snifrig's state file as someone being there. The
+full stop holds the card either way.
+
+## Usage
+
+`ferry gpu usage [--days 7] [--json]`: per UTC day, hours the card was granted, the share of
+the day, the number of grants, and hours by who used it. Every grant that ends is appended
+to `<machine state>/gpu/history.jsonl`.
+
 ## Where state lives
 
 The lane is a small file in machine state (`<machine state>/gpu/lane.json`, and the light
@@ -85,6 +156,6 @@ pass, which is what stops an idle tenant when nobody is asking.
 ## Not in this slice
 
 The dashboard panel, `ferry doctor` rows, stopping unmanaged holders after a grace period
-(`enforce`), and a bridge to an external queue come as separate orders. The engine is
+(`enforce`) come as separate orders. The engine is
 [`sched.rs`](../crates/ferryman-ops/src/sched.rs); the card-shaped part is
 [`gpu.rs`](../crates/ferryman-ops/src/gpu.rs).

@@ -31,3 +31,9 @@ fructly = "ferryvps-fructly"
 # A project not listed gets ichabod:<project>/ when it asks. Tier 1: no new spend.
 [storage]
 shelfstable = "ichabod:shelf-stable-games/"
+
+# Projects Josh lets do their own ferryvps work, as their own user (needs an entry in [ferryvps] too).
+# Their server requests are handed back to them at once instead of queued. Root still needs the steward
+# and his tap. Only Josh's own words add a project here, and only his words remove one.
+[direct]
+birderlands = "Josh, 15 Dec 2026: \"i gave birderlands permission to fix their server directly, because fm aint working for requests\""

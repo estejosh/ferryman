@@ -115,6 +115,10 @@ pub struct Evidence {
     pub scope: String,
 }
 
+/// How long [`ScoreBoard::for_route`] answers from what it read.
+const KEPT_FOR: std::time::Duration =
+    std::time::Duration::from_secs(if cfg!(test) { 0 } else { 300 });
+
 /// Every score the router can see, indexed for the questions it asks.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ScoreBoard {
@@ -146,7 +150,8 @@ impl ScoreBoard {
     }
 
     /// The board for every channel under `comms_root` (`X:\ferry\comms`, one folder per
-    /// channel): the fleet's scores, pooled across machines that sync that folder.
+    /// channel): the fleet's scores, pooled across machines that sync that folder. A walled
+    /// project's are its own business, so they are not pooled.
     #[must_use]
     pub fn load(comms_root: &Path) -> Self {
         let Ok(channels) = std::fs::read_dir(comms_root) else {
@@ -154,20 +159,50 @@ impl ScoreBoard {
         };
         let scores = channels
             .filter_map(|channel| channel.ok())
-            .filter(|channel| channel.path().is_dir())
+            .filter(|channel| {
+                channel.path().is_dir() && !crate::wall::walled_channel(&channel.path())
+            })
             .flat_map(|channel| crate::scores::read_dir(&channel.path()))
             .collect();
         Self::from_scores(scores)
     }
 
-    /// The board a project's route judges with: every channel under the same comms folder.
-    /// ponytail: reads every score file on each call; cache by mtime if decisions get slow.
+    /// The board a project's route judges with: every channel under the same comms folder,
+    /// or for a walled project its own alone.
+    ///
+    /// Kept for [`KEPT_FOR`]: it is asked for at every order a pass looks at, and reading
+    /// 1,900 files each time took beastly ten minutes before it started a job (16 Dec).
     #[must_use]
     pub fn for_route(route: &crate::ProjectRoute) -> Self {
-        route
-            .communications
-            .parent()
-            .map_or_else(Self::default, Self::load)
+        type Kept = BTreeMap<std::path::PathBuf, (std::time::Instant, ScoreBoard)>;
+        static KEPT: std::sync::Mutex<Kept> = std::sync::Mutex::new(BTreeMap::new());
+        let walled = crate::wall::walled(route);
+        let Some(from) = (if walled {
+            Some(route.communications.as_path())
+        } else {
+            route.communications.parent()
+        }) else {
+            return Self::default();
+        };
+        // Held while it reads, so projects working side by side read it once between them.
+        let mut kept = KEPT
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((at, board)) = kept.get(from)
+            && at.elapsed() < KEPT_FOR
+        {
+            return board.clone();
+        }
+        let board = if walled {
+            Self::from_scores(crate::scores::read_dir(from))
+        } else {
+            Self::load(from)
+        };
+        kept.insert(
+            from.to_path_buf(),
+            (std::time::Instant::now(), board.clone()),
+        );
+        board
     }
 
     #[must_use]
@@ -658,6 +693,49 @@ mod tests {
             .evidence("claude-cli/sonnet", "docs", "docs@ferryman", now())
             .unwrap();
         assert!((e.verified - 1.0).abs() < 1e-9 && e.refuted.abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_walled_projects_scores_stay_with_it() {
+        let comms = tempfile::tempdir().unwrap();
+        let route = |id: &str| {
+            let channel = comms.path().join(id);
+            std::fs::create_dir_all(channel.join("scores")).unwrap();
+            let score = review(
+                "alpha/big-a",
+                &format!("docs@{id}"),
+                "beastly",
+                1.0,
+                None,
+                now(),
+            );
+            std::fs::write(
+                channel.join("scores").join("o-r1.json"),
+                serde_json::to_vec(&score).unwrap(),
+            )
+            .unwrap();
+            crate::ProjectRoute {
+                project_id: id.into(),
+                workspace: comms.path().join("repo").join(id),
+                attachment: comms.path().join("repo").join(id).join(".ferryman"),
+                communications: channel,
+                shared_remote: String::new(),
+                git_remote: String::new(),
+                git_visibility: String::new(),
+                agents: Vec::new(),
+            }
+        };
+        let (open, other, client) = (route("open"), route("other"), route("client"));
+        std::fs::write(client.communications.join(crate::wall::WALLED), "").unwrap();
+        let jobs = |route: &crate::ProjectRoute| {
+            let board = ScoreBoard::for_route(route);
+            let mut jobs: Vec<_> = board.observations.iter().map(|o| o.job.clone()).collect();
+            jobs.sort();
+            jobs
+        };
+        assert_eq!(jobs(&open), ["docs@open", "docs@other"]);
+        assert_eq!(jobs(&other), ["docs@open", "docs@other"]);
+        assert_eq!(jobs(&client), ["docs@client"]);
     }
 
     #[test]

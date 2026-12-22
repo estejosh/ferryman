@@ -72,6 +72,7 @@ pub mod product;
 pub mod project_path;
 pub mod quantly;
 pub mod questions;
+pub mod reach;
 pub mod readcache;
 pub mod receipts;
 pub mod recipient;
@@ -96,6 +97,7 @@ pub mod transports;
 pub mod triage;
 pub mod ttl;
 pub mod wake;
+pub mod wall;
 pub mod work;
 pub mod worktree;
 
@@ -1005,6 +1007,9 @@ pub struct Heartbeat {
     pub at: DateTime<Utc>,
 }
 
+/// Why a worker gives back its own claim when it finds the run behind it dead.
+pub const DIED_MID_RUN: &str = "worker died mid-run";
+
 /// A signed, recorded release of a claim.
 ///
 /// The claim file is kept beside the release on purpose: the history should say who
@@ -1201,18 +1206,36 @@ impl Task {
     /// task Offered to the agent for good, and the worker claimed it again on every
     /// poll: one machine wrote 33,608 identical "claimed order" entries into the
     /// signed ledger over a week, every one synced to every machine.
+    ///
+    /// A [`DIED_MID_RUN`] release of work already handed in counts for nothing: restarts
+    /// wrote them for any leftover heartbeat, and about 125 finished jobs went back in the
+    /// queue to be done again (16 Dec).
     #[must_use]
     pub fn released(&self, agent: &str) -> bool {
-        let claimed = self
-            .claims
-            .iter()
-            .filter(|claim| claim.agent.eq_ignore_ascii_case(agent))
-            .map(|claim| claim.claimed_at)
-            .max();
+        let claimed = self.last_claimed(agent);
         self.releases.iter().any(|release| {
             release.released.eq_ignore_ascii_case(agent)
                 && claimed.is_none_or(|claimed_at| release.at >= claimed_at)
+                && !(release.reason == DIED_MID_RUN && self.handed_in_since_claim(agent))
         })
+    }
+
+    fn last_claimed(&self, agent: &str) -> Option<DateTime<Utc>> {
+        self.claims
+            .iter()
+            .filter(|claim| claim.agent.eq_ignore_ascii_case(agent))
+            .map(|claim| claim.claimed_at)
+            .max()
+    }
+
+    /// Whether `agent` has handed in a result since it last claimed this task.
+    #[must_use]
+    pub fn handed_in_since_claim(&self, agent: &str) -> bool {
+        let claimed = self.last_claimed(agent);
+        self.results
+            .iter()
+            .filter(|result| result.agent.eq_ignore_ascii_case(agent))
+            .any(|result| claimed.is_none_or(|at| result.submitted_at >= at))
     }
 
     /// The claims that still count: every claim except one its holder has released.
@@ -1538,13 +1561,7 @@ pub(crate) fn agent_task_dir(route: &ProjectRoute, order_id: &str, agent: &str) 
 /// Temp-then-rename because Syncthing may copy the directory at any instant, and a
 /// half-written order read by a peer is worse than no order at all.
 pub(crate) fn write_task_file<T: Serialize>(path: &Path, value: &T) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let temporary = path.with_extension("tmp");
-    fs::write(&temporary, serde_json::to_vec_pretty(value)?)?;
-    fs::rename(&temporary, path)?;
-    Ok(())
+    atomic_json(path, value)
 }
 
 /// Issue an order into the channel.
@@ -1612,6 +1629,18 @@ pub fn claim_order(route: &ProjectRoute, order_id: &str, agent: &str) -> Result<
         && seat != canonical_agent_name(agent)
     {
         bail!("{order_id} is {seat}'s order, a seat's; only that seat may claim it")
+    }
+    // A channel that names the only agents allowed to work it (`ONLY_AGENTS`) is closed
+    // to everyone else, whatever the order says or the caller is.
+    let open_to_it = match read_task(route, order_id) {
+        Ok(task) => may_work_on(route, agent, &task.order),
+        Err(_) => may_work_in(route, agent) && !wall::kept_elsewhere(route, agent),
+    };
+    if !open_to_it {
+        bail!(
+            "{order_id}: {agent} may not claim here: this channel's {ONLY_AGENTS} file does not \
+             list it, or it is kept for another channel"
+        )
     }
     // An order addressed to someone else is not this agent's to claim, whatever its
     // own loop believes: a written claim would hold the order (see `Task::holder`) and the
@@ -2209,6 +2238,46 @@ pub fn work_for(route: &ProjectRoute, agent: &str) -> Result<Vec<Task>> {
 /// The worker reads the channel once per pass and uses it twice: for receipts, which
 /// it writes whether or not it may work, and for the work itself. Reading every task
 /// directory twice to answer both would double the cost of a pass for nothing.
+/// The file, inside a channel, that names the only agents that may claim its orders:
+/// one name per line, `#` starts a comment. Missing or empty: anyone the orders allow.
+///
+/// For a project that must run on its own AI only (Josh, 12 Dec: SAM's work never on his
+/// engines). Unsigned on purpose: it can only narrow who works a channel, and a peer that
+/// can write the channel could already stall it.
+pub const ONLY_AGENTS: &str = "ONLY_AGENTS";
+
+/// The agents [`ONLY_AGENTS`] allows, or `None` when the channel is open to all.
+#[must_use]
+pub fn only_agents(route: &ProjectRoute) -> Option<Vec<String>> {
+    let text = fs::read_to_string(route.communications.join(ONLY_AGENTS)).ok()?;
+    let names: Vec<String> = text
+        .lines()
+        .map(|line| line.split('#').next().unwrap_or("").trim())
+        .filter(|name| !name.is_empty())
+        .map(canonical_agent_name)
+        .collect();
+    (!names.is_empty()).then_some(names)
+}
+
+/// Whether `agent` may claim orders in this channel ([`ONLY_AGENTS`]).
+#[must_use]
+pub fn may_work_in(route: &ProjectRoute, agent: &str) -> bool {
+    match only_agents(route) {
+        Some(names) => names.contains(&canonical_agent_name(agent)),
+        None => true,
+    }
+}
+
+/// Whether `agent` may claim this order here: the channel is open to it, and an agent kept for
+/// another project ([`wall::kept_elsewhere`]) takes only what is addressed to it by name.
+fn may_work_on(route: &ProjectRoute, agent: &str, order: &Order) -> bool {
+    let named = order
+        .assigned_to
+        .as_deref()
+        .is_some_and(|to| canonical_agent_name(to) == canonical_agent_name(agent));
+    may_work_in(route, agent) && (named || !wall::kept_elsewhere(route, agent))
+}
+
 pub fn work_among(route: &ProjectRoute, agent: &str, tasks: Vec<Task>) -> Result<Vec<Task>> {
     let roster = &route.agents;
     let mut out = Vec::new();
@@ -2260,7 +2329,7 @@ pub fn work_among(route: &ProjectRoute, agent: &str, tasks: Vec<Task>) -> Result
                                 .is_none_or(|assignee| addressed_to_in(assignee, agent, roster))
                     }
                 };
-                if eligible {
+                if eligible && may_work_on(route, agent, &task.order) {
                     out.push(task);
                 }
             }
@@ -10751,6 +10820,82 @@ mod work_over_files_tests {
             !offered.contains(&"t-unsigned".to_string()),
             "an order the loop refuses must not be offered as work: {offered:?}"
         );
+    }
+
+    #[test]
+    fn only_agents_closes_a_channel_to_everyone_else() {
+        // SAM's channel: Josh's workers claimed SAM's orders and spent his engines on them.
+        let (_t, route, ids) = signed_channel();
+        issue_order(&route, &signed(&ids, order("t-1", None, false))).unwrap();
+        assert!(
+            work_for(&route, "fang")
+                .unwrap()
+                .iter()
+                .any(|t| t.order.id == "t-1")
+        );
+        fs::write(route.communications.join(ONLY_AGENTS), "# SAM only\nwisp\n").unwrap();
+        assert!(
+            work_for(&route, "fang").unwrap().is_empty(),
+            "fang is not listed"
+        );
+        assert!(claim_order(&route, "t-1", "fang").is_err());
+        assert!(read_task(&route, "t-1").unwrap().holder().is_none());
+        assert!(
+            work_for(&route, "wisp")
+                .unwrap()
+                .iter()
+                .any(|t| t.order.id == "t-1")
+        );
+        claim_order(&route, "t-1", "wisp").unwrap();
+        assert_eq!(read_task(&route, "t-1").unwrap().holder(), Some("wisp"));
+    }
+
+    #[test]
+    fn any_one_sign_walls_a_project_and_a_kept_agent_works_nowhere_else() {
+        let (temp, mut route, ids) = signed_channel();
+        issue_order(&route, &signed(&ids, order("t-1", None, false))).unwrap();
+        assert!(!wall::walled(&route), "an ordinary project is open");
+        assert!(wall::notice(&route).contains("never open"));
+
+        // An open project's order never sends an agent into a client's folder.
+        let mut into = order("t-2", None, false);
+        into.payload = json!({ "task": r"tidy X:\ferry\law\acme\repo, then report" });
+        assert!(wall::hold_reason(&route, &into).is_some_and(|why| !why.contains("acme")));
+        into.payload = json!({ "task": r"tidy X:\ferry\creative\acme" });
+        assert!(wall::hold_reason(&route, &into).is_none());
+
+        // The marker, the list of agents and the folder each wall it on their own.
+        for file in [wall::WALLED, ONLY_AGENTS] {
+            fs::write(route.communications.join(file), "").unwrap();
+            assert!(wall::walled(&route), "{file}");
+            fs::remove_file(route.communications.join(file)).unwrap();
+        }
+        let workspace = std::mem::replace(&mut route.workspace, r"X:\ferry\law\acme\repo".into());
+        assert!(wall::walled(&route), "its checkout is in a client's folder");
+        wall::mark(&route);
+        route.workspace = workspace;
+        assert!(wall::walled(&route), "the marker tells the other machines");
+        fs::remove_file(route.communications.join(wall::WALLED)).unwrap();
+
+        // Another channel keeps wisp for itself, and only lists fang.
+        let kept = route.communications.parent().unwrap().join("kept-ferryman");
+        fs::create_dir_all(&kept).unwrap();
+        fs::write(kept.join(ONLY_AGENTS), "wisp  # only here\nfang\n").unwrap();
+        assert!(claim_order(&route, "t-1", "wisp").is_err());
+        issue_order(&route, &signed(&ids, order("t-3", Some("wisp"), false))).unwrap();
+        claim_order(&route, "t-3", "wisp").expect("given to it by name");
+        let open = |agent| {
+            work_for(&route, agent)
+                .unwrap()
+                .iter()
+                .any(|t| t.order.id == "t-1")
+        };
+        assert!(
+            !open("wisp") && open("fang"),
+            "fang is listed there, not kept there"
+        );
+        claim_order(&route, "t-1", "fang").unwrap();
+        drop(temp);
     }
 
     #[test]

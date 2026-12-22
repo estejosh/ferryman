@@ -245,9 +245,17 @@ def read_order(ch, tid):
     return jread(tasks_dir(ch) / tid / "order.json", {})
 
 
+PRIVATE = ("convergent", "convergent-cal")       # as charon.py
+
+
+def walled(ch):
+    """Client work kept apart (wall.rs): no chat, brief or model call here ever reads it."""
+    return ch.removesuffix("-ferryman") in PRIVATE or any((COMMS / ch / n).exists() for n in ("WALLED", "ONLY_AGENTS"))
+
+
 def projects():
     return sorted(p.name[:-9] for p in COMMS.glob("*-ferryman") if p.is_dir() and p.name[:-9] != PROJECT
-                  and "-improve-" not in p.name)
+                  and "-improve-" not in p.name and not walled(p.name))
 
 
 def title_of(order):
@@ -1025,7 +1033,7 @@ def needs(t=None):
     """What needs Josh now: {key: line}. Mail, calendar and tasks are data; the model decides what matters."""
     t = t or now()
     n = {}
-    for ch in [p.name for p in COMMS.glob("*-ferryman")]:
+    for ch in [p.name for p in COMMS.glob("*-ferryman") if not walled(p.name)]:
         for q in pending_taps(ch):
             n[f"tap:{q['id']}"] = f"A tap is waiting: {clean_mail(q['text'])[:100]}"
     today = local(t).strftime("%Y-%m-%d")

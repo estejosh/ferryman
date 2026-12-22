@@ -432,7 +432,8 @@ if ($DryRun) {
     -Program 'git' `
     -Arguments @('ls-remote','--heads','origin',"refs/heads/$branch") `
     -WorkingDirectory $communications
-  if (-not [string]::IsNullOrWhiteSpace($remoteBranch)) {
+  # Invoke-Checked returns stderr too (2>&1), so any warning text is not a ref. Match the ref.
+  if ($remoteBranch -match "refs/heads/$([regex]::Escape($branch))(\s|$)") {
     Invoke-Checked `
       -Program 'git' `
       -Arguments @('pull','--rebase','--autostash','origin',$branch) `

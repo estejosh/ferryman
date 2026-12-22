@@ -37,6 +37,9 @@ object Vault {
     fun paired(c: Context) = prefs(c).contains("unlock_ct")
     fun name(c: Context) = prefs(c).getString("name", "")!!
     fun id(c: Context) = prefs(c).getString("id", "")!!
+
+    /** Tag this phone's calls with its id and build (Api.app). */
+    fun tag(c: Context) { Api.app = id(c).takeIf { it.isNotEmpty() }?.let { "$it/${BuildConfig.VERSION_CODE}" } ?: "" }
     fun notifyHeader(c: Context): String? =
         if (paired(c)) "${name(c)}:${id(c)}:${prefs(c).getString("notify", "")}" else null
 
@@ -52,6 +55,7 @@ object Vault {
 
     fun forget(c: Context) {
         val base = base(c)
+        BoardStore.of(c).forget()
         prefs(c).edit().clear().putString("base", base).apply()
         KeyStore.getInstance("AndroidKeyStore").apply { load(null) }.deleteEntry(KEY)
     }

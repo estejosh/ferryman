@@ -30,6 +30,7 @@ mod allowance;
 mod apps;
 mod board;
 mod licence;
+mod phones;
 mod setup;
 
 const DASHBOARD_HTML: &str = include_str!("dashboard.html");
@@ -422,6 +423,9 @@ async fn require_session(
         .resolve(session_token(request.headers()))
         .is_some()
     {
+        if let Some(root) = ferryman_channel::ferry::find_root() {
+            phones::seen(&root.path, request.headers(), request.uri().path());
+        }
         return next.run(request).await;
     }
     (
@@ -1331,9 +1335,11 @@ async fn list_devices(
     headers: HeaderMap,
 ) -> Result<Json<Value>, DashboardError> {
     let current = session_identity(&state, &headers)?;
-    Ok(Json(
-        json!({ "devices": state.operators.devices(current.name()) }),
-    ))
+    let mut devices = json!(state.operators.devices(current.name()));
+    if let Some(root) = ferryman_channel::ferry::find_root() {
+        phones::describe(&root.path, &mut devices);
+    }
+    Ok(Json(json!({ "devices": devices })))
 }
 
 /// POST /api/auth/device/unpair - its fingerprint sign-in and notifications stop at once.
@@ -1403,6 +1409,9 @@ async fn device_approvals(
             StatusCode::UNAUTHORIZED,
             "this device is not paired".to_string(),
         ));
+    }
+    if let Some(root) = ferryman_channel::ferry::find_root() {
+        phones::seen(&root.path, &headers, "");
     }
     Ok(approvals(State(state)).await)
 }
@@ -2362,6 +2371,7 @@ async fn custody_get(
         "on": crate::custody::is_on(),
         "kept": crate::custody::kept(&root),
         "is_master": is_master,
+        "phone_due": is_master && crate::custody::phone_due(&root, &current),
         "recent": recent,
     })))
 }
@@ -5943,6 +5953,8 @@ async fn roadmaps() -> Result<Json<Value>, DashboardError> {
 /// wrote them (Josh, 15 Dec: "Why do I keep having to relay?"). Charon runs on grouchly and
 /// copies the list into the ferryman channel's `head/` folder, which syncs to every machine;
 /// on Charon's own machine `fleet/charon/stuck-requests.json` is read if that copy is missing.
+/// `machines` is what each machine last reported it can reach (scripts/capabilities.py), which is
+/// what Charon routes by.
 async fn stuck() -> Result<Json<Value>, DashboardError> {
     let Some(root) = ferryman_channel::ferry::find_root() else {
         return Ok(Json(
@@ -5955,14 +5967,31 @@ async fn stuck() -> Result<Json<Value>, DashboardError> {
             .join("stuck-requests.json"),
         root.fleet_dir().join("charon").join("stuck-requests.json"),
     ];
-    let Some(text) = paths.iter().find_map(|p| std::fs::read_to_string(p).ok()) else {
-        return Ok(Json(
-            json!({ "stuck": [], "missing": "Charon's stuck check has not written its list yet." }),
-        ));
+    let mut out = match paths.iter().find_map(|p| std::fs::read_to_string(p).ok()) {
+        Some(text) => {
+            serde_json::from_str::<Value>(&text).map_err(|error| internal(error.into()))?
+        }
+        None => {
+            json!({ "stuck": [], "missing": "Charon's stuck check has not written its list yet." })
+        }
     };
-    serde_json::from_str::<Value>(&text)
-        .map(Json)
-        .map_err(|error| internal(error.into()))
+    let mut machines: Vec<Value> = std::fs::read_dir(root.comms_home("ferryman").join("head"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            name.starts_with("capabilities-")
+                && name.ends_with(".json")
+                && !name.contains("sync-conflict")
+        })
+        .filter_map(|e| serde_json::from_str(&std::fs::read_to_string(e.path()).ok()?).ok())
+        .collect();
+    machines.sort_by_key(|m| m["machine"].as_str().unwrap_or_default().to_owned());
+    if let Some(map) = out.as_object_mut() {
+        map.insert("machines".into(), machines.into());
+    }
+    Ok(Json(out))
 }
 
 /// GET /api/roster — the machines in this project's roster, and the engine each
@@ -11650,6 +11679,14 @@ mod tests {
         let made = phone_signer(&root, &josh, &beastly, &"cd".repeat(32), &body).unwrap();
         assert_eq!(made["projects"], 1);
         assert_eq!(made["name"], "phone-josh");
+        // The fleet home's cards (set up a project) are the phone's to answer too. A phone
+        // paired without that permission is due: the app asks for one fingerprint to renew.
+        assert!(!crate::custody::phone_due(&root, &josh));
+        let fleet_grant = fleet.communications.join("delegations/phone-josh.json");
+        std::fs::remove_file(&fleet_grant).unwrap();
+        assert!(crate::custody::phone_due(&root, &josh));
+        let made = phone_signer(&root, &josh, &beastly, &"cd".repeat(32), &body).unwrap();
+        assert!(fleet_grant.exists() && !crate::custody::phone_due(&root, &josh));
         // In josh's project the phone may release; in eve's it is not even on the roster.
         let now = Utc::now();
         assert!(matches!(

@@ -395,7 +395,9 @@ pub fn no_longer_served(route: &ProjectRoute, config: &AgentConfig) -> Option<St
 /// Put the projects a worker serves in the order the fleet's focus says to visit them:
 /// focus first, then normal (and every project the focus does not name), then background,
 /// then paused, and an archived project after them all. Within a tier the order the worker
-/// found them in is kept.
+/// found them in is kept. A project with an untaken high-priority order comes first; after
+/// that, the owner's board ranks (`board_file`, see [`crate::limits::board_ranks`]) come
+/// before the focus order.
 ///
 /// Called once at the top of every pass of the `--comms` and `--all-projects` loop, so a
 /// change of focus takes effect on the next pass and `max_parallel` goes to the focus
@@ -408,7 +410,12 @@ pub fn in_focus_order(
     focus: &ferryman_channel::focus::Focus,
     now: chrono::DateTime<chrono::Utc>,
 ) {
-    if !focus.is_set() {
+    // Josh's board order (q330): routine work goes to his higher-ranked projects first.
+    let ranks = served
+        .first()
+        .map(|(_, config)| crate::limits::board_ranks(&config.limits, now))
+        .unwrap_or_default();
+    if !focus.is_set() && ranks.is_empty() {
         return;
     }
     let ids: Vec<String> = served
@@ -420,6 +427,7 @@ pub fn in_focus_order(
         (
             ferryman_channel::ferry::is_archived(&route.communications, &route.project_id),
             !has_urgent_work(route),
+            ranks.get(&route.project_id).copied().unwrap_or(usize::MAX),
             order.iter().position(|id| *id == route.project_id),
         )
     });
@@ -449,8 +457,9 @@ fn has_urgent_work(route: &ProjectRoute) -> bool {
 /// whose roster already lists exactly this key. It copies a key between two directories of
 /// one machine; it mints nothing and replaces nothing.
 ///
-/// One config for all of them, so one `max_parallel` is the whole worker's budget: a pass
-/// works one channel at a time, and each claims at most that many orders.
+/// One config for all of them, so one `max_parallel` is the whole worker's budget: the
+/// projects run beside each other and share it ([`crate::desk`]). A walled project
+/// ([`ferryman_channel::wall`]) is worked by a process of its own, one order at a time.
 #[must_use]
 pub fn serve(plan: WorkerPlan, identity: &AgentIdentity, config: &AgentConfig) -> Fleet {
     let mut served = Vec::new();
@@ -473,6 +482,7 @@ pub fn serve(plan: WorkerPlan, identity: &AgentIdentity, config: &AgentConfig) -
                 let declared = policy::read(&route.workspace, &route.attachment);
                 config.preamble =
                     policy::with_policy(config.preamble.as_deref(), &route.project_id, &declared);
+                wall_in(&route, &mut config);
                 served.push((*route, config));
             }
             Standing::Skips(why) => skipped.push((row.channel, format!("{}: {why}", row.project))),
@@ -491,6 +501,33 @@ pub fn serve(plan: WorkerPlan, identity: &AgentIdentity, config: &AgentConfig) -
         served,
         skipped,
         notes,
+    }
+}
+
+/// The client wall, in the config a project is worked with: what every agent is told, and for
+/// a walled project one order at a time and no folder but its own. An engine's `--add-dir` is
+/// usually every checkout on the machine.
+fn wall_in(route: &ProjectRoute, config: &mut AgentConfig) {
+    let notice = ferryman_channel::wall::notice(route);
+    config.preamble = Some(match config.preamble.take() {
+        Some(rest) => format!("{notice}\n\n{rest}"),
+        None => notice.to_string(),
+    });
+    if !ferryman_channel::wall::walled(route) {
+        return;
+    }
+    config.max_parallel = 1;
+    let own = route.workspace.to_string_lossy().into_owned();
+    let narrow = |args: &mut Vec<String>| {
+        for at in 1..args.len() {
+            if args[at - 1] == "--add-dir" {
+                args[at].clone_from(&own);
+            }
+        }
+    };
+    narrow(&mut config.args);
+    for engine in &mut config.engines {
+        narrow(&mut engine.args);
     }
 }
 

@@ -434,7 +434,8 @@ def hand_over_idle(t=None):
             idle = seen_hours(ch, worker, t)
             if idle is not None and idle < REASSIGN_AFTER_H:
                 continue
-            to = next((a for a in takers if ROUTABLE[a] != worker), None)
+            to = next((a for a in takers if ROUTABLE[a] != worker
+                       and (a == "SAM" or a in able(ch, order_text(ch, tid))[0])), None)
             if not to:
                 continue
             new, why = f"{tid}-h"[:120], " ".join(str(review.get("notes") or "").split())[:900]
@@ -455,6 +456,45 @@ def hand_over_idle(t=None):
                          else f"{tid}: could not hand over to {to} ({out[-100:]})")
     if lines:
         (STATE / "handed.json").write_text(json.dumps(handed))
+    return lines
+
+
+def misplaced():
+    """Move Charon's own queued orders away from an agent whose machine cannot do them. 15 Dec: 21 of 183
+    waited with the wrong one, from before Charon knew what each machine can reach; and a login that breaks
+    later leaves the same. An order someone holds, or that was paused, is left alone; each moves once."""
+    lines = []
+    for ch in sorted(os.listdir(COMMS)) if COMMS.is_dir() else []:
+        td_all = COMMS / ch / "tasks"
+        if not td_all.is_dir() or ch == "sem-ferryman":
+            continue
+        for tid in sorted(os.listdir(td_all)):
+            o = order_json(ch, tid)
+            at = next((a for a in MACHINE if ROUTABLE[a] == o.get("assigned_to")), None)
+            if not at or o.get("issued_by") != "charon" or tid.endswith("-m") or len(lines) >= REASSIGN_PER_PASS:
+                continue
+            names = os.listdir(td_all / tid)
+            if held(names) or killed(td_all / tid, names) or any(
+                    n.startswith(("result", "review", "interrupt", *DONE_MARKS)) for n in names):
+                continue
+            text = VPS_HOWTO.sub("", re.sub(r"^\W*(ask|vps)\s*:\s*", "", order_text(ch, tid) or "", flags=re.I))
+            if SAM_RE.search(text) or not needs(ch, text)[0] or own_server_work(ch, text):
+                continue
+            ok, _ = able(ch, text)
+            if not ok or at in ok:
+                continue
+            new = f"{tid}-m"[:120]
+            f = scratch(f"{new}.md", f"{vps_howto(ch, text)}{text.strip()}\n\nFrom Ferryman: moved from {at}, whose machine cannot "
+                                     f"reach what this needs. Original order: {tid} in {ch}.\n")
+            try:
+                sent, out = ferry("channel", "order", "--id", new, "--to", ROUTABLE[ok[0]], "--task-file", str(f),
+                                  "--requires-review", "--agent", "charon", ch=ch)
+            finally:
+                f.unlink(missing_ok=True)
+            if sent or "exists" in out:
+                sent, out = ferry("channel", "interrupt", "--agent", "charon", "--order", tid, "--action", "kill",
+                                  "--note", f"moved to {ok[0]} as {new}: this machine cannot reach what it needs", ch=ch)
+            lines.append(f"{tid}: moved to {ok[0]} as {new}" if sent else f"{tid}: could not move to {ok[0]} ({out[-100:]})")
     return lines
 
 
@@ -613,8 +653,8 @@ PER_WAKE_ITEMS = 6            # the default; limits() may set per_wake_items
 # project's quality gate runs first, with no model: the worker ran it on the hand-in
 # (evidence::project_gate and run_check, docs/QUALITY_GATE.md) and signed what it found into the
 # result's evidence. A failing check sends the work back by name. Work that passed is read by the model
-# for faults only. What only Josh should judge goes to him unread. Accepting never merges: merging
-# code stays his.
+# for faults only. What only Josh should judge goes to him unread. Accepting never merges by itself:
+# fastlane.py, plain code, lands what was accepted once its tests pass.
 DIFF_CAP = 20_000             # characters of hand-in patch the model reads; a bigger change goes to Josh
 SENSITIVE_PATH = re.compile(r"secret|token|passw|credential|passkey|sign|auth|(^|[/_.-])keys?([/_.-]|$)|\.env\b|"
                             r"(^|/)\.(github|forgejo|gitea|gitlab)/|(^|/)\.?ci[/.-]|release|deploy|selfheal|"
@@ -924,6 +964,22 @@ GENERAL = ("\n\nYou are the general for these items: they were not ended in time
            "Each request must get answer, route, reject or tap.")
 
 
+def read_list(text):
+    """The JSON list of objects in a model's reply: verdicts or cards. A first-[ to last-] match broke on
+    prose like [ferryman] and lost every verdict of a paid run (15 Dec). Each [ is tried; the last list of
+    objects wins."""
+    found, i = [], text.find("[")
+    while i >= 0:
+        try:
+            got, end = json.JSONDecoder().raw_decode(text, i)
+        except ValueError:
+            got, end = None, i + 1
+        if isinstance(got, list) and got and all(isinstance(v, dict) for v in got):
+            found = got
+        i = text.find("[", end)
+    return found
+
+
 def ask_claude(system, prompt, model, budget):
     """One model call with no tools and no project files: (cost, the JSON list in its reply, error)."""
     token = subprocess.run(["ferry", "channel", "secret", "get", "BEASTLY_CHARON"], cwd=REPO, env=ENV,
@@ -952,14 +1008,34 @@ def ask_claude(system, prompt, model, budget):
     out = json.loads(p.stdout or "{}")
     cost = float(out.get("total_cost_usd") or 0)
     text = (out.get("result") or "").strip()
-    m = re.search(r"\[.*\]", text, re.S)
-    found = json.loads(m.group(0)) if m else []
+    found = read_list(text)
     return cost, found, "" if found else (out.get("subtype") or p.stderr[-200:] or "no verdicts").strip()
+
+
+def walled(ch):
+    """Whether this channel is client work kept apart from every other project (wall.rs; Josh, 16 Dec)."""
+    return short_ch(ch) in PRIVATE or any((COMMS / ch / n).exists() for n in ("WALLED", "ONLY_AGENTS"))
+
+
+def one_side(items, ch=lambda i: i[1]):
+    """What one model call may see together: a walled project alone, or only open ones. The first item
+    chooses; the rest wait for the next wake."""
+    if not items:
+        return items
+    first = ch(items[0])
+    if walled(first):
+        return [i for i in items if ch(i) == first]
+    return [i for i in items if not walled(ch(i))]
 
 
 def decide(dossiers, budget, model="sonnet", general=False):
     knowledge = _read(ROOT / "KNOWLEDGE.md", 24000) if any(d["kind"] == "ask" for d in dossiers) else ""
     past = decisions() if any(d["kind"] in REQUESTS for d in dossiers) else []
+    here = dossiers[0]["project"] if dossiers else ""
+    if here and walled(here):
+        past = [r for r in past if r.get("project") == short_ch(here)]
+    else:
+        past = [r for r in past if not walled(f"{r.get('project')}-ferryman")]
     prompt = ("Knowledge (for ask: items):\n" + knowledge + "\n\n" if knowledge else "") + \
              ("Josh's past answers to taps, newest last:\n" + json.dumps(past, ensure_ascii=False, indent=1)
               + "\n\n" if past else "") + \
@@ -1005,14 +1081,13 @@ def act(v, d, josh):
         # ("only Ash", "Cerberus only"), which is not a reason: route it.
         return leave_request(ch, tid, d, note)
     if verdict == "accept":
-        # Never a merge: an accept signed by Charon is not the master's key, so nothing auto-merges it,
-        # and accepted code waits for Josh to merge it.
+        # The merge is not the model's: fastlane.py lands accepted code once its tests pass on main
+        # (SYSTEMDIRECTIVES v26, and Josh, 15 Dec). Until then accepted code waited for nobody.
         ok, o = ferry("channel", "review", tid, "--accept", "--notes", f"Charon: {note}"
-                      + (" Merging stays with Josh." if code else ""), ch=ch)
+                      + (" Ferryman merges it once its tests pass." if code else ""), ch=ch)
         if ok:
             tell_requester(ch, tid)
             if code:
-                josh.append(f"{tid} ({short_ch(ch)}): accepted by Charon, ready for you to merge")
                 return f"{tid}: code accepted ({note})"
             return f"{tid}: accepted ({note})"
         return ask_josh(ch, tid, f"accept not filed: {note}")
@@ -1241,6 +1316,15 @@ def tell_requester(ch, tid):
           caller_tag(order_text(ch, orig)) + f"Done: {plain(order_text(ch, orig))} (your request {orig}). {said[:900]}", ch=ch)
 
 
+def only_agents(ch):
+    """The channel's ONLY_AGENTS list (the only agents that may claim there), or an empty set."""
+    try:
+        text = (COMMS / ch / "ONLY_AGENTS").read_text(encoding="utf-8-sig")
+    except OSError:
+        return set()
+    return {ln.split("#")[0].strip().lower() for ln in text.splitlines() if ln.split("#")[0].strip()}
+
+
 def hops(tid):
     """How many times a request was already routed: each route adds `-r` to the id."""
     n = 0
@@ -1254,6 +1338,224 @@ def other(alias):
     return {"Crane": "Ichabod", "Ichabod": "Crane"}.get(alias, alias)
 
 
+# ---------------------------------------------------------------- where a job can be done
+#
+# Josh, 15 Dec: "it is supposed to send a job to an orchestrator, and the orchestrator is supposed to know
+# where to send job to make it work". It picked by habit: "deploy" to Ichabod, "grouchly" to Crane, and when
+# one was quiet, the other, whatever the job needed. Now every machine tries what it can reach
+# (scripts/capabilities.py) and a job goes only to an agent whose machine has what the job needs.
+
+MACHINE = {"Crane": "grouchly", "Ichabod": "beastly"}
+CAN_DIR = COMMS / "ferryman-ferryman" / "head"
+DENIED = STATE / "denied.json"                  # "machine|need": when an agent found it could not, after all
+PARKED = STATE / "parked.json"                  # requests no machine can do yet; started when one can
+# What each is known to hold, until its first report (or if the file is lost).
+ASSUMED = {"beastly": re.compile(r"ssh:|steward|storage|gpu|windows|folder:|android"),
+           "grouchly": re.compile(r"linux|n8n|usb:|android")}
+VPS_HOWTO = re.compile(r"How to reach ferryvps \(from beastly\):.*")
+VPS_LOGIN = re.compile(r"\bssh\s+ferryvps|\bferryvps-(?!heartbeat)[a-z]+\b|\baccess:\s*ferryvps|steward-ctl|bl-deploy-server|"
+                       r"^\W*(\[[^\]]*\]\s*)?vps:", re.I | re.M)
+GROUCHLY_JOB = re.compile(r"\b(grouchly|n8n|devbridge|gpsd)\b", re.I)
+# In the first line only: a board or a tool named somewhere in the body is usually just mentioned.
+IN_TITLE = (("usb:flipper", r"\bflipper\b"), ("usb:heltec", r"\bheltec\b"), ("usb:sensecap", r"\bsensecap\b"),
+            ("ssh:nebra", r"(?<![\w/-])nebra\b(?!-)"), ("storage", r"\bs4\b|\bmega (storage|object)|object storage"),
+            ("gpu", r"\b(gpu|3090|cuda|comfyui)\b"), ("n8n", r"\bn8n\b"), ("windows", r"\bwindows (build|app|installer|service)\b"),
+            ("android build", r"\b(apk|gradle|android)\b"), ("merge", r"\b(merge|land)\b"))
+# The card is often named in the aside or the steps ("boss sheets (GPU)", "render them in ComfyUI"), which the
+# title alone missed: Idle-ish's art went to grouchly, which has no card, for a week (16 Dec).
+GPU_JOB = re.compile(r"\A[^\n]*\([^)\n]*(?<!no )(?<!without )\b(gpu|3090)\b|\b(?<!no )(?<!without )comfyui\b|\bferry gpu run\b", re.I)
+SOFT = {"android build", "windows"}                 # better there, but not a reason to call a job impossible
+
+
+def project_of(ch, text):
+    """The project a request is about: its [name] when a chat filed it in Ferryman's own channel."""
+    tag = caller_tag(re.sub(r"^\s*(vps|access)\s*:\s*", "", text or "", flags=re.I)).strip("[] ")
+    return tag if tag and (COMMS / f"{tag}-ferryman").is_dir() else short_ch(ch)
+
+
+def can_map():
+    """{machine: {need: {ok, saw, at, last_ok}}} as each machine last reported."""
+    out = {}
+    for m in MACHINE.values():
+        try:
+            out[m] = json.loads((CAN_DIR / f"capabilities-{m}.json").read_text(encoding="utf-8"))["can"]
+        except Exception:
+            out[m] = None
+    return out
+
+
+def server_login(project, maps=None):
+    """The ssh name that reaches this project's own place on a server, or None."""
+    try:
+        known = tomllib.loads(ACCESS_POLICY.read_text(encoding="utf-8"))["ferryvps"].get(project)
+    except Exception:
+        known = None
+    seen = {k[4:] for m in (maps or can_map()).values() if m for k in m if k.startswith("ssh:")}
+    return known or next((h for h in (f"ferryvps-{project}", f"{project}-vps", f"{project}-deploy") if h in seen), None)
+
+
+def needs(ch, text):
+    """(must, better): what a machine must have to do this job, and what makes it the better choice."""
+    text = VPS_HOWTO.sub("", text or "").strip()    # Ferryman's own paragraph is added to any mention of it
+    title = re.sub(r"\([^)]*\)", " ", (text.splitlines() or [""])[0])      # an aside is not the job
+    must, better = set(), set()
+    login = server_login(project_of(ch, text))
+    grouchly = GROUCHLY_JOB.search(title)
+    # ponytail: words, not understanding. A job that needs something it does not name is caught when the
+    # agent refuses it (note_denied) and goes to the other machine; a model pass replaces this if that is common.
+    if VPS_LOGIN.search(text) or ("ferryvps" in text.lower() and not grouchly) or (
+            login and re.search(r"\b(re)?deploy", title, re.I) and not grouchly):
+        must.add(f"ssh:{login or 'ferryvps-ops'}")
+    for need, pat in IN_TITLE:
+        if re.search(pat, title, re.I):
+            (better if need in SOFT else must).add(need)
+    if GPU_JOB.search(text):
+        must.add("gpu")
+    if any(n.startswith("ssh:") for n in must):
+        must.discard("n8n")                         # the server runs an n8n of its own
+    if "ssh:nebra" in must and (grouchly or "merge" in must) and not re.search(r"(?<![\w/-])nebra\b(?!-)(?!['\u2019]s)", title, re.I):
+        must.discard("ssh:nebra")                   # "nebra's recorder, on grouchly" is grouchly's work
+    if grouchly and not must:
+        better.add("linux")
+    maps = can_map()
+    for name in re.findall(r"ferry[\\/]+(?:creative|products|studio|markets)[\\/]+([\w.-]+)", text, re.I):
+        # A project's files are needed, not preferred (16 Dec: four jobs ran on grouchly, whose disk does not
+        # have the project, and came back empty). A folder no machine reports stays a preference: it may be new.
+        need = f"folder:{name.lower().rstrip('.')}"
+        (must if any(can(m, need, maps) for m in MACHINE.values() if maps.get(m)) else better).add(need)
+    return must, better
+
+
+def can(machine, need, maps):
+    if need == "merge":                             # Crane's charter: never commits to main
+        return machine == MACHINE["Ichabod"]
+    if maps.get(machine) is None:
+        return bool(ASSUMED[machine].match(need))
+    if need == "ssh:nebra" and (maps[machine].get("ssh:hone-nebra") or {}).get("ok"):
+        return True
+    r = maps[machine].get(need) or {}
+    try:
+        denied = json.loads(DENIED.read_text()).get(f"{machine}|{need}", "")
+    except Exception:
+        denied = ""
+    return bool(r.get("ok")) and r.get("at", "") > denied
+
+
+def note_denied(ch, tid, who, text):
+    """An agent that had the job found it could not get in: believe it until its machine next tries."""
+    alias = next((a for a, i in ROUTABLE.items() if i == who), None)
+    if alias not in MACHINE or not NO_ACCESS.search(result_text(ch, tid)):
+        return
+    try:
+        d = json.loads(DENIED.read_text())
+    except Exception:
+        d = {}
+    d |= {f"{MACHINE[alias]}|{n}": now().isoformat(timespec="seconds") for n in needs(ch, text)[0]}
+    DENIED.write_text(json.dumps(d))
+
+
+def able(ch, text, prefer=None):
+    """(agents whose machine can do this, best first; what no machine has)."""
+    must, better = needs(ch, text)
+    maps = can_map()
+    ok = [a for a, m in MACHINE.items() if all(can(m, n, maps) for n in must)]
+    cap = capacity() if len(ok) > 1 else {}
+    ok.sort(key=lambda a: (-sum(can(MACHINE[a], n, maps) for n in better), gone(a), cap.get(ROUTABLE[a], (None,))[0] is False, a != prefer))
+    return ok, sorted(n for n in must if not any(can(m, n, maps) for m in MACHINE.values()))
+
+
+def in_words(need, maps=None):
+    """One missing thing, in plain words, with what would fix it."""
+    maps = maps or can_map()
+    saw = next((r["saw"] for m in maps.values() if m for k, r in m.items() if k == need and not r.get("ok")), "")
+    if need in ("ssh:nebra", "ssh:hone-nebra"):
+        return "nebra does not answer from any of our PCs. It needs power or its network back"
+    if need.startswith("ssh:"):
+        return f"no PC can log in to {need[4:]} ({saw or 'no login for it exists'}). Ferryman has to repair or add that login"
+    if need.startswith("usb:"):
+        return f"the {need[4:]} is not plugged in to any of our PCs. It needs plugging in"
+    if need == "storage":
+        return f"the MEGA storage does not answer ({saw or 'never tried'})"
+    return f"no PC has {need} right now ({saw or 'never seen'})"
+
+
+def parked():
+    try:
+        return json.loads(PARKED.read_text())
+    except Exception:
+        return {}
+
+
+def park(ch, tid, to, task, note, approved, missing):
+    """Nobody can do it yet: keep it open, tell the asker why once, start it when a machine can."""
+    p, key = parked(), f"{ch}/{tid}"
+    why = "; ".join(in_words(n) for n in missing)
+    if key not in p:
+        who = order_json(ch, tid).get("issued_by") or ""
+        if who in PERSON_CHATS:
+            ferry("channel", "send", "--from", "charon", "--to", who, "--body", caller_tag(order_text(ch, tid))
+                  + f"NOT STARTED: {plain(order_text(ch, tid) or task)} ({tid}). Nobody can do it yet: {why}. "
+                  "It starts by itself when that changes; no need to ask again.", ch=ch)
+    p[key] = {"to": to, "task": task, "note": note, "approved": approved, "why": why, "at": now().isoformat()}
+    PARKED.write_text(json.dumps(p))
+    return f"{tid}: parked, nobody can do it yet ({why})"
+
+
+def start_parked():
+    """Route each parked request once a machine can do it."""
+    lines = []
+    for key, r in parked().items():
+        ch, tid = key.split("/", 1)
+        names = os.listdir(COMMS / ch / "tasks" / tid) if (COMMS / ch / "tasks" / tid).is_dir() else ["kill"]
+        over = any(n.startswith(("result", "review", *DONE_MARKS)) for n in names) or killed(COMMS / ch / "tasks" / tid, names)
+        if not over and not able(ch, f"{r['task']}\n{order_text(ch, tid) or ''}")[0]:
+            continue
+        p = parked()
+        del p[key]
+        PARKED.write_text(json.dumps(p))
+        if not over:
+            lines.append(route(ch, tid, r["to"], r["task"], r["note"], approved=r["approved"]))
+    return lines
+
+
+def try_machine():
+    """This machine's own report, refreshed in the background (it checks its own age)."""
+    subprocess.Popen([sys.executable, str(Path(__file__).with_name("capabilities.py"))], env=ENV, stdin=subprocess.DEVNULL,
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+
+
+def direct_access(ch, text):
+    """The project's own server login when Josh said it does its server work itself, else None
+    (access-policy.toml [direct]). Root work still goes through the steward and his tap."""
+    project = project_of(ch, text)
+    try:
+        pol = tomllib.loads(ACCESS_POLICY.read_text(encoding="utf-8"))
+        return pol["ferryvps"][project] if project in pol.get("direct", {}) else None
+    except Exception:
+        return None
+
+
+# Server access is not a yes to money, deleting or anything that could lock people out.
+DIRECT_TITLE = re.compile(r"\b(re)?deploy|ferryvps|\bserver\b|\bvps\b|\bpublish|\blive\b", re.I)
+NOT_DIRECT = re.compile(r"\b(spend|money|legal|delet\w+|lockout|firewall|dns)\b", re.I)
+
+
+def own_server_work(ch, text):
+    """Whether this is server work the project does itself, by Josh's word."""
+    must = needs(ch, text)[0]                        # "merge" too: only the head lands code, whoever deploys it
+    title = next((x for x in text.splitlines() if x.strip()), "")
+    return bool(must and all(n.startswith("ssh:") and n != "ssh:nebra" for n in must) and direct_access(ch, text)
+                and DIRECT_TITLE.search(title) and not NOT_DIRECT.search(title))
+
+
+def cannot_start(alias):
+    """Why nobody can start work in this agent's line now, in plain words, or "" when it can."""
+    ok, back = capacity().get(ROUTABLE[alias], (None, None))
+    if ok is False:
+        return f"{alias} has no working AI until {back}"
+    return f"{alias} has not run for over {GONE_AFTER_H} hours" if gone(alias) else ""
+
+
 def route(ch, tid, to, task, note, approved=False):
     """Accepted and queued: re-issue the request as an order to an agent with a queue, then close
     the request with the new order's id and its place in that agent's line.
@@ -1265,6 +1567,18 @@ def route(ch, tid, to, task, note, approved=False):
     both refusals as context. Tier 2 or 3 work is never routed to an agent before Josh approves it:
     `approved` is set only by check_taps, from his press of approve on that request's tap. Words in a
     note never count, since a model writes most notes and could write "Josh approved"."""
+    # A worker's own rules say it never claims an `ask:` or `vps:` request. This is an order, so it must not look like one.
+    task = re.sub(r"^\s*(ask|vps)\s*:\s*", "", task or "", flags=re.I) or task
+    full = f"{task}\n{order_text(ch, tid) or ''}"
+    login = own_server_work(ch, full) and direct_access(ch, order_text(ch, tid) or task)
+    if login:                                         # before any tap: Josh already answered this one
+        who = project_of(ch, order_text(ch, tid) or task)
+        return close(ch, tid, f"Yours to do: Josh lets {who} work on its own server directly, so this is "
+                              f"not queued behind anyone. From beastly: `ssh {login}`, inside your own folders. Root work: "
+                              "`sudo steward-ctl ask FILE 'what Yes does, why, and what No leaves'` there, and Josh taps it. "
+                              "Check what is live before you deploy, so nothing older replaces it. Money, deleting data and "
+                              "release signing still need Josh's own yes.",
+                     "handed back: the project does its own server work")
     if any(w in (task or "").lower() for w in TIER_WORDS) and not approved:
         return tap(ch, tid, home(task), task, f"only you can decide this. {note}", "")
     if hops(tid) >= 2:
@@ -1276,13 +1590,35 @@ def route(ch, tid, to, task, note, approved=False):
     dup = same_request(ch, tid)
     if dup:
         return dup
-    if hops(tid) == 1 and ROUTABLE[alias] == order_json(ch, tid).get("assigned_to"):
-        alias = other(alias)                          # it came back from this agent: try the other once
-    if gone(alias) and not gone(other(alias)):
-        note = f"{alias} has not been seen for over {GONE_AFTER_H} hours, so {other(alias)} takes it. {note}"
-        alias = other(alias)                          # never queue work behind a worker that is not running
+    sam = alias == "SAM" or ch == "sem-ferryman" or SAM_RE.search(f"{task} {order_text(ch, tid)}")
+    came_back = order_json(ch, tid).get("assigned_to") if hops(tid) else None
+    if came_back:
+        note_denied(ch, tid, came_back, full)
+    if not sam:
+        ok, missing = able(ch, full, alias)
+        if missing:
+            return park(ch, tid, to, task, note, approved, missing)
+        left = [a for a in ok if ROUTABLE[a] != came_back]
+        if came_back and not left:                    # the one that can do it sent it back: say so, never try one that cannot
+            return close(ch, tid, f"Not done. Only {ok[0] if ok else 'one agent'} can do this and it sent it back. {note} "
+                                  "Fix that and file it again with a line starting 'What changed:'.",
+                         "refused: the only agent that can do it sent it back")
+        must, better = needs(ch, full)
+        if not ok:                                    # the parts are on two PCs: the one with most of them starts
+            maps = can_map()
+            alias = max(MACHINE, key=lambda a: (sum(can(MACHINE[a], n, maps) for n in must), a == alias))
+            rest = ", ".join(sorted(n for n in must if not can(MACHINE[alias], n, maps)))
+            note = f"No one PC has all of this. Do your part; the other PC has {rest}, so hand that part back by name. {note}"
+        elif left and alias not in left or must or better:
+            alias = left[0] if left else alias
+        elif gone(alias) and left and not gone(left[0]):
+            note = f"{alias} has not been seen for over {GONE_AFTER_H} hours, so {left[0]} takes it. {note}"
+            alias = left[0]                           # never queue work behind a worker that is not running
     if alias != "SAM" and (ch == "sem-ferryman" or SAM_RE.search(f"{task} {order_text(ch, tid)}")):
         alias = "SAM"
+    only = only_agents(ch)                            # a channel closed to all but its listed agents
+    if only and ROUTABLE[alias] not in only:
+        alias = next((a for a in ROUTABLE if ROUTABLE[a] in only), alias)
     ident, new = ROUTABLE[alias], f"{tid}-r"[:120]
     howto = vps_howto(ch, f"{task} {order_text(ch, tid) or ''}")
     f = scratch(f"{new}.md", f"{task.strip()}\n\n{howto}"
@@ -1305,13 +1641,16 @@ def route(ch, tid, to, task, note, approved=False):
         quiet = (now() - dt.datetime.fromisoformat(r["seen_at"][:19] + "+00:00")).total_seconds() / 60
     except Exception:
         quiet = None
-    text = (f"Accepted by Ferryman and queued for {alias} as order {new}, number {place} in its line. "
+    blocked = cannot_start(alias) if ident not in OWN_AI else ""
+    text = ((f"NOT STARTED, and nobody can start it yet: {blocked}. It is order {new}, number {place} in "
+             f"its line and starts by itself when that changes; no need to ask again. " if blocked else
+             f"Accepted by Ferryman and queued for {alias} as order {new}, number {place} in its line. ")
             + (f"{alias} is paused now and starts it when the pause lifts. " if r["paused"] else "")
             + ("It runs only on SAM's own AI account (Josh's rule, 11 Dec) and starts once that is connected; "
                "you do not need to ask again. " if ident in OWN_AI else "")
             + (f"{alias} has not reported for {quiet:.0f} minutes; its worker's stuck-order check names the cause if it does not start. "
                if quiet and quiet > 30 and ident not in OWN_AI else "")
-            + line_note(ident)
+            + ("" if blocked else line_note(ident))
             + f"Why {alias}: {note}")
     return close(ch, tid, text, f"routed to {alias} ({new}, #{place})")
 
@@ -1475,6 +1814,9 @@ def signed_out(ident, hours=12):
     return False
 
 
+SIGNED_OUT = re.compile(r"is logged out|failed to authenticate", re.I)
+
+
 def capacity():
     """Each queue agent's engines that can do real work now, and when the first comes back if none can:
     {identity: (True, None) | (False, "Mon 00:00 UTC") | (None, None) when unknown}. Read from
@@ -1498,8 +1840,12 @@ def capacity():
         else:
             # An empty balance has no end time: selfheal re-marks it "20 more minutes" for as long as it is
             # empty, so it always read as "back soon" and 47 requests waited on it in silence (15 Dec).
-            back = sorted(e["until"] for e in real if e.get("until") and not EMPTY.search(e.get("reason") or ""))
-            out[m.get("agent")] = (False, back[0][:16].replace("T", " ") + " UTC" if back else "someone tops it up")
+            # A signed-out AI is "cooling off until" some minute, and it is still signed out then (15 Dec).
+            back = sorted(e["until"] for e in real if e.get("until") and not EMPTY.search(e.get("reason") or "")
+                          and not SIGNED_OUT.search(e.get("reason") or ""))
+            out[m.get("agent")] = (False, back[0][:16].replace("T", " ") + " UTC" if back else
+                                   "someone signs its AI in again" if any(SIGNED_OUT.search(e.get("reason") or "") for e in real)
+                                   else "someone tops it up")
     return out
 
 
@@ -1624,7 +1970,10 @@ def file_part(ch, root, n, whole, before):
             f"{PART_MARK}\n{whole}")
     f = scratch(f"{new}.md", task)
     try:
-        prio = ["--priority", "high"] if o.get("issued_by") in PERSON_CHATS else []
+        # A part keeps its whole's place in line: Josh's job, reissued by Charon as high, was filed
+        # as ordinary parts and waited behind weeks of background work (16 Dec).
+        high = o.get("issued_by") in PERSON_CHATS or o.get("priority") == "high"
+        prio = ["--priority", "high"] if high else []
         ok, out = ferry("channel", "order", "--id", new, "--to", o.get("assigned_to") or ROUTABLE["Crane"],
                         "--task-file", str(f), "--requires-review", "--agent", "charon", *prio, ch=ch)
     finally:
@@ -1876,6 +2225,12 @@ def stuck_move(g, canon, cap):
         return None, "wait"                         # SAM's work runs only on SAM's own AI (15 Dec: two were moved)
     tried = {a for f in g["orders"] for a in f["releases"] + f["refusers"]} | {canon["to"]}
     left = [(a, i) for a, i in ROUTABLE.items() if i not in tried and i not in OWN_AI]
+    if own_server_work(canon.get("ch", ""), canon.get("text") or ""):
+        return None, "wait"                         # the project deploys itself; moving this could put an old build back
+    fit = able(canon.get("ch", ""), canon.get("text") or "")[0]
+    if left and not [a for a, _ in left if a in fit]:
+        return None, "wait"                         # the others cannot do it at all; it stays where it can be done
+    left = [(a, i) for a, i in left if a in fit]
     untried = [(a, i) for a, i in left if not gone(a)]
     if not left:
         return None, "dead"
@@ -2052,9 +2407,19 @@ JOSH_WORDS = TIER_WORDS + ("release", "public", "publish", "post to", "password"
                            "hardware", "firmware", "radio", "lora", "nebra")
 
 
+# "[prism] Review and merge branch work/m5-web ...": merging reviewed code that passes its tests is
+# standing approval (SYSTEMDIRECTIVES v26). Its body is a product's own words ("client firms", "safe to
+# delete", "password devonly" for a test database), so only its title is read, and only for tier words:
+# matched against the whole text, Prism's three merges went to Josh as taps (18 Dec).
+MERGE_REQUEST = re.compile(r"^\s*(\[[\w.-]+\]\s*)?(review (and|&) )?merge\b", re.I)
+
+
 def josh_only(text):
     """Whether an ask is tier 2 or 3 and stays on Josh's list. ponytail: keyword match, errs toward Josh."""
     low = (text or "").lower()
+    if MERGE_REQUEST.match(low):
+        title = low.strip().splitlines()[0]
+        return any(w in title for w in TIER_WORDS + ("release", "publish"))
     return any(w in low for w in JOSH_WORDS)
 
 
@@ -2225,6 +2590,8 @@ def card_title(ch, qid):
 def card_over(ch, q, first):
     """Why a question no longer needs Josh, or "". `first`: the same request's oldest open card."""
     tid, kind, qid = q.get("order_id") or "", q.get("kind"), q["id"]
+    if kind == "engine-policy" and SIGNED_OUT.search(q.get("text") or ""):
+        return "An AI service was signed out. One card asks you to sign in."
     if kind == "engine-policy" and qid.startswith(("engine-down-", "engine-hold-", "order-stuck-")):
         return "An AI service was busy or out of its allowance. Ferryman tries again by itself."
     if kind == "adversary" and qid.startswith("adversary-block-"):
@@ -2290,6 +2657,56 @@ def card_call(system, items, model):
     return [c for c in out if isinstance(c, dict)], err
 
 
+def signin_cards():
+    """One plain card per machine while an AI service there is signed out, closed by itself when it works again.
+    15 Dec: Claude's sign-in on beastly ran out and its cards were closed as "busy, tries again by itself", so
+    all Josh had was one notice and every server request waited."""
+    try:
+        p = subprocess.run(["ferry", "engines", "--json"], cwd=REPO, env=ENV, capture_output=True, text=True, timeout=120)
+        machines = json.loads(p.stdout)
+    except Exception:
+        return []
+    path, ch, lines = STATE / "signin.json", "ferryman-ferryman", []
+    try:
+        cards_open = json.loads(path.read_text())
+    except Exception:
+        cards_open = {}
+    for m in machines:
+        ident = m.get("agent")
+        if ident not in ROUTABLE.values() or ident in OWN_AI:
+            continue
+        out = any(SIGNED_OUT.search(e.get("reason") or "") for e in m.get("engines", []))
+        qid = cards_open.get(ident)
+        if qid and not out and not signed_out(ident, 72):      # the reason also clears when a cool-off ends
+            ok, _ = put_card(ch, qid, close="It is signed in again.")
+            if ok:
+                del cards_open[ident]
+                lines.append(f"{ident}: signed in again, card closed")
+        elif out and (not qid or (COMMS / ch / "questions" / f"{qid}.answer.json").exists()
+                      and f"{now():%Y%m%d}" not in qid):       # he answered, and a day later it is still out
+            pc = "your main PC" if m.get("machine") == "beastly" else "your server PC"
+            qid = f"signin-{m.get('machine')}-{now():%Y%m%d%H%M}"
+            card = {"title": f"Claude is signed out on {pc}. Please sign in there",
+                    "what": f"The sign-in ran out, so the helpers on {pc} cannot use Claude. Work only that PC can do waits.",
+                    "yes": "Press this once you have signed in. The waiting work starts again by itself.",
+                    "no": f"Work that needs Claude on {pc} keeps waiting.",
+                    "advice": f"When you are at {pc}, ask Ash in the Ferryman chat to open the sign-in page."}
+            f = scratch(f"{qid}.md", f"{card['title']}. {card['what']} {card['advice']}")
+            try:
+                ok, said = ferry("channel", "head", "tap", "--id", qid, "--text-file", str(f), "--agent", "charon", ch=ch)
+            finally:
+                f.unlink(missing_ok=True)
+            if not ok:
+                lines.append(f"{ident}: sign-in card not filed ({said[-120:]})")
+                continue
+            put_card(ch, qid, card)
+            cards_open[ident] = qid
+            notify(f"{card['title']}. {card['what']} {card['advice']}", level="act", state="waiting", subject="signin")
+            lines.append(f"{ident}: signed out, card {qid}")
+    path.write_text(json.dumps(cards_open))
+    return lines
+
+
 def cards():
     """Close every card that is over, and put the rest in plain words before Josh sees them."""
     lines, todo, shown, decided, asked = [], [], [], [], {}
@@ -2320,11 +2737,6 @@ def cards():
         for q in qs:
             over = card_over(ch, q, "") or card_over(ch, q, first.setdefault(card_key(q), q["id"]))
             if over:
-                if re.search(r"logged out|failed to authenticate", q.get("text") or "", re.I):
-                    pc = "your main PC" if "beastly" in q.get("asked_by", "") else "your server PC"
-                    once(f"signin-{pc}-{now():%Y-%m-%d}", level="act", state="waiting", subject="signin",
-                         text=f"Claude is signed out on {pc}, so the helpers there wait. Ask Ash in the Ferryman chat to "
-                              "sign it in with you; it takes two minutes.")
                 ok, out = put_card(ch, q["id"], close=over)
                 lines.append(f"{q['id']}: " + (f"card closed ({over})" if ok else f"card not closed ({out[-120:]})"))
                 if ok and q["id"].startswith(("tap-", "left-")):       # nothing reminds him of it again
@@ -2351,7 +2763,7 @@ def cards():
                          "buttons": q.get("options"), "the_work_behind_it":
                          order_text(ch, q["order_id"])[:3000] if q.get("order_id") else "",
                          **({"last_try_failed_because": n["why"]} if n["why"] else {})})
-    todo = todo[:CARDS_PER_PASS]
+    todo = one_side(todo, lambda t: t["key"].split("/", 1)[0])[:CARDS_PER_PASS]
     if todo:
         wrote, err = card_call(CARD_WRITER, todo, "sonnet")
         by, why = {c.get("key"): c for c in wrote}, {}
@@ -2428,6 +2840,117 @@ TALK_MIN = 30          # a person's chat asking an agent by message gets a real 
 TALK_DAYS = 1          # how far back messages are read
 
 
+# 15 Dec: 43 messages had become `ask:` orders; about half were notes ("deploy is DONE"), or asked Charon to
+# close something, and "do NOT run any deploy" became an order for Crane. A message is now sorted first.
+SENTENCE = re.compile(r"(?<=[.!?;])\s+|\n+")
+ORDER_ID = re.compile(r"(?<![\w-])(?:(?:o|talk|access|refused|ci|vps)-[\w-]*\w|-\d{13}(?:-[a-z])*)")
+STOP = re.compile(r"\b(withdraw\w*|cancel\w*|close|drop|superseded|no longer needed|not needed any ?more)\b", re.I)
+NOT_STOP = re.compile(r"\b(do not|don'?t|never|not|should (i|we)|still) (be )?(withdraw|cancel|close|drop)|still (wanted|open|needed)|\?\s*$", re.I)
+ASKS = re.compile(r"\?|\b(please|can you|could you|need(s|ed)? (you|a|an|to)|tell me|reply|let me know|route|re-route|send back|claim|"
+                  r"run (it|them|the|this)|waiting|chasing|blocker|blocked|stuck|urgent)\b", re.I)
+NOTE = re.compile(r"\b(done|status|update|fyi|note|thanks|announcement|doing|settled|deployed|installed|copied|verified|"
+                  r"merged|approved|change of plan|change from josh|branch(es)?|no longer needed|superseded|withdraw\w*)\b", re.I)
+CHASE = re.compile(r"\b(claim|pick (it|this) up|waiting|chasing|stands|not started|unclaimed|hasn'?t|haven'?t|proceed)\b", re.I)
+
+
+def stop_ids(text, sender):
+    """The orders a message asks to have closed: ids in a sentence that says so, before any "by <new one>"."""
+    out = []
+    for s in SENTENCE.split(text):
+        if STOP.search(s) and not NOT_STOP.search(s):
+            s = re.split(r"\b(?:superseded|replaced|covered) by\b", s, flags=re.I)[0]
+            out += [f"o-{sender}{i}" if i.startswith("-") else i for i in ORDER_ID.findall(s)]
+    return list(dict.fromkeys(out))
+
+
+def talk_kind(text, sender):
+    """"stop" (close the orders it names), "note" (nothing to do), "chase" (asks after an order that exists) or "ask"."""
+    if stop_ids(text, sender):
+        return "stop"
+    if not ASKS.search(text) and (NOTE.search(text) or len(text) < 12):
+        return "note"
+    # ponytail: a long message that names an order may carry new instructions, so only a short one is a chase.
+    return "chase" if len(text) <= 500 and ORDER_ID.search(text) and CHASE.search(text) else "ask"
+
+
+def find_order(ch, oid):
+    return next((c for c in (ch, "ferryman-ferryman") if (COMMS / c / "tasks" / oid / "order.json").is_file()), None)
+
+
+def open_order(ch, oid):
+    td = COMMS / ch / "tasks" / oid
+    names = os.listdir(td)
+    return not (any(n.startswith(("review", *DONE_MARKS)) for n in names) or killed(td, names))
+
+
+def talk_stop(ch, sender, text):
+    """Close what the message says to close: only the sender's own orders and Charon's copies of them."""
+    shut, kept = [], []
+    for oid in stop_ids(text, sender):
+        for i in (oid, *(oid + x for x in ("-r", "-r-r", "-h", "-s", "-w"))):
+            c = find_order(ch, i)
+            if not c or not open_order(c, i):
+                continue
+            if order_json(c, i).get("issued_by") not in (sender, "charon"):
+                kept.append(i)
+                continue
+            ok, _ = ferry("channel", "interrupt", "--order", i, "--action", "kill", "--note",
+                          f"Closed because {sender} asked by message.", "--agent", "charon", ch=c)
+            (shut if ok else kept).append(i)
+    return shut, kept
+
+
+CARD_ID = re.compile(r"(?<![\w-])(?:ask|hw|tap|left)-[\w-]*\w")
+KEEP_CARD = re.compile(r"\b(leave|keep|still (open|a real)|do not close|don'?t close)\b", re.I)
+
+
+def talk_cards(sender, text):
+    """Take off Josh's list the cards a message says are over: the sender's own, or a hardware question for an
+    order that was stopped. Nothing is answered in his name. (closed, not closed)"""
+    if not any(STOP.search(s) and not NOT_STOP.search(s) and re.search(r"\bcards?\b", s, re.I) for s in SENTENCE.split(text)):
+        return [], []
+    shut, kept = [], []
+    for qid in dict.fromkeys(q for s in SENTENCE.split(text) if not KEEP_CARD.search(s) for q in CARD_ID.findall(s)):
+        f = next(iter(COMMS.glob(f"*/questions/{qid}.json")), None)
+        if not f:
+            continue
+        ch = f.parent.parent.name
+        try:
+            mine = json.loads(f.read_text(encoding="utf-8-sig")).get("asked_by") == sender
+            card = COMMS / ch / "cards" / f"{qid}.json"
+            if card.exists() and json.loads(card.read_text(encoding="utf-8-sig")).get("closed"):
+                shut.append(qid)                      # already off it
+                continue
+        except Exception:
+            continue
+        stopped = qid.startswith("hw-") and (COMMS / ch / "tasks" / qid[3:] / "interrupt.charon.json").exists()
+        ok = (mine or stopped) and put_card(ch, qid, close=f"{sender} says this is done or no longer needed.")[0]
+        (shut if ok else kept).append(qid)
+    return shut, kept
+
+
+def talk_status(ch, sender, text):
+    """Where the orders a chaser names really are, in one line each."""
+    out = []
+    for oid in dict.fromkeys(f"o-{sender}{i}" if i.startswith("-") else i for i in ORDER_ID.findall(text)):
+        i = next((x for x in (oid + "-r-r", oid + "-r", oid) if find_order(ch, x)), None)
+        if not i:
+            continue
+        c = find_order(ch, i)
+        who = order_json(c, i).get("assigned_to") or ""
+        alias = next((a for a, d in ROUTABLE.items() if d == who), None)
+        why = cannot_start(alias) if alias and alias != "SAM" else ""
+        out.append(f"{i}: " + ("finished" if not open_order(c, i) else
+                               "being worked on now" if held(os.listdir(COMMS / c / "tasks" / i)) else
+                               f"not started, {why}" if why else f"waiting in {alias or 'the open'} line"))
+    return out
+
+
+# Charon's own notices. Many chats share one seat, so a notice to one of them looked like the reply to another's
+# message, which then was never read (15 Dec: the Birderlands verdicts of 04:32).
+BULLETIN = re.compile(r"Stuck check,|need you to act, not Josh|requests that were stuck|NOT STARTED:|Josh cannot see|not been claimed after", re.I)
+
+
 def talk_requests():
     """Josh, 13 Dec: "Mint is asking you for mega S4 access, for days". A claude.ai thread (Mint, the
     Shelf Stable chat) asked Crane by talk message on 11 Dec; the only reply was the automatic lookup
@@ -2435,6 +2958,11 @@ def talk_requests():
     chats that has had no reply but an automatic answer for TALK_MIN minutes becomes an `ask:` request
     to Charon, so it is answered, routed or put to Josh like any other request."""
     t, lines = now().timestamp(), []
+    done = STATE / "talk-handled.json"
+    try:
+        handled = {k: v for k, v in json.loads(done.read_text()).items() if t - v < 3 * TALK_DAYS * 86400}
+    except Exception:
+        handled = {}
     for ch in sorted(os.listdir(COMMS)):
         md = COMMS / ch / "messages"
         if not md.is_dir():
@@ -2453,17 +2981,39 @@ def talk_requests():
             if sender not in PERSON_CHATS or to in PERSON_CHATS or "answer" in ref:
                 continue
             at = dt.datetime.fromisoformat(m["created_at"][:26].rstrip("Z") + "+00:00").timestamp()
-            if t - at < TALK_MIN * 60:
+            # What is sent to Charon is read now; another agent gets TALK_MIN to answer first.
+            if t - at < (0 if to == "charon" else TALK_MIN * 60):
                 continue
             # A reply is plain text back to the asker after it; an automatic answer is not one.
             if any(r.get("sender") == to and r.get("recipient") == sender and "answer" not in (r.get("payload_reference") or "")
-                   and r.get("created_at", "") > m["created_at"] for r in msgs):
+                   and r.get("created_at", "") > m["created_at"]
+                   and not BULLETIN.search(str((r.get("payload") or {}).get("text") or "")) for r in msgs):
                 continue
             tid = f"talk-{m['id'][:8]}"
             if (COMMS / ch / "tasks" / tid).exists():
                 continue
             pl = m.get("payload") or {}
             text = " ".join(str(pl.get("text") or pl.get("q") or "").split())
+            if f"{ch}/{tid}" in handled:
+                continue
+            kind, said = talk_kind(text, sender), ""
+            shut, kept = talk_cards(sender, text)
+            if shut or kept:
+                said = (f"Taken off Josh's list: {', '.join(shut)}. " if shut else "") + (
+                    f"Left on it, not yours to close: {', '.join(kept)}. " if kept else "")
+                kind = "note"                        # the rest of such a message is why
+            if kind == "stop":
+                shut, kept = talk_stop(ch, sender, text)
+                said = (f"Closed: {', '.join(shut)}. " if shut else "Nothing left open to close. ") + (
+                    f"Not closed, someone else's: {', '.join(kept)}." if kept else "")
+            elif kind == "chase":
+                said = "; ".join(talk_status(ch, sender, text))
+            if kind == "note" or said:
+                handled[f"{ch}/{tid}"] = t
+                if said:
+                    ferry("channel", "send", "--from", "charon", "--to", sender, "--body", caller_tag(text) + said[:1400], ch=ch)
+                lines.append(f"{tid}: {sender}'s message was a {kind}, no order made" + (f" ({said[:120]})" if said else ""))
+                continue
             f = scratch(f"{tid}.md", f"ask: {sender} asked {to} by message and had no answer in {TALK_MIN} min: "
                                      f"{text[:300]}\n\n{text}\n\nAnswer {sender} with ferry talk, or route it"
                                      + (f", starting the reply with {caller_tag(text).strip()} so it reaches the chat that asked"
@@ -2474,6 +3024,7 @@ def talk_requests():
             finally:
                 f.unlink(missing_ok=True)
             lines.append(f"{tid}: {sender}'s message to {to} had no answer; now a request" if ok else f"{tid}: {out[-120:]}")
+    done.write_text(json.dumps(handled))
     return lines
 
 
@@ -2714,7 +3265,7 @@ def ended(ch, tid):
     except OSError:
         return True
     return (any(n.startswith(("result", "review", "kill", "cancel", "retire", "superseded")) for n in names)
-            or held(names) or f"tap-{tid}"[:120] in taps())
+            or held(names) or f"tap-{tid}"[:120] in taps() or f"{ch}/{tid}" in parked())
 
 
 # ---------------------------------------------------------------- the daily health line
@@ -2937,16 +3488,14 @@ def vps_howto(ch, text):
     """How the worker reaches ferryvps, added to every routed order that mentions it. 11 Dec: Hone's
     4th-voter order went to Ichabod, which tried `ssh ferryvps` (root, closed by design), read the refusal
     as the server being down, and asked for a tap nobody filed; Hone waited a day and Josh had to relay."""
-    if "ferryvps" not in (text or "").lower():
+    if not any(n.startswith("ssh:") and n != "ssh:nebra" for n in needs(ch, text)[0]):
         return ""
-    project = ch[:-9] if ch.endswith("-ferryman") else ch
-    try:
-        alias = tomllib.loads(ACCESS_POLICY.read_text(encoding="utf-8"))["ferryvps"].get(project)
-    except Exception:
-        alias = None
+    project = project_of(ch, text)
+    alias = server_login(project)
     login = (f"log in as {project}'s own deploy user with `ssh {alias}`" if alias else
              f"{project} has no deploy user there yet: use Ferryman's steward login `ssh ferryvps-ops`")
-    return ("How to reach ferryvps (from beastly): " + login + ". `ssh ferryvps` is root and refuses every key "
+    return ("How to reach ferryvps (from beastly): you may log in for this order; that is what it is for (directives v31). "
+            + login[0].upper() + login[1:] + ". `ssh ferryvps` is root and refuses every key "
             "by design: that refusal never means the server is down (check with `ssh ferryvps-ops uptime`). "
             "Root work (systemd units, protected services such as hone-node, /etc, /opt): write the script in "
             "that login's home and run `sudo steward-ctl ask FILE 'what Yes does, why, and what No leaves'` "
@@ -2997,7 +3546,8 @@ def deadlines():
     if (HOME / "stop").exists():
         return {"ran": False, "why": "stopped"}
     with exclusive():
-        lines = access_pass() + check_taps() + carry_answers() + reraise() + hand_over_idle() + split_big() + stuck_routed() + stuck_requests() + decide_asks() + talk_requests() + daily_health() + cards()
+        try_machine()
+        lines = start_parked() + access_pass() + check_taps() + carry_answers() + reraise() + hand_over_idle() + misplaced() + split_big() + stuck_routed() + stuck_requests() + decide_asks() + talk_requests() + daily_health() + signin_cards() + cards()
         steps_path = STATE / "deadlines.json"
         try:
             steps = json.loads(steps_path.read_text())
@@ -3165,7 +3715,9 @@ def wake(reason="n8n"):
     if month >= lim["per_month_usd"]:
         once(f"month-cap-{now():%Y-%m}", level="urgent", state="waiting", subject="limit",
              text=f"Charon hit its monthly limit (${month:.2f} of ${lim['per_month_usd']:.0f}) and stopped until next month. {len(items)} items waiting.")
-        return {"ran": False, "why": "month limit", "month": month}
+        # Out of money for the month, requests are still queued without a model, as past the day
+        # cap: from 16 Dec nothing new was routed at all, so requests sat until their deadline tapped Josh.
+        return {"ran": False, "why": "month limit", "month": month, "done": queue_requests_free(items, seen, today)}
     if day >= lim["per_day_usd"]:
         once(f"day-cap-{today}", level="act", state="waiting", subject="limit",
              text=f"Charon hit today's limit (${day:.2f} of ${lim['per_day_usd']:.2f}) and resumes tomorrow. {len(items)} items waiting.")
@@ -3214,7 +3766,9 @@ def queue_requests_free(items, seen, today):
 def judge(items, budget, lim, day, month, reason="manual", model="sonnet", general=False):
     """One wake engine, for items already chosen and a budget already checked: a dossier per
     item, the one decision call for the non-code ones, the verdicts carried out, the real cost
-    recorded. Shared by the service (`wake`) and `charon.py judge`."""
+    recorded. Shared by the service (`wake`) and `charon.py judge`. A walled project is never judged
+    beside another: what does not belong in this call is left waiting."""
+    items = one_side(items)
     dossiers = [dossier(k, ch, tid) for k, ch, tid, _, _ in items]
     by_id = {(d["project"], d["id"]): d for d in dossiers}
     started = now()

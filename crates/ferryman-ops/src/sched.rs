@@ -374,6 +374,31 @@ impl Lane {
         stopped
     }
 
+    /// On a one-grant card, stop every tenant server that is up without a grant of its own
+    /// while the card is granted to someone else. A server left loaded between jobs (a local
+    /// model kept warm for the next order) still holds its memory, so the job that now has
+    /// the card would not fit beside it. It is started again with its next grant.
+    pub fn stop_tenants_in_the_way(&mut self) -> Vec<TenantAction> {
+        if self.limits.width != 1 || self.grants.is_empty() {
+            return Vec::new();
+        }
+        let granted: Vec<String> = self
+            .grants
+            .iter()
+            .filter_map(|g| g.tenant.clone())
+            .collect();
+        let mut stopped = Vec::new();
+        self.tenants.retain(|name, _| {
+            if granted.contains(name) {
+                true
+            } else {
+                stopped.push(TenantAction::Stop(name.clone()));
+                false
+            }
+        });
+        stopped
+    }
+
     /// Stop every tenant now, busy or not (the full stop).
     pub fn stop_all_tenants(&mut self) -> Vec<TenantAction> {
         std::mem::take(&mut self.tenants)
@@ -433,6 +458,28 @@ mod tests {
         lane.limits.cap = None;
         lane.schedule(1);
         assert_eq!(held(&lane), ["small", "big"]);
+    }
+
+    #[test]
+    fn a_warm_server_is_stopped_when_the_card_goes_to_someone_else() {
+        let mut lane = lane(1, 0);
+        lane.enqueue(Request {
+            tenant: Some("model".into()),
+            ..req("engine", 0, 0)
+        })
+        .unwrap();
+        assert_eq!(lane.schedule(0), [TenantAction::Start("model".into())]);
+        lane.release("engine", 1);
+        // Between jobs the server stays warm, and nothing is in its way.
+        assert!(lane.stop_tenants_in_the_way().is_empty());
+        assert_eq!(lane.tenants().collect::<Vec<_>>(), ["model"]);
+        lane.enqueue(req("render", 5, 2)).unwrap();
+        lane.schedule(2);
+        assert_eq!(
+            lane.stop_tenants_in_the_way(),
+            [TenantAction::Stop("model".into())]
+        );
+        assert_eq!(lane.tenants().count(), 0);
     }
 
     #[test]
