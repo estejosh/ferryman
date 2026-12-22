@@ -23,6 +23,9 @@ pub const DEFAULT_URL: &str = "https://relay.ferryman.im";
 /// The key list's file in the fleet folder, written at admit time ("make this phone a signer").
 pub const KEY_LIST_FILE: &str = "relay.json";
 
+/// The fleet's relay settings, beside the key list in the fleet folder.
+pub const CONFIG_FILE: &str = "relay-config.json";
+
 /// One open ask, as the phone shows it.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Ask {
@@ -91,6 +94,12 @@ pub struct Report {
 /// Everything a run needs, gathered by [`home`] from the ferry root, or by a test.
 pub struct Home {
     pub identity: AgentIdentity,
+    /// This fleet's owner id on the shared relay: the SHA-256 of the master's public key,
+    /// in hex (ADR 0039 amendment). Every mailbox path carries it.
+    pub owner: String,
+    /// Whether this fleet's master is the relay's release owner. Only the release owner
+    /// puts the app files on `/v1/app`; any other owner skips that step quietly.
+    pub release_owner: bool,
     pub encryption: EncryptionIdentity,
     pub list: KeyList,
     pub routes: Vec<ProjectRoute>,
@@ -98,6 +107,37 @@ pub struct Home {
     pub seen_file: PathBuf,
     /// The concierge's conversation file (`<fleet>/concierge/conversation.jsonl`).
     pub chat_file: Option<PathBuf>,
+}
+
+/// The fleet's relay settings (`<fleet>/relay-config.json`), all optional.
+#[derive(Debug, Default, Deserialize)]
+pub struct Config {
+    /// Where the relay is. Unset means [`DEFAULT_URL`].
+    pub url: Option<String>,
+    /// The owner id allowed to put the app files there. Unset means this fleet: a fleet
+    /// that points at someone else's relay sets it to that relay's release owner.
+    pub release_owner: Option<String>,
+}
+
+/// The fleet's relay settings, or the defaults when there is no file (or it is unreadable:
+/// a broken settings file must not stop a sync against the default relay).
+#[must_use]
+pub fn config(root: &ferryman_channel::ferry::Root) -> Config {
+    std::fs::read(root.fleet_dir().join(CONFIG_FILE))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+/// The relay address from the fleet settings, defaulting to [`DEFAULT_URL`]. `--url` on the
+/// command line still wins over this.
+#[must_use]
+pub fn configured_url(root: &ferryman_channel::ferry::Root) -> String {
+    config(root)
+        .url
+        .map(|url| url.trim().trim_end_matches('/').to_string())
+        .filter(|url| !url.is_empty())
+        .unwrap_or_else(|| DEFAULT_URL.to_string())
 }
 
 /// Gather this machine's [`Home`] from the ferry root.
@@ -164,8 +204,16 @@ pub fn home(root: &ferryman_channel::ferry::Root) -> Result<Home> {
                 .is_some_and(|m| m.master.eq_ignore_ascii_case(&master.master))
         })
         .collect();
+    let owner = ferryman_channel::relay::owner_id(&master_key);
+    let settings = config(root);
+    let release_owner = settings
+        .release_owner
+        .as_ref()
+        .is_none_or(|named| named.eq_ignore_ascii_case(&owner));
     Ok(Home {
         identity,
+        owner,
+        release_owner,
         encryption,
         list,
         routes,
@@ -328,7 +376,11 @@ pub async fn sync_once(home: &Home, base: &str) -> Result<Report> {
     // relay allows 60 requests a minute per key.
     if keys_due(base, &home.list) {
         let (status, _) = client
-            .send("PUT", "/v1/keys", serde_json::to_vec(&home.list)?)
+            .send(
+                "PUT",
+                &format!("/v1/o/{}/keys", home.owner),
+                serde_json::to_vec(&home.list)?,
+            )
             .await?;
         if !matches!(status, 204 | 409) {
             bail!("the relay refused the key list ({status})");
@@ -349,7 +401,7 @@ pub async fn sync_once(home: &Home, base: &str) -> Result<Report> {
         let (status, _) = client
             .send(
                 "PUT",
-                &format!("/v1/asks/{machine}"),
+                &format!("/v1/o/{}/asks/{machine}", home.owner),
                 serde_json::to_vec(&sealed)?,
             )
             .await?;
@@ -359,7 +411,13 @@ pub async fn sync_once(home: &Home, base: &str) -> Result<Report> {
     }
 
     // 3. Answers.
-    let (status, listing) = client.send("GET", "/v1/answers", Vec::new()).await?;
+    let (status, listing) = client
+        .send(
+            "GET",
+            &format!("/v1/o/{}/answers", home.owner),
+            Vec::new(),
+        )
+        .await?;
     if status != 200 {
         bail!("the relay refused the answer list ({status})");
     }
@@ -382,7 +440,11 @@ pub async fn sync_once(home: &Home, base: &str) -> Result<Report> {
     for item in fresh {
         // One blob that fails to arrive does not stop the rest; it is tried next run.
         let Ok((200, blob)) = client
-            .send("GET", &format!("/v1/answers/{}", item.name), Vec::new())
+            .send(
+                "GET",
+                &format!("/v1/o/{}/answers/{}", home.owner, item.name),
+                Vec::new(),
+            )
             .await
         else {
             continue;
@@ -951,6 +1013,10 @@ const APP_UPLOADS: &[(&str, &str)] = &[
 /// # Errors
 /// The relay refuses an upload, or cannot be reached.
 pub async fn push_app(home: &Home, base: &str, dir: &Path, mark: &Path) -> Result<bool> {
+    // The app files are one, not per owner: only the release owner puts them there.
+    if !home.release_owner {
+        return Ok(false);
+    }
     let Ok(version) = std::fs::read(dir.join("version.json")) else {
         return Ok(false);
     };
@@ -1146,6 +1212,8 @@ mod tests {
         tokio::spawn(async move { axum::serve(listener, router(state)).await.unwrap() });
 
         let home = Home {
+            owner: ferryman_channel::relay::owner_id(&master.public_key_hex()),
+            release_owner: true,
             identity: beastly,
             encryption: beastly_enc,
             list,
@@ -1423,6 +1491,8 @@ mod tests {
 
         let chat_file = dir.path().join(CHAT_FILE);
         let home = Home {
+            owner: ferryman_channel::relay::owner_id(&master.public_key_hex()),
+            release_owner: true,
             identity: beastly,
             encryption: beastly_enc,
             list: list.clone(),
@@ -1590,6 +1660,8 @@ mod tests {
         let base = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, router(state)).await.unwrap() });
         let home = Home {
+            owner: ferryman_channel::relay::owner_id(&master.public_key_hex()),
+            release_owner: true,
             identity: beastly,
             encryption: beastly_enc,
             list: list.clone(),
@@ -1628,6 +1700,8 @@ mod tests {
 
         // A machine that is not on the list cannot put an app there.
         let stranger = Home {
+            owner: ferryman_channel::relay::owner_id(&master.public_key_hex()),
+            release_owner: true,
             identity: AgentIdentity::from_seed("grouchly", [6; 32]),
             encryption: EncryptionIdentity::from_seed("grouchly", [7; 32]),
             list,

@@ -2666,6 +2666,9 @@ fn phone_signer(
     }
     Ok(json!({
         "key_list": list,
+        // The app saves both: it builds no address from anything else (ADR 0039 amendment).
+        "owner": ferryman_channel::relay::owner_id(&master_key),
+        "relay": crate::relay_sync::configured_url(root),
         "name": phone,
         "projects": projects,
         "problems": problems,

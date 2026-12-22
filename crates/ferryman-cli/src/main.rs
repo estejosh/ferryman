@@ -88,9 +88,9 @@ enum RelayCommand {
     /// A home machine's side: push the key list, seal the open asks to the phone, and file
     /// the phone's answers in their channels.
     Sync {
-        /// The relay's address.
-        #[arg(long, default_value = ferryman_server::relay_sync::DEFAULT_URL)]
-        url: String,
+        /// The relay's address. Unset: the fleet's relay-config.json, else the default relay.
+        #[arg(long)]
+        url: Option<String>,
         /// Keep going, one run every this many seconds; without it, run once.
         #[arg(long)]
         every: Option<u64>,
@@ -5654,6 +5654,9 @@ async fn run(cli: Cli) -> Result<()> {
             let run = async {
                 let root =
                     ferryman_channel::ferry::find_root().context("no ferry root here or above")?;
+                let url = url
+                    .clone()
+                    .unwrap_or_else(|| ferryman_server::relay_sync::configured_url(&root));
                 let home = ferryman_server::relay_sync::home(&root)?;
                 let report = ferryman_server::relay_sync::sync_once(&home, &url).await?;
                 let app = ferryman_server::relay_sync::push_app(
