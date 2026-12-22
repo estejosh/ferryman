@@ -1341,6 +1341,15 @@ for pr, want in (("high", True), ("normal", False)):  # one Charon reissued keep
     calls.clear(); charon.file_part(ST, f"b1{pr}", 1, "Build", "nothing yet")
     assert ("--priority" in calls[-1]) is want, (pr, calls)
     __import__("shutil").rmtree(ORD / f"b1{pr}")
+big("b1tag", None)  # the part keeps the whole's project tag: the fleet guard reads it off the first line
+calls.clear()
+_part_text = []
+_real_scratch = charon.scratch
+charon.scratch = lambda name, text: (_part_text.append(text), _real_scratch(name, text))[1]
+charon.file_part(ST, "b1tag", 1, "ask: [hone] tag v1.18.8-beta\nmore text", "nothing yet")
+charon.scratch = _real_scratch
+assert _part_text[0].startswith("[hone] Part 1 of a request"), _part_text[0].splitlines()[0]
+__import__("shutil").rmtree(ORD / "b1tag")
 assert charon.stuck_cause({"orders": [charon.facts(ST, "b2")]}, {})[0] == "held", "a hold is not handed to someone else"
 big("b1-p1", "", "Part 1\n" + charon.PART_MARK + "\nBuild the whole thing")
 (ORD / "b1-p1" / "result.w.001.json").write_text(json.dumps({"payload": {"output": "did a\nLEFT: do b"}}))

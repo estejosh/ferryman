@@ -1943,6 +1943,11 @@ RESTART_RELEASE = re.compile(r"orphaned|died|stale|startup|restart|every engine 
 TOO_BIG = "too big for one run"                              # how a worker's hold on such an order starts
 PART_MARK = "THE WHOLE REQUEST:"
 MAX_PARTS = 8
+# A part is a new order with a new first line, and the fleet guard reads the project off that line:
+# `[hone]` on the whole's first line is what lets a run filed in one channel touch another project's
+# checkout. Dropping it left a part unable to do the work it was split from ("Touching another
+# project's folder (hone). Confirm this is intended.", 22 Dec), so the part carries the tag over.
+WHOLE_TAG = re.compile(r"\[[A-Za-z0-9_.-]+\]")
 
 
 def pause_note(ch, tid, names=None):
@@ -1967,7 +1972,8 @@ def file_part(ch, root, n, whole, before):
     if (COMMS / ch / "tasks" / new).exists():
         return None
     o = order_json(ch, root)
-    task = (f"Part {n} of a request that is too big for one run: a run is stopped at about $2 of model use. Do NOT "
+    tags = "".join(f"{t} " for t in WHOLE_TAG.findall(whole.split("\n", 1)[0]))
+    task = (f"{tags}Part {n} of a request that is too big for one run: a run is stopped at about $2 of model use. Do NOT "
             f"try to do all of it.\n\n1. {before}\n2. Pick the smallest next piece that is useful on its own, do only "
             "that, run its tests in the foreground, commit and hand in. You are judged on that piece, not on the "
             "whole.\n3. End your result with one line: `LEFT: ` and what is still to do, or `LEFT: nothing`.\n\n"
