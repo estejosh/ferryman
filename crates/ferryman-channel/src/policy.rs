@@ -551,6 +551,11 @@ pub struct FileLimits {
     /// [`crate::compaction`]. 30 when unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archive_after_days: Option<u32>,
+    /// Days after which a finished order (accepted, done or killed) is folded
+    /// into a short per-project summary in listings, instead of a full row. The order
+    /// file itself is never touched. See [`crate::order_summary`]. 14 when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fold_orders_after_days: Option<u32>,
 }
 
 impl FileLimits {
@@ -585,6 +590,11 @@ impl FileLimits {
             && !(1..=3650).contains(&days)
         {
             bail!("messages must be archived after 1 to 3650 days");
+        }
+        if let Some(days) = self.fold_orders_after_days
+            && !(1..=3650).contains(&days)
+        {
+            bail!("finished orders must be folded after 1 to 3650 days");
         }
         Ok(())
     }
