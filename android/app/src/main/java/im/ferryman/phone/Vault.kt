@@ -87,13 +87,17 @@ object Vault {
         }
     }
 
-    /** Keep a pairing code (`ferry1:name:id:unlock:notify`) with an authenticated cipher. */
+    /** The relay this phone calls, and the owner whose routes it uses (see [Pairing]). */
+    fun relay(c: Context): String = Pairing.relayOf(prefs(c).getString("relay", ""))
+    fun owner(c: Context): String = prefs(c).getString("owner", "")!!
+
+    /** Keep a pairing code ([Pairing], v1 or v2) with an authenticated cipher. */
     fun store(c: Context, code: String, cipher: Cipher) {
-        val p = code.split(":")
-        require(p.size == 5 && p[0] == "ferry1") { "not a Ferry pairing code" }
-        val ct = cipher.doFinal(p[3].toByteArray())
+        val p = requireNotNull(Pairing.parse(code)) { "not a Ferry pairing code" }
+        val ct = cipher.doFinal(p.unlock.toByteArray())
         prefs(c).edit()
-            .putString("name", p[1]).putString("id", p[2]).putString("notify", p[4])
+            .putString("name", p.name).putString("id", p.id).putString("notify", p.notify)
+            .putString("relay", p.relay).putString("owner", p.owner)
             .putString("unlock_ct", Base64.encodeToString(ct, Base64.NO_WRAP))
             .putString("unlock_iv", Base64.encodeToString(cipher.iv, Base64.NO_WRAP))
             .putBoolean("pin_ok", true)
