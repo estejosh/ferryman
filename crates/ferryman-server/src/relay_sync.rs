@@ -376,11 +376,7 @@ pub async fn sync_once(home: &Home, base: &str) -> Result<Report> {
     // relay allows 60 requests a minute per key.
     if keys_due(base, &home.list) {
         let (status, _) = client
-            .send(
-                "PUT",
-                &format!("/v1/o/{}/keys", home.owner),
-                serde_json::to_vec(&home.list)?,
-            )
+            .send("PUT", "/v1/keys", serde_json::to_vec(&home.list)?)
             .await?;
         if !matches!(status, 204 | 409) {
             bail!("the relay refused the key list ({status})");
@@ -401,7 +397,7 @@ pub async fn sync_once(home: &Home, base: &str) -> Result<Report> {
         let (status, _) = client
             .send(
                 "PUT",
-                &format!("/v1/o/{}/asks/{machine}", home.owner),
+                &format!("/v1/asks/{machine}"),
                 serde_json::to_vec(&sealed)?,
             )
             .await?;
@@ -411,13 +407,7 @@ pub async fn sync_once(home: &Home, base: &str) -> Result<Report> {
     }
 
     // 3. Answers.
-    let (status, listing) = client
-        .send(
-            "GET",
-            &format!("/v1/o/{}/answers", home.owner),
-            Vec::new(),
-        )
-        .await?;
+    let (status, listing) = client.send("GET", "/v1/answers", Vec::new()).await?;
     if status != 200 {
         bail!("the relay refused the answer list ({status})");
     }
@@ -440,11 +430,7 @@ pub async fn sync_once(home: &Home, base: &str) -> Result<Report> {
     for item in fresh {
         // One blob that fails to arrive does not stop the rest; it is tried next run.
         let Ok((200, blob)) = client
-            .send(
-                "GET",
-                &format!("/v1/o/{}/answers/{}", home.owner, item.name),
-                Vec::new(),
-            )
+            .send("GET", &format!("/v1/answers/{}", item.name), Vec::new())
             .await
         else {
             continue;
@@ -1212,7 +1198,7 @@ mod tests {
         tokio::spawn(async move { axum::serve(listener, router(state)).await.unwrap() });
 
         let home = Home {
-            owner: ferryman_channel::relay::owner_id(&master.public_key_hex()),
+            owner: ferryman_channel::relay::owner_id(&josh.public_key_hex()),
             release_owner: true,
             identity: beastly,
             encryption: beastly_enc,
@@ -1491,7 +1477,7 @@ mod tests {
 
         let chat_file = dir.path().join(CHAT_FILE);
         let home = Home {
-            owner: ferryman_channel::relay::owner_id(&master.public_key_hex()),
+            owner: ferryman_channel::relay::owner_id(&josh.public_key_hex()),
             release_owner: true,
             identity: beastly,
             encryption: beastly_enc,
@@ -1660,7 +1646,7 @@ mod tests {
         let base = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, router(state)).await.unwrap() });
         let home = Home {
-            owner: ferryman_channel::relay::owner_id(&master.public_key_hex()),
+            owner: ferryman_channel::relay::owner_id(&josh.public_key_hex()),
             release_owner: true,
             identity: beastly,
             encryption: beastly_enc,
@@ -1700,7 +1686,7 @@ mod tests {
 
         // A machine that is not on the list cannot put an app there.
         let stranger = Home {
-            owner: ferryman_channel::relay::owner_id(&master.public_key_hex()),
+            owner: ferryman_channel::relay::owner_id(&josh.public_key_hex()),
             release_owner: true,
             identity: AgentIdentity::from_seed("grouchly", [6; 32]),
             encryption: EncryptionIdentity::from_seed("grouchly", [7; 32]),
