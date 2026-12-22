@@ -57,11 +57,7 @@ pub fn finished_at(task: &Task) -> Option<DateTime<Utc>> {
 /// in the second list, whatever `cutoff_days` is: only a terminal state has a
 /// `finished_at` for this to compare against.
 #[must_use]
-pub fn fold<'a>(
-    tasks: &'a [Task],
-    now: DateTime<Utc>,
-    cutoff_days: u32,
-) -> (Vec<&'a Task>, Vec<&'a Task>) {
+pub fn fold(tasks: &[Task], now: DateTime<Utc>, cutoff_days: u32) -> (Vec<&Task>, Vec<&Task>) {
     let cutoff = now - Duration::days(i64::from(cutoff_days));
     let mut kept = Vec::new();
     let mut folded = Vec::new();
