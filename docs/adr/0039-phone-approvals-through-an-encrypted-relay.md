@@ -1,5 +1,8 @@
 # ADR 0039: Phone approvals through an encrypted relay on the VPS
 
+For the plain-words version of how this applies to releases specifically — the one-time
+setup and what happens per release — see [PHONE_RELEASE_SIGNING.md](../PHONE_RELEASE_SIGNING.md).
+
 ## Status
 
 Proposed, 7 Dec 2026. Josh chose this (question 255, options 1 and 3): he will be away from
