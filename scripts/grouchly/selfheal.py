@@ -23,7 +23,6 @@ CHARON = "charon.service"
 CONCIERGE = "concierge.service"
 LOCAL_ID = "ichabod-grouchly-swarm"  # Crane; Charon signs as this too (AGENTS.md)
 MACHINE = "grouchly"
-CGROUP = f"/sys/fs/cgroup/user.slice/user-{os.getuid()}.slice/user@{os.getuid()}.service/app.slice/{WORKER}/cgroup.procs"
 
 LEAD_STALE_MIN = 15      # heartbeat older than this: restart the worker once
 LEAD_GRACE_MIN = 10      # still silent this long after the restart: hand the lead over
@@ -596,41 +595,6 @@ def deploy(st):
     log(f"deploy: systemd-run {'ok' if code == 0 else 'FAILED ' + out.strip()[:200]}")
 
 
-def worker_idle():
-    """Idle = the worker runs no engine. Daemons an engine left behind (a test server, an adb
-    server) are reparented away from the worker; they don't count, or a deploy waits for
-    ever (5-6 Dec: two deploys gave up after 4 h because of an adb server and test daemons)."""
-    try:
-        with open(CGROUP) as f:
-            procs = [int(l) for l in f if l.strip()]
-        main = int(subprocess.run(["systemctl", "--user", "show", "-p", "MainPID", "--value", WORKER],
-                                  capture_output=True, text=True, timeout=30).stdout.strip() or 0)
-    except (OSError, ValueError, subprocess.SubprocessError):
-        return True
-    for pid in procs:
-        p = top = pid
-        while p > 1 and p != main:
-            top = p
-            try:
-                with open(f"/proc/{p}/stat") as f:
-                    p = int(f.read().rsplit(")", 1)[1].split()[1])
-            except (OSError, ValueError, IndexError):
-                break
-        if p == main and pid != main and not gpu_serve(top):
-            return False
-    return True
-
-
-def gpu_serve(pid):
-    """`ferry gpu serve` waits for GPU jobs all day: it and what it runs don't make the worker
-    busy, or no deploy ever finishes (Josh, 22 Dec). A deploy's restart stops it and its job."""
-    try:
-        with open(f"/proc/{pid}/cmdline", "rb") as f:
-            return b"\0gpu\0serve\0" in f.read()
-    except OSError:
-        return False
-
-
 def install_charon(want):
     """Install Charon only after its checkout self-check succeeds."""
     code, out = run("python3", "scripts/charon_test.py", cwd=BUILD_DIR, timeout=300)
@@ -724,27 +688,24 @@ def deploy_run(st, want):
     shutil.copy2(f"{CARGO_TARGET}/release/ferry", new)
     # The phone app needs no idle worker: publish it as soon as the tests pass.
     publish_phone(want)
-    # Between jobs, never mid-order, and never by pausing (a pause is the operator's): wait
-    # until the worker runs no engine process, then swap the binary and restart it.
-    deadline = time.time() + 4 * 3600
-    while not (worker_idle() and (time.sleep(20) or worker_idle())) and time.time() < deadline:
-        time.sleep(30)
-    if not worker_idle():
-        return fail(st, want, "waiting 4 h for the worker to be idle between orders", "")
+    # Swap the binary at once, never waiting for an idle worker (22 Dec: with jobs side by side and
+    # `ferry gpu serve` always up, it never was, and three deploys gave up after 4 h). The worker sees
+    # the new build itself: it takes no new job, lets the running ones finish, then restarts on it.
     old = installed_sha() or "unknown"
     shutil.copy2(FERRY, f"{FERRY}.{old}.bak")
     shutil.copy2(new, f"{FERRY}.new")
     os.replace(f"{FERRY}.new", FERRY)
     os.remove(new)
-    code, out = run("systemctl", "--user", "restart", WORKER, timeout=300)
+    if not unit_active(WORKER):
+        run("systemctl", "--user", "start", WORKER, timeout=300)
     got = installed_sha()
     record = {"machine": MACHINE, "sha": got, "main": want, "installed_at": now().isoformat(), "previous": old,
-              "worker_restarted": code == 0}
+              "worker_restarted": False}  # it restarts itself once its jobs finish
     os.makedirs(os.path.dirname(DEPLOY_RECORD), exist_ok=True)
     with open(DEPLOY_RECORD, "w") as f:
         json.dump(record, f, indent=1)
     st.pop("deploy_failed_sha", None)
-    log(f"deploy: installed {got} (was {old}); worker restart {'ok' if code == 0 else out.strip()[:200]}")
+    log(f"deploy: installed {got} (was {old}); worker moves to it once its jobs finish")
     install_charon(want)
     install_concierge(want)
     notify(st, f"deploy {MACHINE}", got or "?", f"Ferryman {got} installed on grouchly (tests passed, was {old}).", level="info")
