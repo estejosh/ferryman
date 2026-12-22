@@ -295,6 +295,26 @@ c.chat_line("josh", "hi")
 c.needs_pass(T(16, 19, 0))
 assert c.last_josh() is not None
 
+# ---- only the app's cards count, once, in the brief (22 Dec: 36 noisy messages in 8 days)
+reset()
+hq, hc = COMMS / "hone-ferryman" / "questions", COMMS / "hone-ferryman" / "cards"
+hc.mkdir()
+def card(i, at, title="", closed=None, answered=False):
+    (hq / f"{i}.json").write_text(json.dumps({"id": i, "text": f"raw {i}", "options": ["Approve", "Decline"]}))
+    if title or closed:
+        (hc / f"{i}.json").write_text(json.dumps({"question_id": i, "plain": {"title": title}, "closed": closed, "at": c.iso(at)}))
+    if answered:
+        (hq / f"{i}.answer.json").write_text("{}")
+card("fresh", T(16, 20), "Hone: run the payout check?"); card("old", T(10, 9), "Hone: old one?")
+card("raw", T(16, 20)); card("shut", T(16, 20), "Hone: shut?", closed="done"); card("said", T(16, 20), "Hone: said?", answered=True)
+assert [q["id"] for q in c.pending_taps("hone-ferryman")] == ["fresh", "old"], "hidden, closed and answered cards do not count"
+c.needs_pass(T(16, 21)); assert c.schedule_pass(T(17, 10, 5)) is None and not models, "a card is never a check-in"
+MODEL.append("One new card."); assert c.schedule_pass(T(17, 7, 5)) == "One new card."
+assert "run the payout check?" in models[-1] and "in all: 2" in models[-1] and "old one" not in models[-1] and "raw" not in models[-1]
+n_models = len(models)
+assert c.schedule_pass(T(18, 7, 5)) is None and len(models) == n_models, "only old cards: no brief"
+for f in [*hc.iterdir(), *hq.iterdir()]: f.unlink()
+
 # ---- recipient rule
 reset()
 c.jwrite(STATE / "inbox.json", {"items": [{"from": "Ana Ruiz <ana@example.com>", "subject": "Hello evil@bad.com", "snippet": "mail zed@bad.com", "thread_id": "th1"}]})
