@@ -4922,7 +4922,18 @@ async fn attempt(
         // whatever the cloud engines are doing, and holds the card until the run ends. When
         // the card is booked, or the person is at the machine and the model is over the light
         // budget, the order goes straight to the next engine instead of waiting.
-        let asked = if crate::gpu::is_gpu_engine(&engine.name) {
+        let gpu_engine = crate::gpu::is_gpu_engine(&engine.name);
+        // A walled project (a law or other client's work) never goes to a GPU engine: its
+        // server is shared by every project on the machine and keeps its own logs and cache
+        // (Josh, q390, 22 Dec: law stays off the 3090).
+        if gpu_engine && ferryman_channel::wall::walled(route) {
+            report.info(&format!(
+                "{}: a walled project's work does not run on the shared local model; trying the next engine",
+                engine.name
+            ));
+            continue;
+        }
+        let asked = if gpu_engine {
             let name = engine.name.clone();
             tokio::task::spawn_blocking(move || crate::gpu::hold_for_engine(&name))
                 .await
