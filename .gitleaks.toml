@@ -20,4 +20,7 @@ regexes = [
 # Fixed all-7s test key and public seal vectors, scoped to this test only.
 paths = [
   '^android/app/src/test/java/im/ferryman/phone/SealTest\.kt$',
+  # Generated sealing vectors for the web chat test: all-7s X25519 test seed, so the
+  # sealed slot key is a fixed sample, not a credential.
+  '^web/chat/test/vectors\.json$',
 ]

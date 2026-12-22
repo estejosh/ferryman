@@ -5554,9 +5554,15 @@ mod tests {
     fn josh_s_urgent_orders_are_never_held_by_the_review_limit() {
         let mut order = task("r", "build", false, None).order;
         assert!(!review_exempt(&order, Some("josh")), "a normal order waits");
-        assert!(review_exempt(&order, Some("boss")), "the master's own order");
+        assert!(
+            review_exempt(&order, Some("boss")),
+            "the master's own order"
+        );
         order.priority = Some(crate::Priority::High);
-        assert!(review_exempt(&order, Some("josh")), "a High-priority request");
+        assert!(
+            review_exempt(&order, Some("josh")),
+            "a High-priority request"
+        );
     }
 
     #[test]
