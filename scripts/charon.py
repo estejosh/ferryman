@@ -2624,17 +2624,13 @@ def decide_asks():
 
 def decide_lead(ch, q, t, tried):
     """A silent lead's question (lead.rs): Charon presses the button it recommends, "make <agent> lead",
-    when that agent is alive here; the agent takes the lead on its next pass. Josh pressed exactly that
+    when that agent is alive here; it takes the lead on its next pass while the old lead is silent. Josh pressed exactly that
     on all 28 he answered from 15 to 21 Dec (46 were asked). Retried hourly while the answer is refused."""
     pick = next((o for o in q.get("options") or [] if o.lower().startswith("make ") and o.lower().endswith(" lead")), "")
-    agent, key, silent = pick[5:-5], f"{ch}/{q['id']}", q["id"][len("ask-new-lead-"):]
-    if card_state(COMMS / ch / "questions", q["id"]) == "closed":
-        return []
-    if live_agent(ch, silent, t):
-        ok, _ = put_card(ch, q["id"], close="Its lead is back, so nobody needs picking.")
-        if ok:
-            settled(ch, q["id"], "closed", f"{silent}, the silent lead, is back")
-        return [f"{q['id']}: lead is back; card closed" if ok else f"{q['id']}: lead is back; card not closed"]
+    agent, key = pick[5:-5], f"{ch}/{q['id']}"
+    # Answered even when the silent lead is back (or its card was closed): lead.rs reads the answer only
+    # while that lead is silent, so it stands for the next time; an unanswered question stops both a
+    # new ask and the takeover.
     last = tried.get(key)
     if not agent or not live_agent(ch, agent, t) or (last and (t - dt.datetime.fromisoformat(last)).total_seconds() < 3600):
         return []

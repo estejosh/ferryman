@@ -1666,7 +1666,7 @@ assert charon.josh_only("[prism] Merge and release to the public store")
 assert charon.josh_only("Send the client our account password")
 
 # Josh, 22 Dec: a silent lead's question is answered with the button it recommends, when that agent is
-# alive; when the silent lead is back, the card just closes. Each one is logged with its reason.
+# alive, even if the silent lead is back (the answer stands for next time). Each is logged with its reason.
 LC = "leadtest-ferryman"
 (charon.COMMS / LC / "questions").mkdir(parents=True, exist_ok=True)
 for silent, pick in (("old-swarm", "new-swarm"), ("back-swarm", "new-swarm")):
@@ -1678,7 +1678,7 @@ for agent, hours in (("new-swarm", 0), ("back-swarm", 0), ("old-swarm", 5)):
 decided.clear(); calls.clear()
 out = charon.decide_asks()
 assert "ask-new-lead-old-swarm: make new-swarm lead, for Josh" in out, out
-assert "ask-new-lead-back-swarm: lead is back; card closed" in out, out
+assert "ask-new-lead-back-swarm: make new-swarm lead, for Josh" in out, out
 log_ = [json.loads(line) for line in charon.SETTLED.read_text().splitlines()]
 assert any(r["id"] == "ask-new-lead-old-swarm" and r["how"] == "make new-swarm lead" and r["why"] for r in log_), log_
 
