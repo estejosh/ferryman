@@ -1555,7 +1555,11 @@ pub fn availability(spec: &EngineSpec, state: &EngineState, now: DateTime<Utc>) 
     if let Some(why) = &state.down {
         return Availability::Down(why.clone());
     }
-    if stopped(state) {
+    // A GPU engine's server only runs while it holds the card, so a tiny test between runs
+    // can never reach it and a stop would last for ever (20 Dec: local-3090 stuck "down"
+    // all night with the card free). The cool-off above still spaces its retries; its next
+    // real run is its test.
+    if stopped(state) && !crate::gpu::is_gpu_engine(&spec.name) {
         return Availability::Down(format!(
             "stopped after {} failed runs in a row, until it answers a tiny test: {}",
             state.fail_streak,
