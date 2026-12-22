@@ -5553,8 +5553,13 @@ async fn tasks(
     // Orders are numbered when listed, so a number is there the first time anyone looks.
     let _ = ferryman_channel::register::number_orders(&route);
     let numbers = ferryman_channel::register::read(&route).unwrap_or_default();
-    let items = tasks
-        .iter()
+    // A project running a long time piles up finished orders; one older than the
+    // project's cutoff collapses to a title/outcome/reference row below instead of
+    // carrying the full detail every open or recent order does.
+    let fold_cutoff = ferryman_channel::order_summary::cutoff_days(&route);
+    let (kept, folded) = ferryman_channel::order_summary::fold(&tasks, now, fold_cutoff);
+    let mut items: Vec<Value> = kept
+        .into_iter()
         .map(|task| {
             json!({
                 "id": task.order.id,
@@ -5590,6 +5595,16 @@ async fn tasks(
             })
         })
         .collect();
+    items.extend(folded.into_iter().map(|task| {
+        json!({
+            "id": task.order.id,
+            "number": ferryman_channel::register::order_token(&numbers, &task.order.id),
+            "title": ferryman_channel::register::order_title(&task.order),
+            "folded": true,
+            "outcome": ferryman_channel::order_summary::outcome(task),
+            "reference": ferryman_channel::order_summary::reference(task),
+        })
+    }));
     Ok(Json(items))
 }
 

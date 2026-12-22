@@ -70,6 +70,31 @@ pub fn fold(tasks: &[Task], now: DateTime<Utc>, cutoff_days: u32) -> (Vec<&Task>
     (kept, folded)
 }
 
+/// The short label for a folded order's outcome. Only ever called on a task that
+/// `fold()` put in its second list, so a terminal state is expected; anything else
+/// says so rather than guessing.
+#[must_use]
+pub fn outcome(task: &Task) -> &'static str {
+    match task.state() {
+        TaskState::Accepted => "accepted",
+        TaskState::Done => "done",
+        TaskState::Killed { .. } => "killed",
+        _ => "unresolved",
+    }
+}
+
+/// The commit sha or hand-in id behind a folded order's outcome, from the result at its
+/// latest revision - `None` for a killed order, which never has one.
+#[must_use]
+pub fn reference(task: &Task) -> Option<String> {
+    let revision = task.latest_revision();
+    task.results
+        .iter()
+        .filter(|r| Some(r.revision) == revision)
+        .find_map(|r| r.payload.get("ref").and_then(serde_json::Value::as_str))
+        .map(str::to_string)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -194,5 +219,28 @@ mod tests {
         let now = Utc::now();
         let task = accepted("o-1", now);
         assert_eq!(finished_at(&task), Some(now));
+    }
+
+    #[test]
+    fn outcome_and_reference_describe_an_accepted_order() {
+        let task = accepted("o-1", Utc::now());
+        assert_eq!(outcome(&task), "accepted");
+        assert_eq!(reference(&task), Some("deadbeef".into()));
+    }
+
+    #[test]
+    fn a_killed_order_has_no_reference() {
+        let mut task = bare(order("o-killed"));
+        task.kills.push(crate::interrupt::Interrupt {
+            order_id: "o-killed".into(),
+            action: crate::interrupt::InterruptAction::Kill,
+            note: "superseded".into(),
+            issued_by: "charon".into(),
+            created_at: Utc::now(),
+            signed_by: None,
+            signature: None,
+        });
+        assert_eq!(outcome(&task), "killed");
+        assert_eq!(reference(&task), None);
     }
 }
