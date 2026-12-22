@@ -21,6 +21,7 @@ charon.PARKED, charon.DENIED = charon.STATE / "parked.json", charon.STATE / "den
 charon.STATE.mkdir(parents=True, exist_ok=True)
 charon.try_machine = lambda: None
 charon.DECISIONS = charon.STATE / "decisions.jsonl"
+charon.SETTLED = charon.STATE / "settled.jsonl"
 CH = "ferryman-ferryman"
 TASKS = charon.COMMS / CH / "tasks"
 calls = []
@@ -1663,5 +1664,22 @@ assert not charon.josh_only("[prism] Review and merge branch work/m4-part2 (clie
                             "role prism_owner (password devonly); stale locks are safe to delete.")
 assert charon.josh_only("[prism] Merge and release to the public store")
 assert charon.josh_only("Send the client our account password")
+
+# Josh, 22 Dec: a silent lead's question is answered with the button it recommends, when that agent is
+# alive; when the silent lead is back, the card just closes. Each one is logged with its reason.
+LC = "leadtest-ferryman"
+(charon.COMMS / LC / "questions").mkdir(parents=True, exist_ok=True)
+for silent, pick in (("old-swarm", "new-swarm"), ("back-swarm", "new-swarm")):
+    (charon.COMMS / LC / "questions" / f"ask-new-lead-{silent}.json").write_text(json.dumps(
+        {"id": f"ask-new-lead-{silent}", "kind": "ask", "asked_at": old_t, "text": f"lead '{silent}' is silent",
+         "options": [f"make {pick} lead", "not now"]}))
+for agent, hours in (("new-swarm", 0), ("back-swarm", 0), ("old-swarm", 5)):
+    pres(LC, agent, hours)
+decided.clear(); calls.clear()
+out = charon.decide_asks()
+assert "ask-new-lead-old-swarm: make new-swarm lead, for Josh" in out, out
+assert "ask-new-lead-back-swarm: lead is back; card closed" in out, out
+log_ = [json.loads(line) for line in charon.SETTLED.read_text().splitlines()]
+assert any(r["id"] == "ask-new-lead-old-swarm" and r["how"] == "make new-swarm lead" and r["why"] for r in log_), log_
 
 print("charon_test: ok")

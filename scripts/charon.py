@@ -59,6 +59,7 @@ STATE = Path.home() / ".local" / "state" / "charon"
 LEDGER = STATE / "ledger.jsonl"
 NOTES = STATE / "notes.json"                   # which one-time notices went out
 DECISIONS = STATE / "decisions.jsonl"          # every tap Josh answered, and why when he said
+SETTLED = STATE / "settled.jsonl"              # every question Charon settled instead of Josh, and why (22 Dec)
 PORT = int(os.environ.get("CHARON_PORT", "9471"))
 SPEND_LOG = STATE / "spent-at.json"             # when each wake's spend was recorded: the retry limit
 BIN = Path.home() / ".local" / "bin"
@@ -850,11 +851,14 @@ def code_path(ch, tid, left=None):
     areas = sorted({name for f in files if SENSITIVE_PATH.search(f)
                     for name in [next((n for rx, n in AREAS if rx.search(f)), "a sensitive part of the system")]})
     decide = ", ".join(areas) or None
-    if any(w in order_text(ch, tid).lower() for w in TIER_WORDS):
-        decide = ", ".join(filter(None, [decide, "work only you approve (money, hardware, DNS, deleting data and the like)"]))
+    if tier(order_text(ch, tid)):
+        decide = ", ".join(filter(None, [decide, TIER_AREA]))
     if not gated:
         patch = "(This project has no checks configured; review the diff alone.)\n" + patch
     return "model", patch, decide
+
+
+TIER_AREA = "work only you approve (money, hardware, DNS, deleting data and the like)"
 
 
 def josh_decides(ch, tid, area, review):
@@ -1579,7 +1583,7 @@ def route(ch, tid, to, task, note, approved=False):
                               "Check what is live before you deploy, so nothing older replaces it. Money, deleting data and "
                               "release signing still need Josh's own yes.",
                      "handed back: the project does its own server work")
-    if any(w in (task or "").lower() for w in TIER_WORDS) and not approved:
+    if tier(task) and not approved:
         return tap(ch, tid, home(task), task, f"only you can decide this. {note}", "")
     if hops(tid) >= 2:
         return tap(ch, tid, home(task), task, f"Crane and Ichabod both sent it back. {note}", "")
@@ -1657,7 +1661,7 @@ def route(ch, tid, to, task, note, approved=False):
 
 def routine(text):
     low = (text or "").lower()
-    return any(w in low for w in ROUTINE_WORDS) and not any(w in low for w in TIER_WORDS)
+    return any(w in low for w in ROUTINE_WORDS) and not tier(text)
 
 
 def home(text):
@@ -1689,7 +1693,7 @@ def ask_josh(ch, tid, note):
     text = order_text(ch, tid)
     # Josh, 11 Dec: a card read "Charon could not decide ...: it IS routine for Ichabod". If Charon
     # itself calls it routine, it routes it; Josh never sees it.
-    if re.search(r"\broutine\b", note, re.I) and not any(w in f"{note} {text}".lower() for w in TIER_WORDS):
+    if re.search(r"\broutine\b", note, re.I) and not tier(f"{note}\n{text}"):
         return route(ch, tid, home(f"{text} {note}"), text or note, f"Routine, so routed without asking Josh. {note}")
     qid = f"left-{tid}"[:120]
     who = home(f"{text} {note}")
@@ -2401,6 +2405,8 @@ def stuck_requests(since=None, act_on=True):
 ASK_MIN = 10                                                  # an agent's ask waits this long for Josh, then the lead decides it
 # Words that keep an ask with Josh (tier 2 and 3, SYSTEMDIRECTIVES v26), on top of TIER_WORDS.
 JOSH_WORDS = TIER_WORDS + ("release", "public", "publish", "post to", "password", "account", "paid", "purchase",
+                           "payment", "sign up", "signup", "subscribe", "subscription", "api key", "rotate",
+                           "rewrite history", "systemdirectives",
                            "pay ", "price", "client", "contract", "root", "ssh", "rules.md", "wipe", "erase",
                            # Josh, 13 Dec: hardware stays his too. Merging does not: agents merge, checks
                            # first and never forced (Josh, 12 Dec: "You have to do it. I have no clue how").
@@ -2414,13 +2420,142 @@ JOSH_WORDS = TIER_WORDS + ("release", "public", "publish", "post to", "password"
 MERGE_REQUEST = re.compile(r"^\s*(\[[\w.-]+\]\s*)?(review (and|&) )?merge\b", re.I)
 
 
+# Josh, 22 Dec ("Yes, let Charon decide"): routine questions (merges, retries, a stuck job, picking a
+# lead) are settled here, never put to him; money, accounts and clients still are. What keeps one with
+# him is what its order ASKS for. Until 22 Dec any of these words anywhere did, so the rules orders
+# carry ("Hardware, spending, signing, public releases and root stay with Josh", "no deletes") and words
+# inside others ("superpowers", "unpaid") put routine work on his phone: of the 304 questions put to him
+# from 15 to 22 Dec, 73 are now settled here (charon_replay_test.py replays them).
+NEGATES = re.compile(r"\b(never|not|no|nor|don'?t|without|refus\w*|instead of)\b", re.I)    # before the word
+RESERVES = re.compile(r"\b(stays? with (josh|you)|stays? (his|yours)|only (josh|you|he)|for josh to|josh'?s own|"
+                      r"needs? josh|describe (it|them) instead)\b", re.I)                       # anywhere in it
+READ_ONLY = re.compile(r"\bread[- ]only\b|\b(report|check|capacity check) only\b|\bno writes\b", re.I)
+HOW_ONE_READS = ("ssh", "root", "password", "account", "hardware", "nebra", "dns", "firewall", "tailscale",  # read-only
+                 "money", "spend", "pay", "paid", "payment", "price")                         # (it spends nothing)
+
+
+def his(text, words):
+    """The first of `words` the text asks for, or "". A word counts whole (with -s, -ed, -ing), and not in
+    a sentence that reserves the step for Josh, or in a clause that forbids it before naming it ("Do not
+    delete any test"; but "who is not the author: the account owner decides" asks for the account owner).
+    In an order that opens by saying it is read-only, the ways one reads (over ssh, as root, a DNS record)
+    and what one reads about (pay, prices) do not count; anything else it asks for still does."""
+    words = [w.strip() for w in words]
+    if READ_ONLY.search((text or "").strip()[:400]):
+        words = [w for w in words if w not in HOW_ONE_READS]
+    for sentence in SENTENCE.split(text or ""):
+        if RESERVES.search(sentence):
+            continue
+        for w in words:
+            stem = re.escape(w[:-1] if w.endswith("e") else w)
+            m = re.search(rf"(?<![\w-]){stem}(?:e|es|ed|ing|s|d)?(?!\w)", sentence, re.I)
+            if m and not NEGATES.search(re.split(r":|\s[-\u2014]\s", sentence[:m.start()])[-1]):   # its own clause
+                return w
+    return ""
+
+
+def tier(text):
+    """The tier 2 or 3 word an order asks for (TIER_WORDS), or ""."""
+    return his(text, TIER_WORDS)
+
+
 def josh_only(text):
-    """Whether an ask is tier 2 or 3 and stays on Josh's list. ponytail: keyword match, errs toward Josh."""
+    """Whether an ask is tier 2 or 3 and stays on Josh's list. ponytail: words, by what is asked for."""
     low = (text or "").lower()
     if MERGE_REQUEST.match(low):
-        title = low.strip().splitlines()[0]
-        return any(w in title for w in TIER_WORDS + ("release", "publish"))
-    return any(w in low for w in JOSH_WORDS)
+        return bool(his(low.strip().splitlines()[0], TIER_WORDS + ("release", "publish")))
+    return bool(his(text, JOSH_WORDS))
+
+
+def settled(ch, ident, how, why):
+    """One line in SETTLED for every question Charon settles instead of putting it to Josh (Josh, 22 Dec:
+    so he can look back at what was decided in his name and why)."""
+    try:
+        with SETTLED.open("a", encoding="utf-8") as f:
+            f.write(json.dumps({"at": now().isoformat(), "project": short_ch(ch), "id": ident, "how": how,
+                                "why": why}, ensure_ascii=False) + "\n")
+    except OSError as e:
+        log(f"settled: not logged ({e}): {ident} {how}")
+
+
+# A tap filed only because a word matched (deadlines step 3, route), not because agents sent it back.
+WORD_TAP = re.compile(r"Why you are asked: (no decision within \d+ minutes, and only you can decide it|"
+                      r"only you can decide this)\b")
+
+
+def who_decides(q, order=""):
+    """("charon", why) for a question Charon settles itself, ("josh", why) for one that stays his, and
+    ("closed", why) for one its card closes by kind (a retry). `order`: the order behind it."""
+    qid, text = q["id"], q.get("text") or ""
+    opts = [o.lower() for o in q.get("options") or []]
+    if closes_itself(q):
+        return "closed", closes_itself(q)
+    if q.get("kind") != "ask":
+        return "josh", f"a {q.get('kind')} question keeps its own flow"
+    if qid.startswith("ask-new-lead-"):
+        pick = next((o for o in opts if o.startswith("make ") and o.endswith(" lead")), "")
+        return ("charon", f"picking a lead: {pick[5:-5]}, alive, takes over") if pick else ("josh", "nobody to make lead")
+    if qid.startswith("tap-"):
+        if not WORD_TAP.search(text):
+            return "josh", "agents sent it back, or it was put to Josh for a reason of its own"
+        w = his(order or text, JOSH_WORDS)
+        return ("josh", f"it asks for {w}") if w else ("charon", "nothing in it is Josh's: it goes to the agent that does it")
+    if qid.startswith("left-"):
+        if f"It changes {TIER_AREA}, which only you approve" not in text:
+            return "josh", "Charon could not decide it, or it changes secrets, keys or sign-ins"
+        w = tier(order)
+        return ("josh", f"it asks for {w}") if w else \
+            ("charon", "checked, no fault, and nothing in it is Josh's: accepted (a merge still runs the checks)")
+    if qid.startswith("hw-") or "approve" not in opts or q.get("asked_by") == "charon":
+        return "josh", "hardware, or not a yes-or-no ask"
+    w = his(text, JOSH_WORDS) if not MERGE_REQUEST.match(text.lower()) else \
+        his(text.strip().splitlines()[0], TIER_WORDS + ("release", "publish"))
+    return ("josh", f"it asks for {w}") if w else ("charon", "a routine ask: approved, as the asker recommends")
+
+
+def resettle():
+    """Open cards put to Josh only because a word matched, before 22 Dec: settled now when who_decides
+    finds nothing of his in them. A tap's request goes to the agent that does it; a checked, fault-free
+    hand-in is accepted (accepting never merges)."""
+    lines = []
+    for ch in sorted(os.listdir(COMMS)) if COMMS.is_dir() else []:
+        qd = COMMS / ch / "questions"
+        if not qd.is_dir():
+            continue
+        for name in sorted(os.listdir(qd)):
+            if not name.startswith(("tap-", "left-")) or not name.endswith(".json") or name.endswith(".answer.json") \
+                    or "sync-conflict" in name or (qd / (name[:-5] + ".answer.json")).exists() \
+                    or card_state(qd, name[:-5]) == "closed":
+                continue
+            try:
+                q = json.loads((qd / name).read_text(encoding="utf-8-sig"))
+            except (OSError, ValueError):
+                continue
+            tid = q.get("order_id") or ""
+            if not tid or not (COMMS / ch / "tasks" / tid).is_dir() or hops(tid) >= 2 or not open_item(ch, tid):
+                continue
+            who, why = who_decides(q, order_text(ch, tid))
+            if who != "charon":
+                continue
+            if q["id"].startswith("tap-"):
+                text, r = order_text(ch, tid), taps().get(q["id"]) or {}
+                forget_card(ch, q)                     # first: a request on a tap counts as ended
+                route(ch, tid, r.get("to") or home(text), r.get("task") or text,
+                      "Routine work, so Ferryman decided it without Josh (Josh, 22 Dec).")
+                ok, out = put_card(ch, q["id"], close="Routine work, so Ferryman decided it for you.")
+                bad = "" if ok else out[-160:]
+            else:
+                ok, out = ferry("channel", "review", tid, "--accept", "--notes", "Charon accepted it for Josh: checked, "
+                                "no fault found, and nothing in it is his to decide (Josh, 22 Dec).", ch=ch)
+                bad = "" if ok else out[-160:]
+                if ok:
+                    tell_requester(ch, tid)
+                    put_card(ch, q["id"], close="Checked and fault-free, so Ferryman accepted it for you.")
+                    forget_card(ch, q)
+            if not bad:
+                settled(ch, q["id"], "routed" if q["id"].startswith("tap-") else "accepted", why)
+            lines.append(f"{q['id']}: " + (f"settled for Josh ({why})" if not bad else f"not settled ({bad})"))
+    return lines
 
 
 def decide_asks():
@@ -2451,6 +2586,9 @@ def decide_asks():
             except Exception:
                 continue
             opts = [o.lower() for o in q.get("options") or []]
+            if q["id"].startswith("ask-new-lead-") and q.get("kind") == "ask" and age >= ASK_MIN:
+                lines += decide_lead(ch, q, t, tried)
+                continue
             if q.get("kind") != "ask" or "approve" not in opts or age < ASK_MIN or josh_only(q.get("text")):
                 continue
             if q.get("asked_by") == "charon":
@@ -2466,6 +2604,7 @@ def decide_asks():
             if ok:
                 tried.pop(key, None)
                 decided.append(f"{proj}: {title}")
+                settled(ch, q["id"], "approved", "a routine ask: approved, as the asker recommends")
                 lines.append(f"{q['id']}: decided for Josh (approve, routine)")
             else:
                 blocked.setdefault(proj, []).append(title)
@@ -2481,6 +2620,31 @@ def decide_asks():
                   "routine asks for you, in every project\" (Needs your approval, or the phone) and Ferryman decides "
                   "these itself in every project from then on.")
     return lines
+
+
+def decide_lead(ch, q, t, tried):
+    """A silent lead's question (lead.rs): Charon presses the button it recommends, "make <agent> lead",
+    when that agent is alive here; the agent takes the lead on its next pass. Josh pressed exactly that
+    on all 28 he answered from 15 to 21 Dec (46 were asked). Retried hourly while the answer is refused."""
+    pick = next((o for o in q.get("options") or [] if o.lower().startswith("make ") and o.lower().endswith(" lead")), "")
+    agent, key, silent = pick[5:-5], f"{ch}/{q['id']}", q["id"][len("ask-new-lead-"):]
+    if card_state(COMMS / ch / "questions", q["id"]) == "closed":
+        return []
+    if live_agent(ch, silent, t):
+        ok, _ = put_card(ch, q["id"], close="Its lead is back, so nobody needs picking.")
+        if ok:
+            settled(ch, q["id"], "closed", f"{silent}, the silent lead, is back")
+        return [f"{q['id']}: lead is back; card closed" if ok else f"{q['id']}: lead is back; card not closed"]
+    last = tried.get(key)
+    if not agent or not live_agent(ch, agent, t) or (last and (t - dt.datetime.fromisoformat(last)).total_seconds() < 3600):
+        return []
+    tried[key] = t.isoformat()
+    ok, out = ferry("channel", "head", "decide", "--id", q["id"], "--answer", pick, "--agent", "charon", ch=ch)
+    if not ok:
+        return [f"{q['id']}: lead not picked ({out[-120:]})"]
+    tried.pop(key, None)
+    settled(ch, q["id"], pick, f"picking a lead: {agent} is alive and was the recommendation")
+    return [f"{q['id']}: {pick}, for Josh"]
 
 
 # ---------------------------------------------------------------- what Josh sees of a card
@@ -2587,15 +2751,23 @@ def card_title(ch, qid):
     return "" if c.get("closed") else (c.get("plain") or {}).get("title") or ""
 
 
-def card_over(ch, q, first):
-    """Why a question no longer needs Josh, or "". `first`: the same request's oldest open card."""
-    tid, kind, qid = q.get("order_id") or "", q.get("kind"), q["id"]
+def closes_itself(q):
+    """Why a card is over by its kind alone, Ferryman retrying by itself, or ""."""
+    kind, qid = q.get("kind"), q["id"]
     if kind == "engine-policy" and SIGNED_OUT.search(q.get("text") or ""):
         return "An AI service was signed out. One card asks you to sign in."
     if kind == "engine-policy" and qid.startswith(("engine-down-", "engine-hold-", "order-stuck-")):
         return "An AI service was busy or out of its allowance. Ferryman tries again by itself."
     if kind == "adversary" and qid.startswith("adversary-block-"):
         return "A safety check stopped a bad attempt. Ferryman has the work done again by itself."
+    return ""
+
+
+def card_over(ch, q, first):
+    """Why a question no longer needs Josh, or "". `first`: the same request's oldest open card."""
+    tid, kind, qid = q.get("order_id") or "", q.get("kind"), q["id"]
+    if closes_itself(q):
+        return closes_itself(q)
     if kind in ("ask", "engine-policy", "adversary") and tid and (COMMS / ch / "tasks" / tid).is_dir() \
             and not open_item(ch, tid):
         return "The request behind it is finished or withdrawn."
@@ -2778,6 +2950,7 @@ def cards():
                 bad = settle_card(ch, asked[key])
                 lines.append(f"{qid}: " + (f"not decided ({bad})" if bad else "decided for Josh (routine)"))
                 if not bad:
+                    settled(ch, qid, "decided", "routine: its card reads as nothing an owner must decide himself")
                     decided.append(str(by[key].get("title") or qid))
                     todo.remove(t)
         for t in todo:
@@ -3547,7 +3720,7 @@ def deadlines():
         return {"ran": False, "why": "stopped"}
     with exclusive():
         try_machine()
-        lines = start_parked() + access_pass() + check_taps() + carry_answers() + reraise() + hand_over_idle() + misplaced() + split_big() + stuck_routed() + stuck_requests() + decide_asks() + talk_requests() + daily_health() + signin_cards() + cards()
+        lines = start_parked() + access_pass() + check_taps() + resettle() + carry_answers() + reraise() + hand_over_idle() + misplaced() + split_big() + stuck_routed() + stuck_requests() + decide_asks() + talk_requests() + daily_health() + signin_cards() + cards()
         steps_path = STATE / "deadlines.json"
         try:
             steps = json.loads(steps_path.read_text())
@@ -3576,6 +3749,7 @@ def deadlines():
                 lines.append(tap(ch, tid, to, text, f"no decision within {3 * DEADLINE_MIN} minutes, "
                                  "and only you can decide it", ""))
                 continue
+            settled(ch, tid, f"routed to {to}", "no decision in time, and nothing in it is Josh's")
             lines.append(route(ch, tid, to, text,
                                f"no decision within {3 * DEADLINE_MIN} minutes, so it goes to {to} without a model; "
                                f"{to} does it or refuses it with the reason. If it is tier 2 or 3 (hardware, root on devices, "
@@ -3751,7 +3925,7 @@ def queue_requests_free(items, seen, today):
             continue
         text = order_text(ch, tid)
         note = "Queued by Ferryman without a review: today's judging budget is spent."
-        if any(w in text.lower() for w in TIER_WORDS):
+        if tier(text):
             done.append(tap(ch, tid, home(text), text, note, ""))
         else:
             done.append(route(ch, tid, home(text), text, note))
