@@ -1,51 +1,53 @@
 # Approving a release from your phone
 
-This is the plain-words version of ADR 0039 for one question: how a release gets your
-yes, and what you need to do, once, to make that work.
+This explains what works today for release approval and phone updates, and what still
+needs building. It is based on the dashboard and Android app code, not a promise that
+the entire proposed release flow is complete.
 
-## Who signs what (resolved)
+## Who signs what
 
-Your master key — the one on beastly — never touches a release. It is used exactly once,
-when you turn your phone into a signer (below); from then on, **your phone has its own
-key**, and that key signs each release you approve. Beastly's custodian (the "This PC
-signs" switch, ADR 0039's card-285 amendment) is a separate, narrower thing: it only
-signs two kinds of card — setting up a brand-new project, and adding a new home machine
-to the relay. It never signs a release, with or without the switch on. So "the key stays
-on beastly" is true for your master key, but the thing that actually signs a release
-approval is the phone's own key, not beastly re-signing with yours.
+Today the release card comes from the home dashboard's approvals list. When you tap
+Approve on your phone and confirm with your fingerprint, the dashboard on beastly signs
+the approval with your signed-in operator key. Your key stays on beastly. The approval
+names the version and exact commit; it does not approve a later commit. This is separate
+from the "This PC signs" custodian, which handles project setup and relay-home cards.
 
-If anything elsewhere says beastly signs releases with your key, that's out of date:
-this page is the current answer.
+The release verifier can accept a release approval signed by a delegated phone key, and
+there is a test of that verification. The phone-key release signing and home-off release
+card/answer path are **not built**. Do not rely on the relay to show or queue a release
+approval while the home machines are off.
 
 ## One-time setup
 
-1. Make sure beastly is on and reachable (same Tailscale network as your phone).
-2. Open the Ferryman app → **Make this phone a signer**.
-3. Approve the fingerprint prompt once.
+1. Make sure beastly is on and reachable from your phone, and sign in to Ferryman.
+2. In the app, choose **Make this phone a signer** and confirm with your fingerprint.
 
-That's it. This does three things at once, for every project where you're the master:
-adds your phone's key to the roster as `phone-josh`, and grants it the `release` scope
-(along with `improve`, `review` and `orders`) for 30 days. The app renews this by itself
-the next time beastly is reachable — you don't need to repeat step 2 unless the phone is
-lost or replaced.
+The computer adds the phone's key to projects you master and grants scopes including
+`release` for 30 days. This enables supported phone-signed cards; it does not make the
+phone sign release cards today. When the phone's permission needs renewal, the app asks
+you to renew it with one fingerprint while the computer is reachable; it is not automatic.
+If the phone is lost or replaced, its signer setup must be addressed again.
 
 ## What happens per release
 
-1. Someone prepares a release at an exact commit.
-2. Your phone gets a prompt naming the project, the version, and the exact commit.
-3. You approve (or deny) with a fingerprint, same as any other phone card.
-4. Your phone signs that one commit with its own key. The signature only ever covers
-   that exact commit — approving one release never approves a later one, even if it
-   looks similar.
-5. Once a home machine (beastly or grouchly) is next reachable, the signed approval
-   reaches the project's channel and the release proceeds.
+1. Someone prepares a release at an exact commit. The approval card appears when its
+   tests passed, the request is current, and it has not already been decided.
+2. With beastly on and reachable, open the approvals list on your phone and review the
+   release, version, commit and test information.
+3. Tap **Approve** or **Deny** and confirm the answer with your fingerprint. The
+   dashboard signs and records the answer using your signed-in key on beastly.
+4. An approval applies to that exact commit. The release can proceed only after the
+   approval and the other release checks succeed.
 
-If both home machines are off when you approve, the approval waits on the relay and is
-picked up the moment either one comes back — approving is instant, shipping isn't.
+Release approval through the relay with the home machines off remains to be built.
 
 ## Getting the new build back onto your phone
 
-Once a release is signed, the relay's `app` mailbox carries the new build: a home
-machine uploads it there as soon as it's built, and your phone's updater checks that
-mailbox (falling back to beastly directly if the relay has nothing newer). You don't
-have to pull anything by hand — the update installs itself, the same as today.
+The updater checks beastly first. If beastly has no newer build, it checks the relay's
+app mailbox. A newer build is downloaded and handed to Android's installer. After a
+manual installation, the first update requires you to allow Ferry to install apps and
+tap to confirm the installation. The app requests unattended installation for later
+updates, but Android can still ask for confirmation; follow the prompt if it does.
+
+The signed release-to-phone update flow still needs an end-to-end check; a signed
+approval alone does not establish that a build has been uploaded or installed.
