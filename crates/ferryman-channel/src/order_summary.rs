@@ -34,13 +34,12 @@ pub fn cutoff_days(route: &ProjectRoute) -> u32 {
 pub fn finished_at(task: &Task) -> Option<DateTime<Utc>> {
     match task.state() {
         TaskState::Killed { at, .. } => Some(at),
-        TaskState::Accepted | TaskState::Done | TaskState::Refuted { .. } => {
+        TaskState::Accepted | TaskState::Done => {
             let revision = task.latest_revision();
             task.reviews
                 .iter()
-                .filter(|r| Some(r.revision) == revision)
+                .find(|r| Some(r.revision) == revision)
                 .map(|r| r.reviewed_at)
-                .max()
                 .or_else(|| {
                     task.results
                         .iter()
@@ -86,7 +85,7 @@ mod tests {
             id: id.into(),
             project_id: "demo".into(),
             issued_by: "wisp".into(),
-            assigned_to: None,
+            assigned_to: Some("ichabod".into()),
             created_at: Utc::now(),
             payload: json!({"task": "write the report"}),
             requires_review: true,
@@ -157,8 +156,41 @@ mod tests {
         let old = accepted("o-old", now - Duration::days(20));
         let tasks = vec![recent, old];
         let (kept, folded) = fold(&tasks, now, 14);
-        assert_eq!(kept.iter().map(|t| t.order.id.as_str()).collect::<Vec<_>>(), vec!["o-recent"]);
-        assert_eq!(folded.iter().map(|t| t.order.id.as_str()).collect::<Vec<_>>(), vec!["o-old"]);
+        assert_eq!(
+            kept.iter().map(|t| t.order.id.as_str()).collect::<Vec<_>>(),
+            vec!["o-recent"]
+        );
+        assert_eq!(
+            folded
+                .iter()
+                .map(|t| t.order.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["o-old"]
+        );
+    }
+
+    #[test]
+    fn cutoff_is_strict_and_waiting_orders_remain_visible() {
+        let now = Utc::now();
+        let boundary = accepted("o-boundary", now - Duration::days(14));
+        let mut waiting = accepted("o-waiting", now - Duration::days(30));
+        waiting.reviews.clear();
+        assert!(matches!(waiting.state(), TaskState::AwaitingReview { .. }));
+        let tasks = vec![boundary, waiting];
+        let (kept, folded) = fold(&tasks, now, 14);
+        assert_eq!(kept.len(), 2);
+        assert!(folded.is_empty());
+    }
+
+    #[test]
+    fn refuted_results_are_not_finished() {
+        let now = Utc::now();
+        let mut task = accepted("o-refuted", now - Duration::days(30));
+        task.reviews.clear();
+        task.results[0].payload = json!({"output": ""});
+        assert!(matches!(task.state(), TaskState::Refuted { .. }));
+        assert!(finished_at(&task).is_none());
+        assert_eq!(fold(&[task], now, 14).1.len(), 0);
     }
 
     #[test]
