@@ -2,11 +2,8 @@
 //! instead of by convention, so every engine gets the same answer regardless of which
 //! agent or which hook is or is not installed on its machine.
 //!
-//! This module holds pure, engine-neutral checks. [`crate::handin::accept`] is the one
-//! chokepoint every hand-in passes through before it reaches a shared checkout, so it
-//! calls these before applying a patch and before pushing. The same logic is mirrored
-//! (not imported — Hookify rules run outside this binary) as a Claude Code hook under
-//! `hooks/fleet-guard/`, kept beside this module so the two are reviewed together.
+//! This module holds pure, engine-neutral checks. They are not yet wired into the
+//! worker or hand-in path, and the corresponding Claude Code hooks are still pending.
 
 /// Whether `message` (a commit message, or a whole patch body) carries a trailer or
 /// credit line naming an AI author. RULES.md: "No Co-Authored-By or AI trailers on
@@ -14,7 +11,12 @@
 #[must_use]
 pub fn ai_trailer(message: &str) -> Option<&'static str> {
     let text = message.to_ascii_lowercase();
-    const NEEDLES: &[&str] = &["co-authored-by:", "generated with [claude", "generated with claude", "noreply@anthropic.com"];
+    const NEEDLES: &[&str] = &[
+        "co-authored-by:",
+        "generated with [claude",
+        "generated with claude",
+        "noreply@anthropic.com",
+    ];
     NEEDLES
         .iter()
         .any(|needle| text.contains(needle))
@@ -50,8 +52,9 @@ pub fn refuse_push(remote: &str, url: &str) -> Option<String> {
 /// declared glob covers.
 #[must_use]
 pub fn out_of_scope<'a>(changed: &'a [String], touches: &[String]) -> Vec<&'a str> {
-    let stray: std::collections::HashSet<String> =
-        crate::overlap::outside(touches, changed).into_iter().collect();
+    let stray: std::collections::HashSet<String> = crate::overlap::outside(touches, changed)
+        .into_iter()
+        .collect();
     changed
         .iter()
         .filter(|f| {
@@ -72,7 +75,9 @@ mod tests {
 
     #[test]
     fn a_co_authored_by_trailer_is_caught() {
-        assert!(ai_trailer("fix thing\n\nCo-Authored-By: Claude <noreply@anthropic.com>").is_some());
+        assert!(
+            ai_trailer("fix thing\n\nCo-Authored-By: Claude <noreply@anthropic.com>").is_some()
+        );
     }
 
     #[test]
@@ -103,13 +108,19 @@ mod tests {
     #[test]
     fn a_history_folder_write_is_out_of_scope() {
         let changed = vec!["_project/_history/order-1/note.txt".to_string()];
-        assert_eq!(out_of_scope(&changed, &["order-1/**".to_string()]), vec!["_project/_history/order-1/note.txt"]);
+        assert_eq!(
+            out_of_scope(&changed, &["order-1/**".to_string()]),
+            vec!["_project/_history/order-1/note.txt"]
+        );
     }
 
     #[test]
     fn a_path_traversal_is_out_of_scope_even_if_it_matches_a_glob() {
         let changed = vec!["order-1/../../../etc/passwd".to_string()];
-        assert_eq!(out_of_scope(&changed, &["**".to_string()]), vec!["order-1/../../../etc/passwd"]);
+        assert_eq!(
+            out_of_scope(&changed, &["**".to_string()]),
+            vec!["order-1/../../../etc/passwd"]
+        );
     }
 
     #[test]
