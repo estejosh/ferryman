@@ -1312,6 +1312,29 @@ g = {"orders": [{"releases": ["ichabod-beastly-swarm"], "refusers": [], "to": "i
 assert charon.stuck_move(g, g["orders"][0], {}) == (None, "gone:Crane"), "the one left is not running: say so"
 g["orders"][0]["releases"].append("ichabod-grouchly-swarm")
 assert charon.stuck_move(g, g["orders"][0], {}) == (None, "dead")
+# Sent back once and never redone, its claim still held (22 Dec): the other worker gets it, with the notes.
+charon.gone = lambda alias: False
+_back = {"claim.ichabod-beastly-swarm.json": {}, "result.ichabod-beastly-swarm.001.json": {"payload": {"output": "did it"}},
+         "review.001.json": {"accepted": False, "revision": 1, "notes": "the login check is missing"}}
+def redo_group(tid):
+    f = charon.facts(ST, tid)
+    return {"orders": [f], "ch": ST, "roots": [tid], "title": f["title"], "created": f["created"]}, f
+st_order("rd1", "ask: fix the login page", hours=30, files=_back)              # addressed to nobody in particular
+g, canon = redo_group("rd1")
+assert charon.stuck_cause(g, {})[:2] == ("bounced", "sent back, and ichabod-beastly-swarm has not redone it")
+calls.clear(); _notes = []
+_scratch, charon.scratch = charon.scratch, lambda n, text: (_notes.append(text), _scratch(n, text))[1]
+assert charon.stuck_move(g, canon, {})[1] == "moved"
+charon.scratch = _scratch
+order = next(c for c in calls if c[:2] == ("channel", "order"))
+assert order[order.index("--to") + 1] == "ichabod-grouchly-swarm", "never back to the one that was sent back"
+assert "the login check is missing" in _notes[0], _notes
+st_order("rd2", "ask: fix the signup page", hours=30, idle_h=1, files=_back)
+assert charon.stuck_cause(redo_group("rd2")[0], {})[0] == "idle", "its worker still has time to redo it"
+st_order("rd3", "ask: fix the help page", hours=30, files=_back | {"result.ichabod-beastly-swarm.002.json": {"payload": {"output": "again"}}})
+assert charon.facts(ST, "rd3")["redo"] is None, "handed in again: it waits for review"
+for _t in ("rd1", "rd2", "rd3"):
+    __import__("shutil").rmtree(STT / _t)
 charon.gone = real_gone
 STUCK_SKIP_GONE = charon.STUCK_SKIP.unlink()
 

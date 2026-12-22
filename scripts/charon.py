@@ -2088,6 +2088,9 @@ def facts(ch, tid):
                      and not RESTART_RELEASE.search(read(n).get("reason") or "")],
         "refusers": [results[-1].split(".")[1]] if refused else [],
         "sendbacks": sum(1 for n in reviews if not read(n).get("accepted")),
+        # Sent back and not handed in again: who had it, and what the reviewer wants changed.
+        "redo": ({"by": results[-1].split(".")[1], "notes": read(reviews[-1]).get("notes") or ""}
+                 if results and reviews and not read(reviews[-1]).get("accepted") and not resubmitted(names) else None),
         "paused": pause_note(ch, tid, names),
         "hold": holds[-1] if holds else "", "held": held(names), "said": said,
     }
@@ -2175,6 +2178,10 @@ def stuck_cause(g, cap):
     bouncers = {a for f in g["orders"] for a in f["releases"] + f["refusers"]}
     if bouncers:
         return ("bounced", f"{', '.join(sorted(bouncers))} let it go", "")
+    # A redo never goes back to the engine that was sent back (fleet 323), so a worker with no other one
+    # keeps its claim and waits for ever (22 Dec: 31 orders sat like this, some for 5 days).
+    if canon.get("redo") and (now() - canon["last"]).total_seconds() > STUCK_IDLE_H["default"] * 3600:
+        return ("bounced", f"sent back, and {canon['redo']['by']} has not redone it", "")
     backs = sum(f["sendbacks"] for f in g["orders"])
     if backs >= 2:
         return ("bounced", f"handed in and sent back {backs} times", "")
@@ -2223,7 +2230,8 @@ def stuck_move(g, canon, cap):
     running | (None, "wait") when the others' engines are out."""
     if any(f["to"] in OWN_AI for f in g["orders"]) or short_ch(canon.get("ch", "")) in OWN_AI_ONLY:
         return None, "wait"                         # SAM's work runs only on SAM's own AI (15 Dec: two were moved)
-    tried = {a for f in g["orders"] for a in f["releases"] + f["refusers"]} | {canon["to"]}
+    redo = canon.get("redo")
+    tried = {a for f in g["orders"] for a in f["releases"] + f["refusers"]} | {canon["to"]} | ({redo["by"]} if redo else set())
     left = [(a, i) for a, i in ROUTABLE.items() if i not in tried and i not in OWN_AI]
     if own_server_work(canon.get("ch", ""), canon.get("text") or ""):
         return None, "wait"                         # the project deploys itself; moving this could put an old build back
@@ -2242,7 +2250,8 @@ def stuck_move(g, canon, cap):
         new = f"{canon['id']}-s"[:120]
         task = (f"{canon['text'].strip()}\n\nFrom Ferryman's stuck check: this request was "
                 f"{'; '.join(stuck_signals(g))}. {', '.join(sorted(tried - {''}))} had it before. Do it, or "
-                "refuse it with the reason (it comes back to Charon).\n")
+                "refuse it with the reason (it comes back to Charon).\n"
+                + (f"\nThe last hand-in was sent back. The reviewer said:\n{redo['notes'].strip()[:3000]}\n" if redo else ""))
         f = scratch(f"{new}.md", task)
         try:
             prio = ["--priority", "high"] if any(o["by"] in PERSON_CHATS for o in g["orders"]) else []
