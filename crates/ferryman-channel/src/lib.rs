@@ -4252,9 +4252,14 @@ pub fn register_peer_key(
     public_key: &str,
 ) -> Result<bool> {
     let published = first_key_wins(route, agent, public_key)?;
-    let unchanged = read_agent_roster(&route.communications)?
+    // The channel's own folder, not `read_agent_roster`: that also lists every agent known
+    // machine-wide, and the iroh lane opens a channel only to a peer with a file in it. A known
+    // worker was taken for listed, so the project never synced (splitsville, 22 Dec).
+    let unchanged = fold_case_variants(read_roster_in(&route.communications.join("agents"))?)
         .iter()
-        .any(|a| a.name == published.name && a.public_key == published.public_key);
+        .any(|a| {
+            canonical_agent_name(&a.name) == published.name && a.public_key == published.public_key
+        });
     if unchanged {
         return Ok(false);
     }

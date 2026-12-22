@@ -3618,4 +3618,41 @@ mod tests {
             crate::licensing::fleet_dir().map(|d| d.join("agents").join("peer-worker.json"));
         assert!(machine_wide.is_none_or(|path| !path.exists()));
     }
+
+    /// A worker this machine already knows from other projects still gets its file in a new
+    /// channel: the lane trusts a peer only by that file (splitsville never synced, 22 Dec).
+    #[test]
+    fn a_peer_known_machine_wide_still_gets_its_file_in_a_new_channel() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::licensing::use_machine_state_dir_per_thread(dir.path().join("state"));
+        let channel = dir.path().join("comms");
+        fs::create_dir_all(&channel).unwrap();
+        let route = ProjectRoute {
+            project_id: "demo".into(),
+            workspace: dir.path().to_path_buf(),
+            attachment: dir.path().to_path_buf(),
+            communications: channel.clone(),
+            shared_remote: "demo-ferryman".into(),
+            git_remote: String::new(),
+            git_visibility: String::new(),
+            agents: Vec::new(),
+        };
+        let key = worker_id("peer-worker", 5).public_key;
+        let agent = AgentRoute {
+            name: "peer-worker".into(),
+            role: "worker".into(),
+            capabilities: Vec::new(),
+            public_key: Some(key.clone()),
+            encryption_key: None,
+        };
+        let known = crate::licensing::fleet_dir().unwrap().join("agents");
+        fs::create_dir_all(&known).unwrap();
+        fs::write(
+            known.join("peer-worker.json"),
+            serde_json::to_vec(&agent).unwrap(),
+        )
+        .unwrap();
+        assert!(crate::register_peer_key(&route, &agent, &key).unwrap());
+        assert!(channel.join("agents").join("peer-worker.json").is_file());
+    }
 }
