@@ -140,6 +140,13 @@ pub fn configured_url(root: &ferryman_channel::ferry::Root) -> String {
         .unwrap_or_else(|| DEFAULT_URL.to_string())
 }
 
+fn is_release_owner(settings: &Config, owner: &str) -> bool {
+    settings
+        .release_owner
+        .as_ref()
+        .is_none_or(|named| named.eq_ignore_ascii_case(owner))
+}
+
 /// Gather this machine's [`Home`] from the ferry root.
 ///
 /// # Errors
@@ -206,10 +213,7 @@ pub fn home(root: &ferryman_channel::ferry::Root) -> Result<Home> {
         .collect();
     let owner = ferryman_channel::relay::owner_id(&master_key);
     let settings = config(root);
-    let release_owner = settings
-        .release_owner
-        .as_ref()
-        .is_none_or(|named| named.eq_ignore_ascii_case(&owner));
+    let release_owner = is_release_owner(&settings, &owner);
     Ok(Home {
         identity,
         owner,
@@ -997,7 +1001,7 @@ const APP_UPLOADS: &[(&str, &str)] = &[
 /// says was sent last. Returns whether it uploaded.
 ///
 /// # Errors
-/// The relay refuses an upload, or cannot be reached.
+/// The relay cannot be reached or returns an unexpected error.
 pub async fn push_app(home: &Home, base: &str, dir: &Path, mark: &Path) -> Result<bool> {
     // The app files are one, not per owner: only the release owner puts them there.
     if !home.release_owner {
@@ -1026,6 +1030,9 @@ pub async fn push_app(home: &Home, base: &str, dir: &Path, mark: &Path) -> Resul
         let (status, _) = client
             .send("PUT", &format!("/v1/app/{remote}"), body)
             .await?;
+        if status == 401 || status == 403 {
+            return Ok(false);
+        }
         if status != 204 {
             bail!("the relay refused {remote} ({status})");
         }
@@ -1630,6 +1637,20 @@ mod tests {
         assert!(check_chat(&list, &long).is_err());
     }
 
+    #[test]
+    fn relay_config_defaults_and_trims_url() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = ferryman_channel::ferry::Root::create(&dir.path().join("ferry")).unwrap();
+        assert_eq!(configured_url(&root), DEFAULT_URL);
+        std::fs::create_dir_all(root.fleet_dir()).unwrap();
+        std::fs::write(
+            root.fleet_dir().join(CONFIG_FILE),
+            br#"{"url":"https://example.test/"}"#,
+        )
+        .unwrap();
+        assert_eq!(configured_url(&root), "https://example.test");
+    }
+
     #[tokio::test]
     async fn before_any_phone_the_home_list_puts_the_app_on_the_relay() {
         let dir = tempfile::tempdir().unwrap();
@@ -1684,6 +1705,51 @@ mod tests {
         // Same build again: skipped.
         assert!(!push_app(&home, &base, &phone_dir, &mark).await.unwrap());
 
+        // An explicitly different release owner skips without contacting the relay.
+        let root = ferryman_channel::ferry::Root::create(&dir.path().join("ferry")).unwrap();
+        std::fs::create_dir_all(root.fleet_dir()).unwrap();
+        std::fs::write(
+            root.fleet_dir().join(CONFIG_FILE),
+            br#"{"release_owner":"another-owner"}"#,
+        )
+        .unwrap();
+        let mut other_owner = Home {
+            owner: home.owner.clone(),
+            release_owner: is_release_owner(&config(&root), &home.owner),
+            identity: AgentIdentity::from_seed("other", [8; 32]),
+            encryption: EncryptionIdentity::from_seed("other", [9; 32]),
+            list: list.clone(),
+            routes: Vec::new(),
+            seen_file: dir.path().join("other-seen.json"),
+            chat_file: None,
+        };
+        assert!(
+            !push_app(
+                &other_owner,
+                "http://127.0.0.1:1",
+                &phone_dir,
+                &dir.path().join("other-mark")
+            )
+            .await
+            .unwrap()
+        );
+        // With no release_owner configured, home defaults to trying the upload.
+        // An unknown owner is refused by the relay and skipped without a mark.
+        std::fs::remove_file(root.fleet_dir().join(CONFIG_FILE)).unwrap();
+        other_owner.release_owner = is_release_owner(&config(&root), &other_owner.owner);
+        assert!(other_owner.release_owner);
+        assert!(
+            !push_app(
+                &other_owner,
+                &base,
+                &phone_dir,
+                &dir.path().join("other-mark")
+            )
+            .await
+            .unwrap()
+        );
+        assert!(!dir.path().join("other-mark").exists());
+
         // A machine that is not on the list cannot put an app there.
         let stranger = Home {
             owner: ferryman_channel::relay::owner_id(&josh.public_key_hex()),
@@ -1697,7 +1763,7 @@ mod tests {
         };
         std::fs::write(phone_dir.join("version.json"), br#"{"versionCode": 44}"#).unwrap();
         let refused = push_app(&stranger, &base, &phone_dir, &dir.path().join("m2")).await;
-        assert!(refused.is_err(), "{refused:?}");
+        assert!(!refused.unwrap());
         assert!(!dir.path().join("m2").exists());
         assert_eq!(
             get("version.json").await.unwrap().text().await.unwrap(),
