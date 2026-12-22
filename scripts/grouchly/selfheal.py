@@ -608,16 +608,27 @@ def worker_idle():
     except (OSError, ValueError, subprocess.SubprocessError):
         return True
     for pid in procs:
-        p = pid
+        p = top = pid
         while p > 1 and p != main:
+            top = p
             try:
                 with open(f"/proc/{p}/stat") as f:
                     p = int(f.read().rsplit(")", 1)[1].split()[1])
             except (OSError, ValueError, IndexError):
                 break
-        if p == main and pid != main:
+        if p == main and pid != main and not gpu_serve(top):
             return False
     return True
+
+
+def gpu_serve(pid):
+    """`ferry gpu serve` waits for GPU jobs all day: it and what it runs don't make the worker
+    busy, or no deploy ever finishes (Josh, 22 Dec). A deploy's restart stops it and its job."""
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            return b"\0gpu\0serve\0" in f.read()
+    except OSError:
+        return False
 
 
 def install_charon(want):
