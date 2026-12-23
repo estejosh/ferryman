@@ -996,6 +996,24 @@ const pages = {};
 
 function taskRow(t) {
   const st = stateOf(t);
+  // An order that finished longer ago than the project's cutoff arrives folded: the
+  // server sends a title, an outcome and the reference behind it instead of the full
+  // detail. One line is the whole point - the order file is untouched on disk, and
+  // clicking the row still opens it in full.
+  if (t.folded) {
+    return `
+    <div class="row folded" data-task="${esc(t.id)}" role="button" tabindex="0">
+      <div>
+        <div class="t">${esc(t.number || "pending")} - ${esc(t.title || t.id)}</div>
+        <div class="m">
+          <span>${esc(t.outcome || st.word.toLowerCase())}${t.reference ? " - " + esc(t.reference) : ""}</span>
+        </div>
+      </div>
+      <div class="r">
+        <span class="badge ${st.tone}">${esc(st.word)}</span>
+      </div>
+    </div>`;
+  }
   return `
     <div class="row" data-task="${esc(t.id)}" role="button" tabindex="0">
       <div>

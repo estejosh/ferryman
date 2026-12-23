@@ -5600,6 +5600,10 @@ async fn tasks(
             "id": task.order.id,
             "number": ferryman_channel::register::order_token(&numbers, &task.order.id),
             "title": ferryman_channel::register::order_title(&task.order),
+            // The same shape a full row sends. A folded row without it reads "Unknown"
+            // on the page and counts as unfinished in the tasks badge, which is how an
+            // old accepted order would look like work still to do.
+            "state": state_value(&task.state()),
             "folded": true,
             "outcome": ferryman_channel::order_summary::outcome(task),
             "reference": ferryman_channel::order_summary::reference(task),
@@ -11805,5 +11809,58 @@ mod tests {
             "josh",
             &josh.public_key_hex()
         ));
+    }
+
+    /// An order that finished longer ago than the project's cutoff folds to a summary
+    /// row, and that row carries the state a full row would. One that arrived without a
+    /// state read "Unknown" on the page and counted in the tasks badge as work still to
+    /// do. An open order is never folded, whatever its age.
+    #[tokio::test]
+    async fn api_tasks_folds_an_old_finished_order_and_leaves_an_open_one_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let alice = AgentIdentity::from_seed("alice", [1u8; 32]);
+        let mut route = test_route(dir.path());
+        route.agents.push(AgentRoute {
+            name: "alice".into(),
+            role: "worker".into(),
+            capabilities: Vec::new(),
+            public_key: Some(alice.public_key_hex()),
+            encryption_key: None,
+        });
+        let route = Arc::new(route);
+
+        // Finished 60 days ago, well past the 14-day default. The order needs no review,
+        // so the result finishes it, and the result's date is when it finished.
+        ferryman_channel::issue_order(&route, &order("task-old")).unwrap();
+        ferryman_channel::claim_order(&route, "task-old", "alice").unwrap();
+        let mut result = TaskResult {
+            order_id: "task-old".into(),
+            agent: "alice".into(),
+            revision: 1,
+            submitted_at: Utc::now() - chrono::Duration::days(60),
+            payload: json!({ "ref": "abc1234" }),
+            signed_by: None,
+            signature: None,
+        };
+        alice.sign_result(&mut result);
+        ferryman_channel::submit_result(&route, &result).unwrap();
+        ferryman_channel::issue_order(&route, &order("task-open")).unwrap();
+
+        let dashboard_state = state(&route, false);
+        let app = router(dashboard_state.clone());
+        let token = signed_in(&app, &dashboard_state).await;
+        let items = get_json(&app, "/api/tasks", Some(&token)).await;
+        let items = items.as_array().unwrap().clone();
+        assert_eq!(items.len(), 2, "{items:?}");
+
+        let old = items.iter().find(|i| i["id"] == "task-old").unwrap();
+        assert_eq!(old["folded"], json!(true), "{old}");
+        assert_eq!(old["outcome"], "done", "{old}");
+        assert_eq!(old["reference"], "abc1234", "{old}");
+        assert_eq!(old["state"]["status"], "done", "{old}");
+
+        let open = items.iter().find(|i| i["id"] == "task-open").unwrap();
+        assert!(open["folded"].is_null(), "{open}");
+        assert_eq!(open["state"]["status"], "open", "{open}");
     }
 }
