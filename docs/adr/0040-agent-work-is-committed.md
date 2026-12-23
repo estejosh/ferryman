@@ -1,4 +1,4 @@
-# ADR 0038: An agent's work is committed, kept, and offered upstream
+# ADR 0040: An agent's work is committed, kept, and offered upstream
 
 When a worker finishes a task that changed files, it commits those changes on that task's branch - `ferryman-<order>-<agent>`, derived from the signed order and the agent - keeps the branch and its checkout, and pushes the branch to the configured remote if there is one.
 
