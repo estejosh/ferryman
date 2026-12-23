@@ -1,4 +1,4 @@
-//! The authorization server behind `ferry mcp serve --http` (ADR 0031, "Authorization server").
+//! The authorization server behind `ferry mcp serve --http` (ADR 0035, "Authorization server (same process)").
 //!
 //! Pure state and rules, no HTTP: dynamic client registration with a redirect allow-list,
 //! single-use pairing codes, authorization codes with PKCE S256, opaque tokens kept as
@@ -19,7 +19,7 @@ pub const CLAUDE_CALLBACK: &str = "https://claude.ai/api/mcp/auth_callback";
 /// ChatGPT's fixed callback (OpenAI "Apps SDK: Authentication"), used when the server
 /// returns `iss` (RFC 9207). Its per-connection `/connector/oauth/<id>` form is not allowed.
 pub const CHATGPT_CALLBACK: &str = "https://chatgpt.com/connector_platform_oauth_redirect";
-/// Registrations kept at once (placeholder per ADR 0031).
+/// Registrations kept at once (placeholder per ADR 0035).
 pub const MAX_CLIENTS: usize = 50;
 /// A registration nobody used expires after this long.
 pub const UNUSED_CLIENT_SECS: i64 = 3600;

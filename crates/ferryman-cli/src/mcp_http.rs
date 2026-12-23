@@ -1,5 +1,5 @@
 //! `ferry mcp serve --http`: MCP over Streamable HTTP with its own authorization server
-//! (ADR 0031, revised 2026-10-25: login and MCP live on the user's own machine).
+//! (ADR 0035: login and MCP live on the user's own machine).
 //!
 //! One process, one `/mcp` endpoint, plus the OAuth endpoints a cloud app needs
 //! (`/.well-known/*`, `/register`, `/authorize`, `/token`). The listener is plain HTTP:
