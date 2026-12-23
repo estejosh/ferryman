@@ -199,27 +199,27 @@ fn plain_name(name: &str) -> Result<(), Refusal> {
     }
 }
 
-/// Remove blobs older than [`KEEP_DAYS`], then refuse a new one if the relay is full.
-fn make_room(dir: &Path) -> Result<(), Refusal> {
+/// Remove blobs older than [`KEEP_DAYS`] from `mailbox`, then refuse a new one there if that
+/// mailbox alone is full. Each mailbox keeps its own quota: one phone filling `answers`
+/// must not cost home machines their room in `asks`.
+fn make_room(dir: &Path, mailbox: &str) -> Result<(), Refusal> {
     let old = std::time::SystemTime::now()
         - std::time::Duration::from_secs(u64::try_from(KEEP_DAYS).unwrap_or(30) * 86_400);
     let (mut count, mut bytes) = (0, 0u64);
-    for mailbox in ["asks", "answers"] {
-        for entry in std::fs::read_dir(dir.join(mailbox))
-            .into_iter()
-            .flatten()
-            .flatten()
-        {
-            let aged = entry
-                .metadata()
-                .and_then(|m| m.modified())
-                .is_ok_and(|at| at < old);
-            if aged {
-                let _ = std::fs::remove_file(entry.path());
-            } else {
-                count += 1;
-                bytes += entry.metadata().map_or(0, |m| m.len());
-            }
+    for entry in std::fs::read_dir(dir.join(mailbox))
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        let aged = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .is_ok_and(|at| at < old);
+        if aged {
+            let _ = std::fs::remove_file(entry.path());
+        } else {
+            count += 1;
+            bytes += entry.metadata().map_or(0, |m| m.len());
         }
     }
     if count >= MAX_BLOBS || bytes >= MAX_BYTES {
@@ -312,7 +312,7 @@ async fn put_ask(
         if !agent.name.eq_ignore_ascii_case(&writer) {
             return Err((StatusCode::FORBIDDEN, "a machine writes only its own asks"));
         }
-        make_room(&state.dir)?;
+        make_room(&state.dir, "asks")?;
         store(&state.dir.join("asks").join(&writer), &body)?;
         Ok(StatusCode::NO_CONTENT.into_response())
     };
@@ -366,7 +366,7 @@ async fn post_answer(
         }
         let agent = authorize(&state, &method, &uri, &headers, &body)?;
         require(&agent, ROLE_PHONE)?;
-        make_room(&state.dir)?;
+        make_room(&state.dir, "answers")?;
         let id = format!(
             "{}-{}",
             Utc::now().timestamp_millis(),
@@ -793,6 +793,36 @@ mod tests {
         // A held list that does not verify stops the relay instead of starting it empty.
         let other_master = AgentIdentity::from_seed("josh", [8; 32]);
         assert!(RelayState::open(&f.state.dir, "josh", &other_master.public_key_hex()).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_full_answers_mailbox_does_not_block_asks() {
+        let f = fixture();
+        admit(&f).await;
+        let s = &f.state;
+        // Fill the answers mailbox to the shared byte quota directly (bypassing the phone's
+        // own rate limit, which only this test needs to get past, not the relay).
+        let chunk = vec![0u8; MAX_BLOB];
+        let mut filled = 0u64;
+        let mut n = 0u32;
+        while filled < MAX_BYTES {
+            std::fs::write(s.dir.join("answers").join(format!("filler-{n}")), &chunk).unwrap();
+            filled += chunk.len() as u64;
+            n += 1;
+        }
+
+        // A home machine's ask still gets through.
+        assert_eq!(
+            signed(s, &f.beastly, "PUT", "/v1/asks/beastly", b"sealed asks")
+                .await
+                .0,
+            StatusCode::NO_CONTENT
+        );
+        let (status, blob) = signed(s, &f.phone, "GET", "/v1/asks/beastly", b"").await;
+        assert_eq!(
+            (status, blob.as_slice()),
+            (StatusCode::OK, &b"sealed asks"[..])
+        );
     }
 
     #[tokio::test]
