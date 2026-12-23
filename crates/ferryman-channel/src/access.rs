@@ -1,4 +1,4 @@
-//! Access levels: Worker, Member, Orchestrator (ADR 0024).
+//! Access levels: Worker, Member, Orchestrator (ADR 0024, section 4).
 //!
 //! A level is a statement the project's master signs about one agent, kept in the channel as
 //! `access/<agent>.json`. It is not a setting a machine can flip for itself: a machine that
