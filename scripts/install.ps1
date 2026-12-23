@@ -61,8 +61,17 @@ try {
     }
     Say 'checksum verified'
 
-    Expand-Archive $zip -DestinationPath (Join-Path $work 'x') -Force
-    $exe = Get-ChildItem (Join-Path $work 'x') -Recurse -Filter 'ferry.exe' | Select-Object -First 1
+    # Not Expand-Archive: when PowerShell 7 is on PATH, its PSModulePath leaks into a
+    # Windows PowerShell 5.1 session and Expand-Archive resolves to PS7's
+    # Microsoft.PowerShell.Archive module, whose internal ExtractToDirectory call takes
+    # an extra overwrite argument that .NET Framework's ZipFile has no overload for
+    # ("Cannot find an overload for 'ExtractToDirectory' and the argument count: 3").
+    # Calling the .NET API directly sidesteps module resolution altogether.
+    $dest = Join-Path $work 'x'
+    New-Item -ItemType Directory -Force -Path $dest | Out-Null
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    [System.IO.Compression.ZipFile]::ExtractToDirectory($zip, $dest)
+    $exe = Get-ChildItem $dest -Recurse -Filter 'ferry.exe' | Select-Object -First 1
     if (-not $exe) { throw "ferryman: $asset did not contain ferry.exe" }
 
     New-Item -ItemType Directory -Force -Path $BinDir | Out-Null
