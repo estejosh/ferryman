@@ -48,10 +48,14 @@ New-Item -ItemType Directory -Force -Path $work | Out-Null
 try {
     $zip = Join-Path $work $asset
     Invoke-WebRequest "$base/$asset" -OutFile $zip
-    Invoke-WebRequest "$base/$asset.sha256" -OutFile "$zip.sha256"
+    # Braces around the variables are load-bearing: "$asset.sha256" and "$zip.sha256"
+    # parse as property access (asset.sha256, zip.sha256) in PowerShell string
+    # interpolation, not literal concatenation, and silently expand to "" since
+    # strings have no such property - which downloaded the checksum over the zip.
+    Invoke-WebRequest "$base/${asset}.sha256" -OutFile "${zip}.sha256"
 
     # The published .sha256 is "<hash>  <filename>"; only the hash is needed.
-    $want = ((Get-Content "$zip.sha256" -Raw) -split '\s+')[0].ToLower()
+    $want = ((Get-Content "${zip}.sha256" -Raw) -split '\s+')[0].ToLower()
     $sha256 = [System.Security.Cryptography.SHA256]::Create()
     $stream = [System.IO.File]::OpenRead($zip)
     try { $got = ([BitConverter]::ToString($sha256.ComputeHash($stream))).Replace("-", "").ToLowerInvariant() }
