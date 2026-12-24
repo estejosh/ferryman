@@ -1,0 +1,247 @@
+{
+ "id": "conciergeInbox01",
+ "name": "Concierge inbox and calendar",
+ "nodes": [
+  {
+   "parameters": {
+    "httpMethod": "GET",
+    "path": "concierge-inbox",
+    "authentication": "headerAuth",
+    "responseMode": "lastNode",
+    "options": {}
+   },
+   "name": "Webhook",
+   "type": "n8n-nodes-base.webhook",
+   "typeVersion": 2,
+   "position": [
+    0,
+    0
+   ],
+   "webhookId": "concierge-inbox",
+   "credentials": {
+    "httpHeaderAuth": {
+     "id": "conciergeHook001",
+     "name": "Concierge mail hook"
+    }
+   }
+  },
+  {
+   "parameters": {
+    "method": "GET",
+    "url": "https://www.googleapis.com/calendar/v3/calendars/primary/events",
+    "authentication": "predefinedCredentialType",
+    "nodeCredentialType": "googleOAuth2Api",
+    "options": {},
+    "sendQuery": true,
+    "queryParameters": {
+     "parameters": [
+      {
+       "name": "timeMin",
+       "value": "={{ $now.toUTC().toISO() }}"
+      },
+      {
+       "name": "timeMax",
+       "value": "={{ $now.plus({hours: 36}).toUTC().toISO() }}"
+      },
+      {
+       "name": "singleEvents",
+       "value": "true"
+      },
+      {
+       "name": "orderBy",
+       "value": "startTime"
+      },
+      {
+       "name": "maxResults",
+       "value": "50"
+      }
+     ]
+    }
+   },
+   "name": "Calendar next 36 h",
+   "type": "n8n-nodes-base.httpRequest",
+   "typeVersion": 4.2,
+   "position": [
+    240,
+    0
+   ],
+   "credentials": {
+    "googleOAuth2Api": {
+     "id": "conciergeGoogle1",
+     "name": "Google for the concierge (Josh)"
+    }
+   }
+  },
+  {
+   "parameters": {
+    "method": "GET",
+    "url": "https://gmail.googleapis.com/gmail/v1/users/me/messages",
+    "authentication": "predefinedCredentialType",
+    "nodeCredentialType": "googleOAuth2Api",
+    "options": {},
+    "sendQuery": true,
+    "queryParameters": {
+     "parameters": [
+      {
+       "name": "q",
+       "value": "in:inbox category:primary is:unread newer_than:1d"
+      },
+      {
+       "name": "maxResults",
+       "value": "40"
+      }
+     ]
+    }
+   },
+   "name": "List Primary unread",
+   "type": "n8n-nodes-base.httpRequest",
+   "typeVersion": 4.2,
+   "position": [
+    480,
+    0
+   ],
+   "credentials": {
+    "googleOAuth2Api": {
+     "id": "conciergeGoogle1",
+     "name": "Google for the concierge (Josh)"
+    }
+   }
+  },
+  {
+   "parameters": {
+    "jsCode": "const ids = ($input.first().json.messages || []).map(m => ({ json: { id: m.id } }));\nreturn ids.length ? ids : [{ json: { id: 'none' } }];"
+   },
+   "name": "Flatten",
+   "type": "n8n-nodes-base.code",
+   "typeVersion": 2,
+   "position": [
+    720,
+    0
+   ]
+  },
+  {
+   "parameters": {
+    "method": "GET",
+    "url": "=https://gmail.googleapis.com/gmail/v1/users/me/messages/{{ $json.id }}",
+    "authentication": "predefinedCredentialType",
+    "nodeCredentialType": "googleOAuth2Api",
+    "options": {
+     "batching": {
+      "batch": {
+       "batchSize": 10,
+       "batchInterval": 1000
+      }
+     }
+    },
+    "sendQuery": true,
+    "queryParameters": {
+     "parameters": [
+      {
+       "name": "format",
+       "value": "metadata"
+      },
+      {
+       "name": "metadataHeaders",
+       "value": "From"
+      },
+      {
+       "name": "metadataHeaders",
+       "value": "Subject"
+      }
+     ]
+    }
+   },
+   "name": "Metadata only",
+   "type": "n8n-nodes-base.httpRequest",
+   "typeVersion": 4.2,
+   "position": [
+    960,
+    0
+   ],
+   "credentials": {
+    "googleOAuth2Api": {
+     "id": "conciergeGoogle1",
+     "name": "Google for the concierge (Josh)"
+    }
+   },
+   "onError": "continueRegularOutput"
+  },
+  {
+   "parameters": {
+    "jsCode": "// Only from, subject, a 200-character snippet and the thread id. Never a body, never an attachment.\nconst h = (m, n) => (m.payload.headers || []).find(x => x.name.toLowerCase() === n)?.value || '';\nconst inbox = $input.all().map(i => i.json).filter(m => m.threadId && m.payload).map(m => ({ from: h(m, 'from').slice(0, 200), subject: h(m, 'subject').slice(0, 200),\n  snippet: String(m.snippet || '').slice(0, 200), thread_id: m.threadId, at: new Date(Number(m.internalDate || 0)).toISOString() }));\nconst calendar = ($('Calendar next 36 h').first().json.items || []).filter(e => e.status !== 'cancelled').map(e => ({ title: String(e.summary || '(no title)').slice(0, 120),\n  start: e.start?.dateTime || e.start?.date || '', end: e.end?.dateTime || e.end?.date || '', guests: (e.attendees || []).length }));\nreturn [{ json: { inbox, calendar } }];"
+   },
+   "name": "Answer",
+   "type": "n8n-nodes-base.code",
+   "typeVersion": 2,
+   "position": [
+    1200,
+    0
+   ]
+  }
+ ],
+ "connections": {
+  "Webhook": {
+   "main": [
+    [
+     {
+      "node": "Calendar next 36 h",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  },
+  "Calendar next 36 h": {
+   "main": [
+    [
+     {
+      "node": "List Primary unread",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  },
+  "List Primary unread": {
+   "main": [
+    [
+     {
+      "node": "Flatten",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  },
+  "Flatten": {
+   "main": [
+    [
+     {
+      "node": "Metadata only",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  },
+  "Metadata only": {
+   "main": [
+    [
+     {
+      "node": "Answer",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  }
+ },
+ "active": false,
+ "settings": {
+  "executionOrder": "v1",
+  "saveDataSuccessExecution": "none"
+ },
+ "meta": {
+  "note": "GET /webhook/concierge-inbox on 127.0.0.1:5678 only, header X-Concierge-Key. scripts/concierge.py asks every 30 minutes. Set up by deploy/n8n/concierge_setup.py."
+ }
+}

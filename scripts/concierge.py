@@ -10,7 +10,7 @@ and sends it only after his tap, and understands voice notes with local engines.
 
 State is under <ferry root>/fleet/concierge/ (see docs/CONCIERGE.md and the chat protocol):
 conversation.jsonl (ChatLines for the app), log.jsonl (its own context), memory.md, tasks.json, watch.json,
-outbox.jsonl, inbox.json / calendar.json (written by n8n), drafts.json, ledger.jsonl, limits.json, voice/.
+outbox.jsonl, inbox.json / calendar.json (asked of n8n), drafts.json, ledger.jsonl, limits.json, voice/.
 
 Install: this file is the source of truth (scripts/concierge.py in the ferryman repo); concierge.service runs
 the copy at ~/.local/share/concierge/concierge.py.
@@ -38,6 +38,8 @@ ENV = {**os.environ, "PATH": f"{BIN}:{os.environ.get('PATH', '')}", "FERRYMAN_AS
 VENV = ROOT / "tools" / "concierge-venv"
 VOICE_MODEL = Path(os.environ.get("CONCIERGE_PIPER_VOICE", str(VENV / "voices" / "en_US-lessac-medium.onnx")))
 MAIL_URL = os.environ.get("CONCIERGE_MAIL_URL", "http://127.0.0.1:5678/webhook/concierge-send-mail")
+INBOX_URL = os.environ.get("CONCIERGE_INBOX_URL", "http://127.0.0.1:5678/webhook/concierge-inbox")
+MAIL_EVERY_S = 30 * 60
 LOCAL = dt.timezone(dt.timedelta(hours=-6))      # America/El_Salvador: UTC-6, no daylight saving since 1987
 QUIET = (22, 7)                                  # local hours: held from 22:00 until 07:00
 BRIEF_HOUR, CHECKIN_HOURS = 7, (10, 13, 16, 19)
@@ -779,6 +781,32 @@ def post_mail(d):
         return json.loads(r.read() or b"{}")
 
 
+def fetch_mail():
+    """{"inbox": [...], "calendar": [...]} from the localhost n8n webhook, or None before it is set up."""
+    key = mail_secret()
+    if not key:
+        return None
+    with urllib.request.urlopen(urllib.request.Request(INBOX_URL, headers={"X-Concierge-Key": key}), timeout=120) as r:
+        return json.loads(r.read())
+
+
+_mail_tried = [0.0]
+
+
+def mail_pass():
+    """Every 30 minutes: what mail and calendar hold now. A failure keeps the last answer and tries again then."""
+    if time.time() - _mail_tried[0] < MAIL_EVERY_S:
+        return
+    _mail_tried[0] = time.time()
+    got = fetch_mail()
+    if got is None:
+        return
+    if not isinstance(got.get("inbox"), list) or not isinstance(got.get("calendar"), list):
+        raise RuntimeError("n8n sent no inbox and calendar")
+    for name in ("calendar", "inbox"):
+        jwrite(STATE / f"{name}.json", {"updated": iso(), "items": got[name]})
+
+
 def answered_at(qid):
     return parse_time(jread(COMMS / CH / "questions" / f"{qid}.answer.json", {}).get("answered_at"))
 
@@ -1049,6 +1077,10 @@ def needs(t=None):
     for x in tasks():
         if not x.get("done") and x.get("due") and x["due"] <= today:
             n[f"task:{x['id']}:{x['due']}"] = f"His to-do is due {x['due']}: {x['text']}"
+    f = STATE / "inbox.json"
+    if f.exists() and t.timestamp() - f.stat().st_mtime > 86400:
+        n["mail-off"] = "The concierge has not been able to read his mail and calendar for a day: the Google sign-in in n8n needs doing again"
+        return n | stuck_needs()
     for i in inbox():
         n[f"mail:{i.get('thread_id')}"] = f"Mail from {clean_mail(i.get('from'))}: {clean_mail(i.get('subject'))} / {clean_mail(i.get('snippet'))}"
     for c in calendar():
@@ -1056,11 +1088,11 @@ def needs(t=None):
         if st and 0 <= (st - t).total_seconds() <= 36 * 3600:
             n[f"cal:{c.get('title')}:{c.get('start')}"] = (f"Meeting {local(st):%a %H:%M}: {clean_mail(c.get('title'))}"
                                                            f" ({c.get('guests', 0)} guests)")
-    w = jread(STATE / "watch.json", {})
-    for e in w.values():
-        if "stuck" in e.get("sent", {}):
-            n[f"stuck:{e['id']}"] = f"Stuck: {e['title']}"
-    return n
+    return n | stuck_needs()
+
+
+def stuck_needs():
+    return {f"stuck:{e['id']}": f"Stuck: {e['title']}" for e in jread(STATE / "watch.json", {}).values() if "stuck" in e.get("sent", {})}
 
 
 def sched():
@@ -1146,7 +1178,7 @@ def tick(slow=True):
         except Exception as e:
             log(f"answer failed for {tid}: {e}")
     if slow:
-        for fn in (watch_pass, drafts_pass, needs_pass, schedule_pass):
+        for fn in (mail_pass, watch_pass, drafts_pass, needs_pass, schedule_pass):
             try:
                 fn()
             except Exception as e:
