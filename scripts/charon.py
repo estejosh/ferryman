@@ -608,8 +608,8 @@ def waiting(access=False):
             if any(n.startswith("review") for n in names) and not resubmitted(names):
                 continue                        # reviewed, and nothing handed in since
             handed_in = any(n.startswith("result") for n in names)
-            if not handed_in and held(names):
-                continue                        # a worker has it
+            if not handed_in and (held(names) or routed(ch, tid)):
+                continue                        # a worker has it, or its copy
             if any(n.startswith("interrupt") and "kill" in (tp / n).read_text(errors="ignore") for n in names):
                 continue
             try:
@@ -1770,6 +1770,13 @@ def judged_mark(ch, tid):
     return f"{now():%Y-%m-%d}@r{result_rev(ch, tid)}"
 
 
+def routed(ch, tid):
+    """Whether a request was already given to an agent as `<id>-r`. A chat seat's own request can stay open
+    after that: only the seat may claim it, so Charon's close is refused, and 11 minutes later its deadline
+    put work Josh had said yes to in front of him again (22 Dec, hone-chat)."""
+    return (COMMS / ch / "tasks" / f"{tid}-r"[:120]).is_dir()
+
+
 def open_item(ch, tid):
     """Whether a card's item still waits: a request until it is answered or ended, a hand-in until it is
     reviewed after its newest revision or ended (13 Dec: every hand-in read as closed, so Josh's answers
@@ -2767,6 +2774,8 @@ def card_over(ch, q, first):
     if kind in ("ask", "engine-policy", "adversary") and tid and (COMMS / ch / "tasks" / tid).is_dir() \
             and not open_item(ch, tid):
         return "The request behind it is finished or withdrawn."
+    if qid.startswith("tap-") and tid and routed(ch, tid):
+        return "This work was already given to an agent. Nothing to decide."
     if first and first != qid:
         return f"The same request as {first}."
     return ""
