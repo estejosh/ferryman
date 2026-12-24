@@ -102,3 +102,6 @@ calendar.json, drafts.json, voice/ (TTS output, deleted after 30 days).
 - Browser admit: `POST /api/phone/web` `{signer_key, encryption_key}` on the home dashboard with the
   master's session (from the phone, fingerprint); `DELETE` revokes. AskList carries `key_list` so the
   browser learns the home keys.
+  The browser takes that list only with the master's signature, never one older than it holds. The
+  master's public key is `master.json` beside the page, written by the deployer from the fleet folder
+  (`{"name", "public_key"}`), so it never comes from the relay. Without it nothing is sent.
