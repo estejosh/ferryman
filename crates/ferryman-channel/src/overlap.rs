@@ -709,6 +709,7 @@ pub(crate) mod tests {
             run: "r".into(),
             pid: 1,
             at: old,
+            activity: None,
         };
         crate::write_heartbeat(route, &beat).unwrap();
     }
@@ -992,6 +993,7 @@ pub(crate) mod tests {
             run: "r".into(),
             pid: 1,
             at: long_ago,
+            activity: None,
         };
         crate::write_heartbeat(&f.route, &beat).unwrap();
         assert!(claim_hold(&f.route, &wanted).unwrap().is_none());
