@@ -64,6 +64,47 @@ pub struct AskList {
     pub settled: Vec<String>,
 }
 
+/// Times only, left readable in front of the sealed list: the phone's background check has no
+/// key that opens the list without Josh's fingerprint, so this is all it can go by to alert him
+/// while the app is closed. It tells the relay when something came, never what.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct News {
+    /// Unix seconds of the newest concierge line worth an alert (0: none). A `notice` ("X is
+    /// done") is not one: it waits in the chat.
+    pub chat: i64,
+    /// Whether that line is the morning brief.
+    pub brief: bool,
+    /// Unix seconds of the newest open ask (0: none).
+    pub ask: i64,
+}
+
+fn news(asks: &AskList) -> News {
+    let newest = asks
+        .chat
+        .iter()
+        .filter(|l| l.who != "josh" && l.kind != "notice")
+        .filter_map(|l| Some((DateTime::parse_from_rfc3339(&l.at).ok()?.timestamp(), l)))
+        .max_by_key(|(at, _)| *at);
+    News {
+        chat: newest.as_ref().map_or(0, |(at, _)| *at),
+        brief: newest.is_some_and(|(_, l)| l.kind == "brief"),
+        ask: asks
+            .asks
+            .iter()
+            .map(|a| a.asked_at.timestamp())
+            .max()
+            .unwrap_or(0),
+    }
+}
+
+/// What goes in the `asks` mailbox. `news` stays first: the phone reads only the first bytes.
+#[derive(Serialize)]
+struct AskBlob {
+    news: News,
+    #[serde(flatten)]
+    sealed: Sealed,
+}
+
 /// What the phone seals to the home machines: one signed answer.
 ///
 /// The phone signs `answer` with its Keystore key over the v2 answer payload:
@@ -350,7 +391,10 @@ pub async fn sync_once(home: &Home, base: &str) -> Result<Report> {
             .send(
                 "PUT",
                 &format!("/v1/asks/{machine}"),
-                serde_json::to_vec(&sealed)?,
+                serde_json::to_vec(&AskBlob {
+                    news: news(&asks),
+                    sealed,
+                })?,
             )
             .await?;
         if status != 204 {
@@ -1339,6 +1383,31 @@ mod tests {
     }
 
     #[test]
+    fn news_is_the_newest_line_worth_an_alert() {
+        let line = |who: &str, kind: &str, at: &str| ChatLine {
+            who: who.into(),
+            kind: kind.into(),
+            at: at.into(),
+            ..ChatLine::default()
+        };
+        let mut list = ask_list("beastly", &[]);
+        assert_eq!(news(&list), News::default());
+        list.chat = vec![
+            line("concierge", "chat", "1970-01-01T00:00:10+00:00"),
+            line("concierge", "brief", "1970-01-01T00:00:20+00:00"),
+            line("concierge", "notice", "1970-01-01T00:00:30+00:00"),
+            line("josh", "chat", "1970-01-01T00:00:40+00:00"),
+            line("concierge", "chat", "not a time"),
+        ];
+        let expected = News {
+            chat: 20,
+            brief: true,
+            ask: 0,
+        };
+        assert_eq!(news(&list), expected);
+    }
+
+    #[test]
     fn the_chat_payload_is_the_documented_text() {
         let message = ChatMessage {
             id: "0123456789abcdef0123456789abcdef".into(),
@@ -1505,6 +1574,14 @@ mod tests {
         let sealed: Sealed = serde_json::from_slice(&blob).unwrap();
         let asks: AskList =
             serde_json::from_slice(&relay::open(&sealed, &phone_enc).unwrap()).unwrap();
+        // Readable without a key, in the first bytes: when the reply came, and nothing of it.
+        let head = String::from_utf8_lossy(&blob[..64]).into_owned();
+        assert!(head.starts_with("{\"news\":{\"chat\":"), "{head}");
+        assert_eq!(news(&asks).chat, {
+            let at = &asks.chat.last().unwrap().at;
+            DateTime::parse_from_rfc3339(at).unwrap().timestamp()
+        });
+        assert!(!String::from_utf8_lossy(&blob).contains("Hone is quiet"));
         let said: Vec<(&str, &str, &str)> = asks
             .chat
             .iter()
