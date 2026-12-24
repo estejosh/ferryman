@@ -17,8 +17,11 @@ data class ChatLine(
     val buttons: List<ChatButton> = emptyList(),
 ) {
     val mine get() = who == "josh"
-    /** The same line from two home machines is one line. */
-    val key get() = "$order|$who|$at"
+    /**
+     * The same line from two home machines is one line. Josh's message is its order: each machine
+     * gives it its own time, so by time one message showed twice, "Answered" and "Sent" (23 Dec).
+     */
+    val key get() = if (mine && order.isNotEmpty()) "$order|$who" else "$order|$who|$at"
 }
 
 /** The chat wire format. Pure: no Keystore, no network, so a plain JVM test checks it. */

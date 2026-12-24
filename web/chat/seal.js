@@ -58,6 +58,21 @@ export const requestPayload = (method, pathAndQuery, body, at) =>
 export const chatPayload = ({ id, by, sent_at, text }, audio) =>
   `ferryman-chat-v1\n${id}\n${by}\n${sent_at}\n${sha256hex(text)}\n${sha256hex(audio ?? new Uint8Array(0))}`;
 
+const RANK = { sent: 1, read: 2, answered: 3 };
+/**
+ * The chat of every home machine's list as one, oldest first. Josh's message is its order: each
+ * machine gives it its own time. The furthest state wins (same as Chat.kt show).
+ */
+export function mergeChat(lists) {
+  const map = new Map();
+  for (const l of lists) for (const c of l.chat ?? []) {
+    const key = c.who === 'josh' && c.order ? `josh|${c.order}` : `${c.who}|${c.at}|${c.text}`;
+    const old = map.get(key);
+    if (!old || (RANK[c.state] ?? 0) >= (RANK[old.state] ?? 0)) map.set(key, c);
+  }
+  return [...map.values()].sort((a, b) => Date.parse(a.at) - Date.parse(b.at));
+}
+
 /** RFC 3339 UTC, whole seconds, +00:00 suffix. */
 export const nowRfc3339 = (d = new Date()) => d.toISOString().slice(0, 19) + '+00:00';
 

@@ -79,6 +79,22 @@ class ChatTest {
         assertEquals("QQ==", shown[0].audio); assertEquals("words", shown[0].transcript)
     }
 
+    @Test fun oneMessageFromTwoHomeMachinesIsOneBubble() {
+        // 23 Dec, as the two machines sent it: grouchly from its conversation, beastly from the order.
+        val grouchly = listOf(
+            ChatLine("josh", "what's going on with hone?", "2026-12-24T02:55:50+00:00", "app-1", "answered"),
+            ChatLine("concierge", "Quiet.", "2026-12-24T02:55:56+00:00", "app-1", "answered"),
+        )
+        val beastly = listOf(ChatLine("josh", "what's going on with hone?", "2026-12-24T02:55:55.373499100+00:00", "app-1", "sent"))
+        for (lists in listOf(listOf(grouchly, beastly), listOf(beastly, grouchly))) {
+            val shown = Chat.show(lists, emptyList())
+            assertEquals(listOf("josh", "concierge"), shown.map { it.who })
+            assertEquals("answered", shown[0].state)
+        }
+        // Really sent twice: two orders, two bubbles.
+        assertEquals(2, Chat.show(listOf(beastly, listOf(beastly[0].copy(order = "app-2"))), emptyList()).size)
+    }
+
     @Test fun onlyNewConciergeLinesNotify() {
         val lines = listOf(
             ChatLine("concierge", "old", "2026-12-14T01:00:00+00:00"), ChatLine("concierge", "new", "2026-12-14T02:00:00+00:00"),

@@ -82,6 +82,14 @@ test('chat payload string, and a low-S DER signature that WebCrypto verifies', a
   out.stranger_public_hex = S.hex((await webKey()).pub);
 });
 
+test('one message told by two home machines is one line, with the furthest state', () => {
+  const g = { chat: [{ who: 'josh', text: 'hone?', at: '2026-12-24T02:55:50+00:00', order: 'app-1', state: 'answered' },
+    { who: 'concierge', text: 'Quiet.', at: '2026-12-24T02:55:56+00:00', order: 'app-1', state: 'answered' }] };
+  const b = { chat: [{ who: 'josh', text: 'hone?', at: '2026-12-24T02:55:55.373499100+00:00', order: 'app-1', state: 'sent' }] };
+  for (const lists of [[g, b], [b, g]]) assert.deepEqual(S.mergeChat(lists).map((l) => [l.who, l.state]), [['josh', 'answered'], ['concierge', 'answered']]);
+  assert.equal(S.mergeChat([b, { chat: [{ ...b.chat[0], order: 'app-2' }] }, {}]).length, 2, 'really sent twice');
+});
+
 test('an unadmitted browser key is refused by the relay key list (Rust `check` proves it)', async () => {
   // The browser cannot test the relay's key list; `vectors check` verifies each signature above
   // against a list holding some other key under the name phone-josh-web and refuses it.
