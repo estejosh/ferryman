@@ -73,7 +73,20 @@ async function relay(keys, method, path, body = new Uint8Array(0)) {
 }
 
 // ---------- chat ----------
-const state = { keys: null, xpriv: null, lines: [], pending: [], seen: new Map(), homes: [], admitted: false, timer: 0, busy: false };
+const state = { keys: null, xpriv: null, lines: [], pending: [], seen: new Map(), master: null, keyList: null, homes: [], admitted: false, timer: 0, busy: false };
+
+/**
+ * The home keys come sealed in the ask list, but anyone who knows this browser's public key, the
+ * relay too, can seal to it. So a list counts only with the master's signature, checked with the
+ * key this site was published with (master.json, from home, never from the relay).
+ */
+async function takeKeyLists(lists) {
+  state.master ??= await fetch('master.json').then((r) => (r.ok ? r.json() : null)).catch(() => null);
+  if (!state.master) return;
+  const best = S.newestKeyList(state.keyList, lists, state.master);
+  if (best && best !== state.keyList) { state.keyList = best; await put('key_list', best); }
+  state.homes = S.homesOf(best);
+}
 
 const takeLists = (lists) => { state.lines = S.mergeChat(lists); };
 
@@ -99,10 +112,8 @@ async function poll() {
     if (changed) {
       const lists = [...state.seen.values()].map((v) => v.list);
       takeLists(lists);
-      // The home keys: the home machines' own list of themselves, sealed to this browser in the ask list.
-      const homes = lists.flatMap((l) => (l.key_list?.keys ?? [])).filter((k) => k.role === 'home' && k.encryption_key).map((k) => k.encryption_key);
-      if (homes.length) { state.homes = [...new Set(homes)]; await put('homes', state.homes); }
     }
+    if (changed || !state.homes.length) await takeKeyLists([...state.seen.values()].map((v) => v.list.key_list));
     state.pending = state.pending.filter((p) => Date.now() - p.t < 120_000 && !state.lines.some((l) => l.who === 'josh' && l.at >= p.sent_at && (p.text ? l.text === p.text : true)));
     statusEl.textContent = '';
     render();
@@ -116,6 +127,7 @@ const unb64 = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
 const audioMime = (b) => (b[0] === 0x4f && b[1] === 0x67 ? 'audio/ogg' : b[0] === 0x1a && b[1] === 0x45 ? 'audio/webm' : 'audio/mpeg');
 
 async function send(text, audio, mime, seconds) {
+  if (!state.homes.length && [...state.seen.values()].some((v) => v.list.key_list)) { say('Not sent: this browser could not check that the home machines are really yours.', true); return false; }
   if (!state.homes.length) { say('Not connected to home yet. Wait for the first message from your concierge, then try again.', true); return false; }
   const env = { id: S.hex(crypto.getRandomValues(new Uint8Array(16))), text, sent_at: S.nowRfc3339(), by: BY };
   const raw = new Uint8Array(await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, state.keys.sign, S.utf8(S.chatPayload(env, audio))));
@@ -220,7 +232,8 @@ async function start() {
   try { await gate(); } catch { main.append(el('p', 'err card', 'Unlock this device to open the chat, then reload.')); return; }
   state.keys = await loadKeys();
   state.xpriv = await xPrivate(state.keys);
-  state.homes = (await get('homes')) ?? [];
+  state.keyList = (await get('key_list')) ?? null;
+  await takeKeyLists([]); // the kept list is checked again too
   state.admitted = !!(await get('admitted')); // confirmed again by the first poll
   render();
   $('mic').onclick = toggleMic;

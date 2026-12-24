@@ -629,13 +629,20 @@ def install_concierge(want):
             tmp = site + ".new"
             shutil.rmtree(tmp, ignore_errors=True)
             shutil.copytree(src, tmp, ignore=shutil.ignore_patterns("test"))
+            # The master's public key, for the browser to check the home key list with.
+            with open(f"{ROOT}/fleet/master.json") as f:
+                master = json.load(f)["master"]
+            with open(f"{ROOT}/fleet/agents/{master}.json") as f:
+                key = json.load(f)["public_key"]
+            with open(f"{tmp}/master.json", "w") as f:
+                json.dump({"name": master, "public_key": key}, f)
             shutil.rmtree(site + ".old", ignore_errors=True)
             if os.path.isdir(site):
                 os.replace(site, site + ".old")
             os.replace(tmp, site)
             shutil.rmtree(site + ".old", ignore_errors=True)
             log(f"concierge: PWA published from {want[:8]}")
-        except OSError as e:
+        except (OSError, ValueError, KeyError) as e:
             log(f"concierge: PWA not published for {want[:8]}: {e}")
     if not os.path.exists(f"{HOME}/.config/systemd/user/{CONCIERGE}") or not os.path.exists(f"{BUILD_DIR}/scripts/concierge.py"):
         return

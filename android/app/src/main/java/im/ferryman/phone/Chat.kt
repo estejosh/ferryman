@@ -107,12 +107,6 @@ object Chat {
         return (merged + local.filter { it.order !in homeOrders }).sortedBy { it.at }
     }
 
-    /** Concierge lines newer than [since] (RFC 3339), for one notification each. */
-    fun fresh(lines: List<ChatLine>, since: String): List<ChatLine> {
-        val s = runCatching { OffsetDateTime.parse(since).toInstant() }.getOrNull() ?: return emptyList()
-        return lines.filter { !it.mine && it.kind != "notice" && runCatching { OffsetDateTime.parse(it.at).toInstant() > s }.getOrDefault(false) }
-    }
-
     fun stateWords(l: ChatLine) = when (l.state) {
         "waiting" -> "Waiting for a home machine"
         "failed" -> "Not sent: too old"
@@ -121,11 +115,6 @@ object Chat {
         "answered" -> "Answered"
         else -> ""
     }
-}
-
-/** The key that opens the lists, kept in memory only while the app's process lives (never on disk). */
-object ChatKey {
-    @Volatile var key: ByteArray? = null
 }
 
 /** Josh's sent messages, kept on the phone: the outbox (not yet posted) and a week of what was sent. */

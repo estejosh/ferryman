@@ -95,12 +95,19 @@ class ChatTest {
         assertEquals(2, Chat.show(listOf(beastly, listOf(beastly[0].copy(order = "app-2"))), emptyList()).size)
     }
 
-    @Test fun onlyNewConciergeLinesNotify() {
-        val lines = listOf(
-            ChatLine("concierge", "old", "2026-12-14T01:00:00+00:00"), ChatLine("concierge", "new", "2026-12-14T02:00:00+00:00"),
-            ChatLine("concierge", "n", "2026-12-14T03:00:00+00:00", kind = "notice"), ChatLine("josh", "mine", "2026-12-14T04:00:00+00:00"),
+    @Test fun whatIsNewIsReadWithoutAnyKey() {
+        // The front of a list as home writes it (relay_sync.rs AskBlob), cut off mid-way.
+        val head = """{"news":{"chat":1766500000,"brief":true,"ask":1766400000},"format":"ferry-seal-v1","slots":[{"to":"ab"""
+        assertEquals(Relay.News(1766500000, true, 1766400000), Relay.parseNews(head))
+        // An older home machine says nothing, and a sealed list that only mentions it is not news.
+        assertEquals(null, Relay.parseNews("""{"format":"ferry-seal-v1","slots":[]}"""))
+        assertEquals(null, Relay.parseNews(""))
+        // Two machines: the newest line decides whether it is the brief; the newest ask is its own.
+        assertEquals(
+            Relay.News(30, false, 9),
+            Relay.newest(listOf(Relay.News(20, true, 9), Relay.News(30, false, 5))),
         )
-        assertEquals(listOf("new"), Chat.fresh(lines, "2026-12-14T01:30:00+00:00").map { it.text })
+        assertEquals(Relay.News(0, false, 0), Relay.newest(emptyList()))
     }
 
     @Test fun theBrowserCodeMatchesTheWebApp() {
