@@ -315,6 +315,24 @@ n_models = len(models)
 assert c.schedule_pass(T(18, 7, 5)) is None and len(models) == n_models, "only old cards: no brief"
 for f in [*hc.iterdir(), *hq.iterdir()]: f.unlink()
 
+# ---- mail and calendar: asked of n8n every 30 minutes; a failure keeps the last answer, a day of them is said
+reset()
+got = [None, {"inbox": [{"from": "Ana <ana@example.com>", "subject": "Lunch?", "snippet": "x", "thread_id": "th1"}], "calendar": []}]
+c.fetch_mail = lambda: got.pop(0)
+c._mail_tried[0] = 0.0; c.mail_pass()
+assert not (STATE / "inbox.json").exists(), "not set up yet: nothing written, nothing said"
+c.mail_pass(); assert len(got) == 1, "not again within 30 minutes"
+c._mail_tried[0] = 0.0; c.mail_pass()
+assert c.inbox()[0]["thread_id"] == "th1" and c.calendar() == []
+got[:] = [{"message": "Error in workflow"}]; c._mail_tried[0] = 0.0
+try:
+    c.mail_pass(); raise SystemExit("a bad answer must not be written")
+except RuntimeError:
+    assert c.inbox()[0]["thread_id"] == "th1"
+assert "mail:th1" in c.needs() and "mail-off" not in c.needs()
+old = c.now().timestamp() - 90000; os.utime(STATE / "inbox.json", (old, old))
+assert list(c.needs()) == ["mail-off"], "a day without mail: said once, and the old mail is not repeated"
+
 # ---- recipient rule
 reset()
 c.jwrite(STATE / "inbox.json", {"items": [{"from": "Ana Ruiz <ana@example.com>", "subject": "Hello evil@bad.com", "snippet": "mail zed@bad.com", "thread_id": "th1"}]})
