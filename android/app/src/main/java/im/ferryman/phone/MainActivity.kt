@@ -232,12 +232,13 @@ class MainActivity : AppCompatActivity() {
     private val main = Handler(Looper.getMainLooper())
     private var lastFingerprint = 0L
     private var notifOn by mutableStateOf(true)
+    /** Android lets Ferry check in the background; otherwise it holds alerts back for hours while the phone lies still. */
+    private var backgroundOn by mutableStateOf(true)
 
     /** Home is off and the asks came through the relay (ADR 0039); answers go back the same way. */
     private var relayMode by mutableStateOf(false)
     private var relayAsks: Map<String, Relay.Ask> = emptyMap()
     private var relayKey: ByteArray? = null
-        set(v) { field = v; ChatKey.key = v }
 
     // Chat (the concierge): 0 = Chat, 1 = Approvals. Chat opens first.
     private var tab by mutableIntStateOf(0)
@@ -272,6 +273,7 @@ class MainActivity : AppCompatActivity() {
         super.onResume()
         // Re-checked each time: the person may have just turned them on in Settings.
         notifOn = NotificationManagerCompat.from(this).areNotificationsEnabled()
+        backgroundOn = getSystemService(android.os.PowerManager::class.java).isIgnoringBatteryOptimizations(packageName)
         resumed = true
         Updater.showing = true
         updating = false
@@ -1513,7 +1515,25 @@ class MainActivity : AppCompatActivity() {
                             ) { refresh() }
                         }
                     }
-                    if (!notifOn) item { Box(side) { NotificationsOff() } }
+                    if (!notifOn) item {
+                        Box(side) {
+                            AlertsOff("Notifications are off, so Ferry can't buzz you when a helper asks.") {
+                                startActivity(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, packageName))
+                            }
+                        }
+                    }
+                    else if (!backgroundOn) item {
+                        Box(side) {
+                            AlertsOff("Alerts can come hours late while Ferry is closed. Let it check in the background.") {
+                                // Android's own yes/no dialog; the settings list where a phone lacks it.
+                                try {
+                                    startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:$packageName")))
+                                } catch (e: android.content.ActivityNotFoundException) {
+                                    startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                                }
+                            }
+                        }
+                    }
                     if (gap.any && !relayMode) item { Box(side) { GapCard() } }
                     if (shown.isEmpty() && !busy && !offline && error == null && updated != null) item { AllDone() }
                     items(cards, key = { it[0].key }) { Box(side.animateItem()) { ApprovalCard(it) } }
@@ -1666,16 +1686,14 @@ class MainActivity : AppCompatActivity() {
     }
 
     @Composable
-    private fun NotificationsOff() {
+    private fun AlertsOff(why: String, turnOn: () -> Unit) {
         Surface(color = Color(0xFF3B2A12), shape = RoundedCornerShape(16.dp), modifier = Modifier.fillMaxWidth()) {
             Row(Modifier.padding(start = 16.dp, end = 8.dp, top = 8.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                 Text(
-                    "Notifications are off, so Ferry can't buzz you when a helper asks.",
+                    why,
                     Modifier.weight(1f), color = Color.White, fontSize = 15.sp, lineHeight = 20.sp,
                 )
-                Button(onClick = {
-                    startActivity(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, packageName))
-                }) { Text("Turn on") }
+                Button(onClick = turnOn) { Text("Turn on") }
             }
         }
     }

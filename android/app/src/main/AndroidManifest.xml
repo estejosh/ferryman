@@ -8,6 +8,8 @@
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <!-- Without it Android asks before every update, however the app asks (15 Dec). -->
     <uses-permission android:name="android.permission.UPDATE_PACKAGES_WITHOUT_USER_ACTION" />
+    <!-- One yes/no from Android, so a phone lying still does not hold alerts back for hours. -->
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
     <!-- To offer "Open Tailscale" when the computer cannot be reached. -->
     <queries>
         <package android:name="com.tailscale.ipn" />

@@ -80,6 +80,14 @@ line, appended by concierge.py (Josh's message when it claims the order, its rep
 notice, brief, check-in and draft). Relay sync also shows chat orders not yet in that file as
 `state: sent`, and marks Josh's line `read` once claimed, `answered` once a result exists.
 
+## Alerts while the app is closed
+
+The blob a home machine PUTs to `/v1/asks/<machine>` starts with a readable `news` object, before the
+sealed fields: `{"news":{"chat":<unix s>,"brief":<bool>,"ask":<unix s>},"format":...}`. `chat` is the
+newest concierge line that is not a `notice`, `ask` the newest open ask, 0 for none. Opening a list needs
+Josh's fingerprint, so the Android background check (every 15 minutes) goes by these times alone, reading
+only the first 256 bytes with the poll key. The relay learns when something came, never what.
+
 ## Cadence
 
 Relay sync runs every 5 s while any concierge chat order is unanswered (up to 2 min after the

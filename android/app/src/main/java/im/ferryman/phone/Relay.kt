@@ -23,7 +23,7 @@ object Relay {
         val title: String = "", val body: String = "",
     )
 
-    private fun request(method: String, path: String, body: ByteArray = ByteArray(0), signed: Boolean = true): Pair<Int, ByteArray> {
+    private fun request(method: String, path: String, body: ByteArray = ByteArray(0), signed: Boolean = true, limit: Int = Int.MAX_VALUE): Pair<Int, ByteArray> {
         // Each signed request is taken once: a nonce keeps two identical ones apart.
         val full = if (signed) "$path?n=${UUID.randomUUID().toString().replace("-", "")}" else path
         val conn = (URL("$BASE$full").openConnection() as HttpURLConnection).apply {
@@ -42,8 +42,19 @@ object Relay {
             conn.outputStream.use { it.write(body) }
         }
         val code = conn.responseCode
-        val bytes = (if (code in 200..299) conn.inputStream else conn.errorStream)?.use { it.readBytes() } ?: ByteArray(0)
+        val bytes = (if (code in 200..299) conn.inputStream else conn.errorStream)?.let { stream ->
+            if (limit == Int.MAX_VALUE) stream.use { it.readBytes() }
+            // disconnect, not close: closing would first read the rest.
+            else try { head(stream, limit) } finally { conn.disconnect() }
+        } ?: ByteArray(0)
         return code to bytes
+    }
+
+    private fun head(stream: java.io.InputStream, limit: Int): ByteArray {
+        val buf = ByteArray(limit)
+        var n = 0
+        while (n < limit) { val got = stream.read(buf, n, limit - n); if (got < 0) break; n += got }
+        return buf.copyOf(n)
     }
 
     /** Names and times of the home machines' ask lists: enough to notice something new, no key needed. */
@@ -51,6 +62,34 @@ object Relay {
         val (code, body) = request("GET", "/v1/asks")
         if (code != 200) throw Api.Refused(code, "The relay said no (code $code).")
         return JSONArray(String(body))
+    }
+
+    /** When the newest concierge line and the newest ask came (unix seconds, 0: none). */
+    data class News(val chat: Long, val brief: Boolean, val ask: Long)
+
+    /** The readable `news` at the front of a list (relay_sync.rs `News`), or null from an older home. */
+    fun parseNews(head: String): News? {
+        val found = Regex("""^\{"news":(\{[^{}]*\})""").find(head) ?: return null
+        val o = try { JSONObject(found.groupValues[1]) } catch (e: Exception) { return null }
+        return News(o.optLong("chat"), o.optBoolean("brief"), o.optLong("ask"))
+    }
+
+    /** The newest of what every home machine says. */
+    fun newest(all: List<News>): News {
+        val chat = all.maxByOrNull { it.chat }
+        return News(chat?.chat ?: 0L, chat?.brief ?: false, all.maxOfOrNull { it.ask } ?: 0L)
+    }
+
+    /**
+     * What is new, with no key that opens anything: works with the app closed. Only the first
+     * bytes of each list are read: a list can be a megabyte and this runs every 15 minutes.
+     */
+    fun news(): News {
+        val slots = slots()
+        return newest((0 until slots.length()).mapNotNull { n ->
+            val (code, head) = request("GET", "/v1/asks/${slots.getJSONObject(n).getString("name")}", limit = 256)
+            if (code == 200) parseNews(String(head)) else null
+        })
     }
 
     /** Every home machine's list, opened once per change (a list is fetched again only when its time moved). */
