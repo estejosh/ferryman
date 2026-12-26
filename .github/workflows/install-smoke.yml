@@ -14,4 +14,19 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
-      - run: bash scripts/smoke-install.sh
+      # The output is kept as a file as well as in the log: the Actions *log* API answers
+      # 403 ("Must have admin rights") to the token the agents fixing these failures hold,
+      # while the *artifacts* API answers 200. Without this, a nightly failure here is a
+      # bare "step failed" and every fix is a guess. shell: bash makes windows-latest use
+      # Git Bash (its default is pwsh) and pipefail makes the step still fail when the
+      # script does.
+      - name: Run bash scripts/smoke-install.sh
+        shell: bash
+        run: set -o pipefail; bash scripts/smoke-install.sh 2>&1 | tee smoke-install.log
+      - name: Keep the smoke output where it can be read without admin rights
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: smoke-install-${{ matrix.os }}
+          path: smoke-install.log
+          if-no-files-found: warn
