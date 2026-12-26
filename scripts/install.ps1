@@ -61,8 +61,18 @@ try {
     }
     Say 'checksum verified'
 
-    Expand-Archive $zip -DestinationPath (Join-Path $work 'x') -Force
-    $exe = Get-ChildItem (Join-Path $work 'x') -Recurse -Filter 'ferry.exe' | Select-Object -First 1
+    # Not Expand-Archive: when pwsh (PowerShell 7) launches this script's child
+    # powershell.exe, PS 5.1 inherits pwsh's PSModulePath and Expand-Archive resolves to
+    # PS7's Microsoft.PowerShell.Archive module instead of the built-in one. That module's
+    # ExtractToDirectory call passes an overwrite argument .NET Framework's ZipFile has no
+    # overload for, failing every Windows install with "Cannot find an overload for
+    # 'ExtractToDirectory' and the argument count: 3". The .NET API directly sidesteps
+    # module resolution entirely.
+    $dest = Join-Path $work 'x'
+    New-Item -ItemType Directory -Force -Path $dest | Out-Null
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    [System.IO.Compression.ZipFile]::ExtractToDirectory($zip, $dest)
+    $exe = Get-ChildItem $dest -Recurse -Filter 'ferry.exe' | Select-Object -First 1
     if (-not $exe) { throw "ferryman: $asset did not contain ferry.exe" }
 
     New-Item -ItemType Directory -Force -Path $BinDir | Out-Null

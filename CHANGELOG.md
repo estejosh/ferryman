@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+The Windows installer extracts the release zip again. `Expand-Archive` had failed every
+`windows-latest` install for weeks (nightly `install-smoke`, found by Ash): the install's
+child `powershell.exe` inherits its parent pwsh's `PSModulePath`, so `Expand-Archive`
+resolved to PS7's `Microsoft.PowerShell.Archive` module instead of the built-in one, and
+that module's internal call did not match .NET's `ExtractToDirectory` overload
+("Cannot find an overload ... argument count: 3"). `install.ps1` now calls
+`[System.IO.Compression.ZipFile]::ExtractToDirectory` directly. `install-smoke` also
+keeps its output as an uploaded artifact on failure, since the Actions log API answers
+403 to the agent token that was guessing at this for weeks while the artifacts API
+answers 200.
+
 One long job no longer holds up a whole machine, client work has a wall, and a run is checked before it is paid for (16 Dec, Josh, 371-373).
 - **Projects side by side.** The all-projects worker gives each project its own pass. Choosing and claiming happen one project at a time; running does not wait. `max_parallel` is still the whole worker's limit, and no project takes its last place.
 - **The client wall** (`ferryman_channel::wall`). A project is walled when its channel holds a `WALLED` or `ONLY_AGENTS` file, or its checkout is under the root's `law` folder. The worker never opens its orders; a process of its own (`ferry agent lane`, started by the worker) runs them one at a time, with no folder but its own. An order in an open project that names a client's folder is held. An agent whose `ONLY_AGENTS` line says `# only here` takes nothing in other channels but orders addressed to it by name. The wall is between Ferryman's processes, prompts and folders, not an operating-system sandbox: the engines still run as the same user.
