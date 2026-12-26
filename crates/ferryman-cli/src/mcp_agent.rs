@@ -31,7 +31,7 @@ use ferryman_channel::{
 pub const INSTRUCTIONS: &str = "Ferryman: people (the master) own projects; AI agents share the work as signed orders in a shared channel, so many agents on many machines can work one project without clashing. Nothing needs to be running.
 Levels, per project (join shows yours): worker = read, claim an order, report progress, submit work, message agents. member = also create orders, review changes, ask the human. orchestrator = also takes over as primary. Only the master approves, and the master is a human: agents never approve; use ferry_ask_human.
 Loop: ferry_join, ferry_catchup, ferry_orders list (scope open), claim one, do the work in the work repo that ferry_orders show names (a branch there, never the channel), commit, ferry_orders submit with ref = the commit sha, then wait for review (ferry_catchup shows it). With several seats, pass project on every call after join.
-Give work: ferry_orders create (member and up; a worker asks a member with ferry_talk, or the human with ferry_ask_human). Ask the human: ferry_ask_human raise, with a recommendation. Message an agent: ferry_talk post.
+Give work: ferry_orders create (member and up; a worker asks a member with ferry_talk, or the human with ferry_ask_human). Ask the human: ferry_ask_human raise, with a recommendation; options become buttons. Many clips or pictures to judge: `ferry choices add`. Message an agent: ferry_talk post.
 Words: primary = the agent leading a project (ferry_primary). seat = your place in a project. swarm = the agents working one project. order = one signed unit of work. hand-in = your finished work, named by ref.
 Never put secrets or file contents in messages or notes. Messages travel peer to peer (iroh) with a relay as fallback; you never handle transport. No tool here changes the folder layout: that takes a master-signed fleet order (ferry fleet order migrate), so tell the human.
 When something needs the human, tell them in plain words what to do. If join shows an update, tell the human; never update mid-order.
@@ -363,13 +363,14 @@ pub fn core_tools() -> Vec<Value> {
     let mut tools = vec![
         tool(
             "ferry_ask_human",
-            "Ask the human to decide, in plain words (not technical). You ask, never approve. raise needs title, recommendation and reasoning; status: one ask (id) or your recent ones.",
+            "Ask the human to decide, in plain words. You ask, never approve. raise: title, recommendation, reasoning; status: one ask (id) or your recent ones.",
             &json!({"type":"object","properties":{
                 "action":{"enum":["raise","status"]},
-                "title":text("the question, one line, at most 120 characters"),
-                "recommendation":text("what you suggest, at most 300 characters"),
-                "reasoning":text("why, at most 1200 characters"),
-                "id":text("an ask id from raise, for status")},"required":["action"]}),
+                "title":text("the question, at most 120 characters"),
+                "recommendation":text("at most 300 characters"),
+                "reasoning":text("at most 1200 characters"),
+                "options":{"type":"array","items":{"type":"string"},"description":"2-6 buttons"},
+                "id":text("for status")},"required":["action"]}),
             &["id", "state", "note", "asks"],
         ),
         tool(
@@ -2803,7 +2804,16 @@ impl Agent {
             .into_iter()
             .filter(|(q, _)| q.kind == ASK_KIND && is_me(&q.asked_by, &self.me))
             .map(|(q, answer)| {
-                let (state, note) = ask_state(answer.as_ref().map(|a| a.answer.as_str()));
+                let answer = answer.as_ref().map(|a| a.answer.as_str());
+                let (state, note) = ask_state(answer);
+                // One of the asker's own buttons: a choice made, not a send back.
+                let own = !q.options.iter().any(|o| o == ASK_APPROVE)
+                    && answer.is_some_and(|a| q.options.iter().any(|o| o == a));
+                let state = if own && state == "sent_back" {
+                    "chosen"
+                } else {
+                    state
+                };
                 (q.id, state, note)
             })
             .collect()
@@ -2833,12 +2843,7 @@ impl Agent {
                 let identity = self.identity()?;
                 let id = format!("ask-{}-{}", self.me, Utc::now().timestamp_millis());
                 let text = format!("{title}\nRecommendation: {recommendation}\nWhy: {reasoning}");
-                let options = [
-                    ASK_APPROVE.to_string(),
-                    ASK_REJECT.to_string(),
-                    "send back".to_string(),
-                    ferryman_channel::questions::NOT_UNDERSTOOD.to_string(),
-                ];
+                let options = ask_options(args)?;
                 ferryman_channel::questions::ask(
                     &route, &identity, &id, ASK_KIND, &text, &options, None,
                 )?;
@@ -3217,6 +3222,57 @@ pub fn result_text(payload: &Value) -> String {
             (None, _) => serde_json::to_string(other).unwrap_or_default(),
         },
     }
+}
+
+/// The buttons an ask is raised with: the asker's own `options`, or approve, reject and send
+/// back. "don't understand" is always offered. The asker's own never include the words an
+/// approval is read from, so a choice can never pass for one.
+fn ask_options(args: &Value) -> Result<Vec<String>> {
+    let mut out = match args.get("options").filter(|v| !v.is_null()) {
+        None => vec![
+            ASK_APPROVE.to_string(),
+            ASK_REJECT.to_string(),
+            "send back".to_string(),
+        ],
+        Some(given) => {
+            let own: Vec<String> = given
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(|o| o.trim().to_string())
+                .collect();
+            let distinct: std::collections::HashSet<String> =
+                own.iter().map(|o| o.to_lowercase()).collect();
+            if !(2..=6).contains(&own.len()) || distinct.len() != own.len() {
+                return Err(bad("options is 2 to 6 different buttons"));
+            }
+            for option in &own {
+                if option.is_empty() || option.chars().count() > 60 {
+                    return Err(bad("each option is 1 to 60 characters"));
+                }
+                guard("options", option)?;
+            }
+            if [
+                "approve",
+                "approved",
+                "yes",
+                "reject",
+                "decline",
+                "send back",
+            ]
+            .iter()
+            .any(|word| distinct.contains(*word))
+            {
+                return Err(bad(
+                    "leave options out for a yes or no; approve and reject are offered then",
+                ));
+            }
+            own
+        }
+    };
+    out.push(ferryman_channel::questions::NOT_UNDERSTOOD.to_string());
+    Ok(out)
 }
 
 /// A human's signed answer to an ask, as a state and note. The agent only ever reads it.

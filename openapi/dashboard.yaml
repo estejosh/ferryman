@@ -1289,6 +1289,34 @@ paths:
       summary: One rank per project from Josh's board order (best place of its cards in Waiting on you, then Doing, then Next; 1 matters most), for the router; also written to <ferry root>/state/board-priorities.json on every save
       responses:
         '200': {description: saved_at and projects [{project, rank}]}
+  /api/choices:
+    get:
+      summary: Every set of things to judge, in every project here, unfinished first (docs/CHOICES.md)
+      responses:
+        '200': {description: waiting, sets (project, id, title, question, asked_by, asked_at, total, answered, done)}
+  /api/choices/{project}/{id}:
+    get:
+      summary: One set - its items with their buttons and files, and the answers so far
+      responses:
+        '200': {description: the set}
+        '404': {description: no such set or project}
+  /api/choices/{project}/{id}/file/{name}:
+    get:
+      summary: One clip, picture or video the set lists
+      responses:
+        '200': {description: the file}
+        '404': {description: not listed in the set, or not synced to this computer yet}
+  /api/choices/{project}/{id}/press:
+    post:
+      summary: Save one item's button, reasons and note ({"item","answer","reasons","note"}); all empty clears it
+      responses:
+        '200': {description: the set as GET returns it}
+        '400': {description: not one of the item's buttons or the set's reasons}
+  /api/choices/{project}/{id}/finish:
+    post:
+      summary: The person is finished with items left ({"finished":true}), or opens the set again
+      responses:
+        '200': {description: the set as GET returns it}
   /api/apps:
     get:
       summary: The apps this person added to the Apps page, each with its live status line, and the apps found in project repos (ferryman-app.json, docs/APP_PROTOCOL.md) that are not added yet
