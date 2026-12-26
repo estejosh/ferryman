@@ -7613,6 +7613,8 @@ mod tests {
     #[tokio::test]
     async fn choices_are_answered_with_their_buttons() {
         let dir = tempfile::tempdir().unwrap();
+        // Without this, a machine with a real ferry root lists its own projects instead.
+        ferryman_channel::licensing::use_machine_state_dir_per_thread(dir.path().join("state"));
         let route = Arc::new(test_route(dir.path()));
         let clips = tempfile::tempdir().unwrap();
         std::fs::write(clips.path().join("v1.mp3"), b"sound").unwrap();
