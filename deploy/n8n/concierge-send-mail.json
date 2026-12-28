@@ -1,4 +1,5 @@
 {
+ "id": "conciergeSend001",
  "name": "Concierge send mail",
  "nodes": [
   {
@@ -19,7 +20,7 @@
    "webhookId": "concierge-send-mail",
    "credentials": {
     "httpHeaderAuth": {
-     "id": "",
+     "id": "conciergeHook001",
      "name": "Concierge mail hook"
     }
    }
@@ -59,7 +60,7 @@
     "method": "GET",
     "url": "=https://gmail.googleapis.com/gmail/v1/users/me/threads/{{ $json.body.thread_id }}",
     "authentication": "predefinedCredentialType",
-    "nodeCredentialType": "gmailOAuth2",
+    "nodeCredentialType": "googleOAuth2Api",
     "options": {},
     "sendQuery": true,
     "queryParameters": {
@@ -87,9 +88,9 @@
     -120
    ],
    "credentials": {
-    "gmailOAuth2": {
-     "id": "joshGmail01",
-     "name": "Josh Gmail (export watcher)"
+    "googleOAuth2Api": {
+     "id": "conciergeGoogle1",
+     "name": "Google for the concierge (Josh)"
     }
    }
   },
@@ -110,7 +111,7 @@
     "method": "POST",
     "url": "https://gmail.googleapis.com/gmail/v1/users/me/messages/send",
     "authentication": "predefinedCredentialType",
-    "nodeCredentialType": "gmailOAuth2",
+    "nodeCredentialType": "googleOAuth2Api",
     "options": {},
     "sendBody": true,
     "specifyBody": "json",
@@ -124,9 +125,9 @@
     0
    ],
    "credentials": {
-    "gmailOAuth2": {
-     "id": "joshGmail01",
-     "name": "Josh Gmail (export watcher)"
+    "googleOAuth2Api": {
+     "id": "conciergeGoogle1",
+     "name": "Google for the concierge (Josh)"
     }
    }
   }
@@ -186,7 +187,8 @@
  },
  "active": false,
  "settings": {
-  "executionOrder": "v1"
+  "executionOrder": "v1",
+  "saveDataSuccessExecution": "none"
  },
  "meta": {
   "note": "POST /webhook/concierge-send-mail on 127.0.0.1:5678 only; header X-Concierge-Key checked by the 'Concierge mail hook' header-auth credential. The value is the channel secret CONCIERGE_MAIL_HOOK and is never in this file."

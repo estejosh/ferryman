@@ -82,6 +82,28 @@ test('chat payload string, and a low-S DER signature that WebCrypto verifies', a
   out.stranger_public_hex = S.hex((await webKey()).pub);
 });
 
+test('a key list counts only with the master signature, unchanged, and never an older one', () => {
+  const { list, master } = V.key_list;                    // signed by the Rust code
+  assert.ok(S.keyListHolds(list, master));
+  assert.deepEqual(S.homesOf(list), [list.keys[0].encryption_key]);
+  const changed = (f) => { const l = structuredClone(list); f(l); return l; };
+  const evil = 'ee'.repeat(32);
+  for (const bad of [
+    changed((l) => { l.keys[0].encryption_key = evil; }), // the relay swaps in its own key
+    changed((l) => { l.keys.push({ name: 'evil', role: 'home', public_key: evil, encryption_key: evil }); }),
+    changed((l) => { l.issued_at = '2030-01-01T00:00:00Z'; }),
+    changed((l) => { l.signature = ''; }), changed((l) => { delete l.signature; }), {}, null,
+  ]) assert.equal(S.keyListHolds(bad, master), false);
+  // Signed properly, but by someone else calling himself the master.
+  assert.equal(S.keyListHolds(V.key_list.forged, master), false);
+  assert.equal(S.keyListHolds(V.key_list.forged, { ...master, public_key: V.key_list.forger_public_hex }), true);
+  const newer = V.key_list.newer;
+  assert.equal(S.newestKeyList(null, [list, newer], master), newer);
+  assert.equal(S.newestKeyList(newer, [list], master), newer, 'an older list is not taken');
+  assert.equal(S.newestKeyList(null, [V.key_list.forged, undefined], master), null);
+  assert.equal(S.newestKeyList(list, [V.key_list.forged], master), list);
+});
+
 test('an unadmitted browser key is refused by the relay key list (Rust `check` proves it)', async () => {
   // The browser cannot test the relay's key list; `vectors check` verifies each signature above
   // against a list holding some other key under the name phone-josh-web and refuses it.

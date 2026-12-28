@@ -28,6 +28,17 @@ Josh asks for a reply: the model emits a `draft` action ("Hi <name>," first line
 
 A chat order with `files` voice.ogg or voice.webm: the file is checked against its sha256 (waited for up to 3 minutes while it syncs), transcribed locally with faster-whisper from `tools/concierge-venv` (`ferry gpu run --tenant concierge`, large-v3 when `ferry gpu status` says away, small otherwise, CPU small as fallback), and the transcript is the message and goes on Josh's ChatLine (`transcript`). If `voice_reply` is set or he says "answer by voice", the reply also becomes OGG/Opus through piper and ffmpeg (base64 `audio`, `duration_s`), only when under 2 minutes. Voice files older than 30 days are deleted. No cloud speech service.
 
-## n8n
+## Mail and calendar (n8n)
 
-`deploy/n8n/concierge-mail-calendar.json` writes `inbox.json` (Primary unread, 24 h: from, subject, 200-char snippet, thread id; never bodies) and `calendar.json` every 30 minutes to `/data/concierge/` in the n8n container (bind mount needed). `deploy/n8n/concierge-send-mail.json` is the send webhook. n8n holds no Google Calendar credential yet: the calendar nodes ship disabled.
+Every 30 minutes the concierge asks `GET http://127.0.0.1:5678/webhook/concierge-inbox` (`deploy/n8n/concierge-inbox.json`) and writes the answer to `inbox.json` (Primary unread, 24 h: from, subject, 200-char snippet, thread id; never bodies) and `calendar.json` (next 36 h). `deploy/n8n/concierge-send-mail.json` is the send webhook. Both check the header `X-Concierge-Key`. A failed read keeps the last answer; after a day without one the brief and the next check-in say so once.
+
+`python3 deploy/n8n/concierge_setup.py` on grouchly makes the shared key, the empty Google login and both workflows (off). No n8n restart, no container change; safe to run again.
+
+### Mail and calendar: what Josh does
+
+n8n holds no working Google login (23 Dec 2026): "Josh Gmail (export watcher)" is an empty entry, and there was never one for Calendar. One new login covers both, with three permissions: read mail, send mail, read calendar events.
+
+1. On beastly run `ssh -N -L 5678:127.0.0.1:5678 grouchly` and leave it open. n8n is then at http://localhost:5678. Google refuses the tailnet address, so sign in through this one.
+2. At https://console.cloud.google.com make a project and turn on the Gmail API and the Google Calendar API. On the consent screen choose External and publish it: while it says "Testing", Google ends the login every 7 days. Then make an OAuth client, type "Web application", with redirect address `http://localhost:5678/rest/oauth2-credential/callback`.
+3. In n8n, Credentials, "Google for the concierge (Josh)": paste the client ID and secret, press Sign in with Google, allow the three permissions. Google warns that the app is not verified; it is Josh's own.
+4. Switch on the workflows "Concierge inbox and calendar" and "Concierge send mail".

@@ -22,5 +22,66 @@
     ]
   },
   "x_public_hex": "13be4feaeaf204c7fd3358fc9c00721881d174278128227ec674f37f7fe97b6d",
-  "x_seed_hex": "0707070707070707070707070707070707070707070707070707070707070707"
+  "x_seed_hex": "0707070707070707070707070707070707070707070707070707070707070707",
+  "key_list": {
+    "forged": {
+      "issued_at": "2026-12-24T03:20:57.276412701Z",
+      "keys": [
+        {
+          "encryption_key": "13be4feaeaf204c7fd3358fc9c00721881d174278128227ec674f37f7fe97b6d",
+          "name": "beastly",
+          "public_key": "ed4928c628d1c2c6eae90338905995612959273a5c63f93636c14614ac8737d1",
+          "role": "home"
+        },
+        {
+          "name": "phone-josh-poll",
+          "public_key": "ed4928c628d1c2c6eae90338905995612959273a5c63f93636c14614ac8737d1",
+          "role": "delegate"
+        }
+      ],
+      "signature": "4c6557d5162082415ce92f2c9a389d179003d0058bdda9abfb3c13fd1bdade64930ffa540dc359b86616879f031e3cf2d7751b4f5d112180e65ef0487e80d006",
+      "signed_by": "josh"
+    },
+    "forger_public_hex": "1398f62c6d1a457c51ba6a4b5f3dbd2f69fca93216218dc8997e416bd17d93ca",
+    "list": {
+      "issued_at": "2026-12-24T03:20:57.225851295Z",
+      "keys": [
+        {
+          "encryption_key": "13be4feaeaf204c7fd3358fc9c00721881d174278128227ec674f37f7fe97b6d",
+          "name": "beastly",
+          "public_key": "ed4928c628d1c2c6eae90338905995612959273a5c63f93636c14614ac8737d1",
+          "role": "home"
+        },
+        {
+          "name": "phone-josh-poll",
+          "public_key": "ed4928c628d1c2c6eae90338905995612959273a5c63f93636c14614ac8737d1",
+          "role": "delegate"
+        }
+      ],
+      "signature": "647456c62c1acfe48f6f67cc7a7e5b7449cbc52d8ee3f0760191965825c6049cc63d37e4484b51bca2ba17a0a9f8ecbac2b3eeb3b81bab8390bee64ee08b0507",
+      "signed_by": "josh"
+    },
+    "master": {
+      "name": "josh",
+      "public_key": "fd1724385aa0c75b64fb78cd602fa1d991fdebf76b13c58ed702eac835e9f618"
+    },
+    "newer": {
+      "issued_at": "2026-12-24T03:20:57.276122392Z",
+      "keys": [
+        {
+          "encryption_key": "13be4feaeaf204c7fd3358fc9c00721881d174278128227ec674f37f7fe97b6d",
+          "name": "beastly",
+          "public_key": "ed4928c628d1c2c6eae90338905995612959273a5c63f93636c14614ac8737d1",
+          "role": "home"
+        },
+        {
+          "name": "phone-josh-poll",
+          "public_key": "ed4928c628d1c2c6eae90338905995612959273a5c63f93636c14614ac8737d1",
+          "role": "delegate"
+        }
+      ],
+      "signature": "4ab7b37f43bca790e75909cb1ebf80a79d8df2f2c736170d29a6281fecef37d7a1b3399a706c88a2c8a86e38eab81122c4c7ed979f458d36644dae91c6105c02",
+      "signed_by": "josh"
+    }
+  }
 }

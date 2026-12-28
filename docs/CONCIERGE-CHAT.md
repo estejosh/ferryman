@@ -80,6 +80,14 @@ line, appended by concierge.py (Josh's message when it claims the order, its rep
 notice, brief, check-in and draft). Relay sync also shows chat orders not yet in that file as
 `state: sent`, and marks Josh's line `read` once claimed, `answered` once a result exists.
 
+## Alerts while the app is closed
+
+The blob a home machine PUTs to `/v1/asks/<machine>` starts with a readable `news` object, before the
+sealed fields: `{"news":{"chat":<unix s>,"brief":<bool>,"ask":<unix s>},"format":...}`. `chat` is the
+newest concierge line that is not a `notice`, `ask` the newest open ask, 0 for none. Opening a list needs
+Josh's fingerprint, so the Android background check (every 15 minutes) goes by these times alone, reading
+only the first 256 bytes with the poll key. The relay learns when something came, never what.
+
 ## Cadence
 
 Relay sync runs every 5 s while any concierge chat order is unanswered (up to 2 min after the
@@ -102,3 +110,6 @@ calendar.json, drafts.json, voice/ (TTS output, deleted after 30 days).
 - Browser admit: `POST /api/phone/web` `{signer_key, encryption_key}` on the home dashboard with the
   master's session (from the phone, fingerprint); `DELETE` revokes. AskList carries `key_list` so the
   browser learns the home keys.
+  The browser takes that list only with the master's signature, never one older than it holds. The
+  master's public key is `master.json` beside the page, written by the deployer from the fleet folder
+  (`{"name", "public_key"}`), so it never comes from the relay. Without it nothing is sent.

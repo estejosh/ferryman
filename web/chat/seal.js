@@ -1,6 +1,6 @@
 // The relay's wire formats, byte for byte the same as ferryman_channel::relay and the
 // Android app's Seal.kt / Signer.kt. Pure (no DOM, no network) so `node --test` checks it.
-import { x25519 } from '@noble/curves/ed25519.js';
+import { ed25519, x25519 } from '@noble/curves/ed25519.js';
 import { chacha20poly1305 } from '@noble/ciphers/chacha.js';
 import { hkdf } from '@noble/hashes/hkdf.js';
 import { sha256 } from '@noble/hashes/sha2.js';
@@ -53,6 +53,30 @@ export function open(sealed, priv) {
 /** relay::request_payload: what a request to the relay signs. `body` is a Uint8Array. */
 export const requestPayload = (method, pathAndQuery, body, at) =>
   `ferry-relay-v1\n${method.toUpperCase()}\n${pathAndQuery}\n${sha256hex(body)}\n${at}`;
+
+/** relay::key_list_payload: Rust writes the time with +00:00 where the JSON has Z. */
+const keyListPayload = (list) =>
+  `ferry-relay-keys-v1\n${list.issued_at.replace(/Z$/, '+00:00')}\n` +
+  list.keys.map((k) => `${k.name}\n${k.role}\n${k.public_key}\n${k.encryption_key ?? '-'}\n`).join('');
+
+/** relay::key_list_holds: is this list signed by the master? `master` is {name, public_key}. */
+export function keyListHolds(list, master) {
+  try {
+    return list.signed_by.toLowerCase() === master.name.toLowerCase()
+      && new Set(list.keys.map((k) => k.name)).size === list.keys.length
+      && list.keys.every((k) => (k.role === 'home' || k.role === 'delegate') && /^[a-z0-9-]+$/.test(k.name)
+        && /^[0-9a-fA-F]+$/.test(k.public_key) && (k.encryption_key == null || /^[0-9a-fA-F]{64}$/.test(k.encryption_key)))
+      && ed25519.verify(unhex(list.signature), enc.encode(keyListPayload(list)), unhex(master.public_key), { zip215: false });
+  } catch { return false; }
+}
+
+/** The newest list the master signed, never older than `held`: an old one could bring back a removed machine. */
+export const newestKeyList = (held, lists, master) =>
+  [held, ...lists].filter((l) => l && keyListHolds(l, master))
+    .reduce((best, l) => (!best || Date.parse(l.issued_at) > Date.parse(best.issued_at) ? l : best), null);
+
+/** Whom to seal to: the home machines on a list. */
+export const homesOf = (list) => (list?.keys ?? []).filter((k) => k.role === 'home' && k.encryption_key).map((k) => k.encryption_key);
 
 /** The ChatEnvelope signing payload (PROTOCOL.md). `audio` is the decoded bytes or null. */
 export const chatPayload = ({ id, by, sent_at, text }, audio) =>

@@ -14,6 +14,8 @@ import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.Worker
 import androidx.work.WorkerParameters
+import java.time.Instant
+import java.time.OffsetDateTime
 import java.util.concurrent.TimeUnit
 
 /**
@@ -31,24 +33,27 @@ class ApprovalsWorker(ctx: Context, params: WorkerParameters) : Worker(ctx, para
         } catch (e: Exception) { /* next time */ }
         val header = Vault.notifyHeader(c) ?: return Result.success()
         val nm = c.getSystemService(NotificationManager::class.java)
-        try {
+        // Through the relay, so it works away from home and with the app closed.
+        val news = if (!Signer.ready(c)) null else try {
             Outbox.flush(c)
-            conciergeNew(c, nm)
-        } catch (e: Exception) { /* next time */ }
+            Relay.news().also { conciergeNew(c, nm, it) }
+        } catch (e: Exception) { null /* next time */ }
         nm.createNotificationChannel(
             NotificationChannel(CHANNEL, "Waiting for your approval", NotificationManager.IMPORTANCE_HIGH)
         )
         val items = try {
             Api.approvalsForNotify(Vault.ensureBase(c), header)
         } catch (e: Exception) {
-            // Home is off: the relay still says whether a home machine left new asks. The
-            // asks stay sealed until Josh opens the app with his fingerprint.
-            if (Signer.ready(c) && relayHasNew(c, nm)) return Result.success()
+            // Home is out of reach: the relay still says whether a new ask came. It stays
+            // sealed until Josh opens the app with his fingerprint.
+            if (news != null) { relayAsk(c, nm, news); return Result.success() }
             quiet(c, nm)
             return Result.retry()
         }
         // Heard from the computer: any "can't reach" warning is stale.
         Vault.setLastHeard(c, System.currentTimeMillis())
+        // Told of these below: the relay does not say them again when home goes out of reach.
+        if (news != null) c.getSharedPreferences("ferry", Context.MODE_PRIVATE).edit().putLong("relay_at", news.ask).apply()
         nm.cancel(QUIET_ID)
         val seen = Vault.seen(c)
         val now = mutableSetOf<String>()
@@ -95,59 +100,48 @@ class ApprovalsWorker(ctx: Context, params: WorkerParameters) : Worker(ctx, para
     }
 
     /**
-     * One notification for each new concierge message (and the 07:00 brief), tap opens Chat.
-     * The lists are sealed under a key that needs a fingerprint, so this can read them only
-     * while the app's process still holds the key it opened (ChatKey, memory only, never
-     * on disk); once Android ends the process, the phone cannot read them in the background.
+     * One notification when the concierge wrote (or the 07:00 brief came), tap opens Chat. The
+     * words stay sealed until Josh opens the app: this knows only that there is something.
      */
-    private fun conciergeNew(c: Context, nm: NotificationManager) {
-        val key = ChatKey.key ?: return
+    private fun conciergeNew(c: Context, nm: NotificationManager, news: Relay.News) {
+        if (news.chat == 0L) return
         val prefs = c.getSharedPreferences("ferry", Context.MODE_PRIVATE)
-        val lines = Relay.fetch(key, emptyMap()).second.filter { !it.mine }
+        // The app moves this mark too, for what Josh already read on the screen.
         val since = prefs.getString("chat_notified", null)
-        val newest = lines.maxOfOrNull { it.at } ?: return
-        prefs.edit().putString("chat_notified", newest).apply()
+            ?.let { runCatching { OffsetDateTime.parse(it).toEpochSecond() }.getOrNull() }
+        if (since != null && news.chat <= since) return
+        prefs.edit().putString("chat_notified", Instant.ofEpochSecond(news.chat).toString()).apply()
         // The first look only sets the mark: an old conversation is not news.
         if (since == null) return
         nm.createNotificationChannel(NotificationChannel(CHAT, "Your concierge", NotificationManager.IMPORTANCE_HIGH))
         val open = PendingIntent.getActivity(c, CHAT.hashCode(), Intent(c, MainActivity::class.java).putExtra("tab", 0), PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
-        for (l in Chat.fresh(lines, since)) {
-            // The words stay in the app, behind the fingerprint.
-            val n = NotificationCompat.Builder(c, CHAT)
-                .setSmallIcon(R.drawable.ic_notify)
-                .setContentTitle(if (l.kind == "brief") "Your morning brief" else "Your concierge wrote")
-                .setContentText("Tap to read it")
-                .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
-                .setContentIntent(open)
-                .setAutoCancel(true)
-            try { nm.notify(l.key.hashCode(), n.build()) } catch (e: SecurityException) { /* not allowed yet */ }
-        }
+        val n = NotificationCompat.Builder(c, CHAT)
+            .setSmallIcon(R.drawable.ic_notify)
+            .setContentTitle(if (news.brief) "Your morning brief" else "Your concierge wrote")
+            .setContentText("Tap to read it")
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+            .setContentIntent(open)
+            .setAutoCancel(true)
+        try { nm.notify(CHAT.hashCode(), n.build()) } catch (e: SecurityException) { /* not allowed yet */ }
     }
 
-    /**
-     * Whether a home machine left a newer ask list on the relay than last time; if so, one
-     * notification. Only times are read: the lists stay sealed until the app is opened.
-     */
-    private fun relayHasNew(c: Context, nm: NotificationManager): Boolean {
-        val slots = try { Relay.slots() } catch (e: Exception) { return false }
-        val newest = (0 until slots.length()).maxOfOrNull { slots.getJSONObject(it).optLong("at") } ?: 0L
+    /** Home cannot be reached, but the relay holds an ask Josh was not told about: one notification. */
+    private fun relayAsk(c: Context, nm: NotificationManager, news: Relay.News) {
         val prefs = c.getSharedPreferences("ferry", Context.MODE_PRIVATE)
-        if (newest > prefs.getLong("relay_at", 0L)) {
-            prefs.edit().putLong("relay_at", newest).apply()
-            val open = PendingIntent.getActivity(
-                c, RELAY_ID, Intent(c, MainActivity::class.java).putExtra("tab", 1), PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
-            )
-            val n = NotificationCompat.Builder(c, CHANNEL)
-                .setSmallIcon(R.drawable.ic_notify)
-                .setContentTitle("Something may be waiting for you")
-                .setContentText("Your computers are off; open Ferry to see it through the relay.")
-                .setOnlyAlertOnce(true)
-                .setContentIntent(open)
-            try {
-                nm.notify(RELAY_ID, n.build())
-            } catch (e: SecurityException) { /* notifications not allowed yet */ }
-        }
-        return true
+        if (news.ask <= prefs.getLong("relay_at", 0L)) return
+        prefs.edit().putLong("relay_at", news.ask).apply()
+        val open = PendingIntent.getActivity(
+            c, RELAY_ID, Intent(c, MainActivity::class.java).putExtra("tab", 1), PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        val n = NotificationCompat.Builder(c, CHANNEL)
+            .setSmallIcon(R.drawable.ic_notify)
+            .setContentTitle("Ferry needs your answer")
+            .setContentText("Tap to read and answer")
+            .setContentIntent(open)
+            .setAutoCancel(true)
+        try {
+            nm.notify(RELAY_ID, n.build())
+        } catch (e: SecurityException) { /* notifications not allowed yet */ }
     }
 
     /** The phone has the internet but not the computer: say so once it has lasted, never fail silently. */
