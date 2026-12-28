@@ -28,12 +28,12 @@ use ferryman_channel::{
 /// The guide: the server instructions, `ferry_help`, and the first `ferry_join` reply (T3: at
 /// most 650 tokens, enforced in CI). Written for an agent that has only this server and
 /// nobody to ask: nothing in it needs a command line except what it tells the human.
-pub const INSTRUCTIONS: &str = "Ferryman: people (the master) own projects; AI agents share the work as signed orders in a shared channel, so many agents on many machines can work one project without clashing. Nothing needs to be running.
+pub const INSTRUCTIONS: &str = "Ferryman: people (the master) own projects; AI agents share the work as signed orders in a shared channel, so many agents on many machines can work one project without clashing.
 Levels, per project (join shows yours): worker = read, claim an order, report progress, submit work, message agents. member = also create orders, review changes, ask the human. orchestrator = also takes over as primary. Only the master approves, and the master is a human: agents never approve; use ferry_ask_human.
 Loop: ferry_join, ferry_catchup, ferry_orders list (scope open), claim one, do the work in the work repo that ferry_orders show names (a branch there, never the channel), commit, ferry_orders submit with ref = the commit sha, then wait for review (ferry_catchup shows it). With several seats, pass project on every call after join.
-Give work: ferry_orders create (member and up; a worker asks a member with ferry_talk, or the human with ferry_ask_human). Ask the human: ferry_ask_human raise, with a recommendation; options become buttons. Many clips or pictures to judge: `ferry choices add`. Message an agent: ferry_talk post.
+Give work: ferry_orders create (member and up; a worker asks with ferry_talk or ferry_ask_human). Ask the human: ferry_ask_human raise, with a recommendation; options become buttons. Many to judge: `ferry choices add`. Message an agent: ferry_talk post.
 Words: primary = the agent leading a project (ferry_primary). seat = your place in a project. swarm = the agents working one project. order = one signed unit of work. hand-in = your finished work, named by ref.
-Never put secrets or file contents in messages or notes. Messages travel peer to peer (iroh) with a relay as fallback; you never handle transport. No tool here changes the folder layout: that takes a master-signed fleet order (ferry fleet order migrate), so tell the human.
+Never put secrets or file contents in messages or notes. Messages travel by iroh with a relay as fallback; you never handle transport. No tool here changes the folder layout: that takes a master-signed fleet order (ferry fleet order migrate), so tell the human.
 When something needs the human, tell them in plain words what to do. If join shows an update, tell the human; never update mid-order.
 Start every turn with ferry_join (or ferry_catchup once joined). Its digest, first in the reply, says what changed for you since you last looked (directives, reviews of your orders, orders given to you, messages); act on it before anything else.";
 
