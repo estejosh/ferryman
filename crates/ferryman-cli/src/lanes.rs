@@ -163,7 +163,7 @@ pub(crate) enum CounterCommand {
     },
 }
 
-fn route_of(project: Option<&str>) -> Result<ProjectRoute> {
+pub(crate) fn route_of(project: Option<&str>) -> Result<ProjectRoute> {
     let cwd = std::env::current_dir().context("read the current directory")?;
     if let Some(project) = project {
         if let Ok(route) = ferryman_channel::route_for(&cwd)

@@ -29,6 +29,7 @@ use crate::operators::OperatorStore;
 mod allowance;
 mod apps;
 mod board;
+mod choices;
 mod licence;
 mod phones;
 mod setup;
@@ -481,6 +482,20 @@ pub fn router(state: DashboardState) -> Router {
         .route("/api/board", get(board::board_get))
         .route("/api/board/order", put(board::board_order_put))
         .route("/api/board/priorities", get(board::board_priorities))
+        .route("/api/choices", get(choices::choices_get))
+        .route("/api/choices/{project}/{id}", get(choices::choice_get))
+        .route(
+            "/api/choices/{project}/{id}/file/{name}",
+            get(choices::choice_file),
+        )
+        .route(
+            "/api/choices/{project}/{id}/press",
+            post(choices::choice_press),
+        )
+        .route(
+            "/api/choices/{project}/{id}/finish",
+            post(choices::choice_finish),
+        )
         .route("/api/apps", get(apps::apps_get))
         .route("/api/apps/add", post(apps::apps_add))
         .route("/api/apps/remove", post(apps::apps_remove))
@@ -7593,6 +7608,72 @@ mod tests {
             .unwrap()
     }
 
+    /// A set of voices is judged with its buttons: each press is saved, a word that is no
+    /// button is refused, and a press for a project that is not here lands nowhere.
+    #[tokio::test]
+    async fn choices_are_answered_with_their_buttons() {
+        let dir = tempfile::tempdir().unwrap();
+        // Without this, a machine with a real ferry root lists its own projects instead.
+        ferryman_channel::licensing::use_machine_state_dir_per_thread(dir.path().join("state"));
+        let route = Arc::new(test_route(dir.path()));
+        let clips = tempfile::tempdir().unwrap();
+        std::fs::write(clips.path().join("v1.mp3"), b"sound").unwrap();
+        let set: ferryman_channel::choices::Set = serde_json::from_value(json!({
+            "title": "Voices", "buttons": ["Keep", "Drop"],
+            "items": [{ "id": "v1", "title": "Voice 1", "files": ["v1.mp3"] }],
+        }))
+        .unwrap();
+        ferryman_channel::choices::put(&route, "voices", &set, clips.path()).unwrap();
+        let state = state(&route, false);
+        let app = router(state.clone());
+        let token = signed_in(&app, &state).await;
+        let base = format!("/api/choices/{}/voices", route.project_id);
+
+        assert_eq!(
+            get_json(&app, "/api/choices", Some(&token)).await["waiting"],
+            1
+        );
+        let press = |uri: String, body: &'static str| {
+            let (app, token) = (app.clone(), token.clone());
+            async move { post(&app, &uri, body, Some(&token)).await.status() }
+        };
+        let url = format!("{base}/press");
+        assert_eq!(
+            press(url.clone(), r#"{"item":"v1","answer":"Love it"}"#).await,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            press(
+                "/api/choices/elsewhere/voices/press".into(),
+                r#"{"item":"v1","answer":"Keep"}"#
+            )
+            .await,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            press(url, r#"{"item":"v1","answer":"Keep","note":"warm"}"#).await,
+            StatusCode::OK
+        );
+        let now = get_json(&app, &base, Some(&token)).await;
+        assert_eq!(now["answers"]["v1"]["answer"], "Keep");
+        assert_eq!(now["answers"]["v1"]["note"], "warm");
+        assert_eq!(now["answers"]["v1"]["by"], "alice");
+        assert_eq!(now["done"], true);
+
+        let clip = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("{base}/file/v1.mp3"))
+                    .header("x-ferryman-dashboard-token", &token)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(clip.headers()["content-type"], "audio/mpeg");
+    }
+
     /// POST carrying the one-time setup token, for bootstrap paths.
     async fn post_with_setup(
         app: &Router,
@@ -7674,6 +7755,9 @@ mod tests {
             "/api/test-builds",
             "/api/test-builds/x.apk",
             "/api/test-builds/x.apk/link",
+            "/api/choices",
+            "/api/choices/demo/s",
+            "/api/choices/demo/s/file/v1.mp3",
             "/dl/not-a-secret",
             "/dl/../api/tasks",
         ] {

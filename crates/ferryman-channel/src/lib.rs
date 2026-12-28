@@ -20,6 +20,7 @@ pub mod automerge;
 pub mod capability;
 pub mod cards;
 pub mod charon;
+pub mod choices;
 pub mod compaction;
 pub mod contract;
 pub mod conversation;
