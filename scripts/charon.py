@@ -1281,12 +1281,12 @@ def same_request(ch, tid):
                 best = other
     if not best:
         return None
-    ends = ends_at(td, f"{best}-r")
-    at = [c for c in ends if not stopped(td / c)]
+    at, halted = work_of(ch, best)
     done = [c for c in at if _accepted(ch, c) and not part_left(ch, c)]
-    if len(at) < len(ends) and len(done) == len(at):
+    given_up = [c for c in at if _accepted(ch, c) and c not in done and part_no(c) >= MAX_PARTS]
+    if (halted or given_up) and len(done) + len(given_up) == len(at):
         return None                                   # the earlier one, or a branch of it, was stopped: queue this one
-    if len(done) == len(ends):
+    if len(done) == len(at):
         said = result_text(ch, at[-1])
         return close(ch, tid, f"You asked this before and it is done. The answer then: {said[:900]}",
                      f"answered from {best}")
@@ -1305,11 +1305,16 @@ def _accepted(ch, tid):
     return False
 
 
+def part_no(tid):
+    """Which part of a split request this is, or 0."""
+    part = re.fullmatch(r".+-p(\d+)", tid)
+    return int(part.group(1)) if part else 0
+
+
 def part_left(ch, tid):
     """What an accepted part of a split request says is still to do, or "" when nothing is. A part that does
     not say is not quietly called finished."""
-    part = re.fullmatch(r".+-p(\d+)", tid)
-    if not part or int(part.group(1)) >= MAX_PARTS:
+    if not part_no(tid):
         return ""
     left = re.findall(r"^\W*LEFT:\s*(.+)$", result_text(ch, tid), re.M | re.I)
     rest = left[-1].strip(" `*.") if left else "the last part did not say; compare its work with the request"
@@ -1318,14 +1323,15 @@ def part_left(ch, tid):
 
 def first_ask(tid):
     """The request a given-out order came from: sent out again, moved or handed over, it is the same request."""
-    return re.sub(r"(-[rsmh])+$", "", tid)
+    return re.sub(r"(-[rsmhw])+$", "", tid)
 
 
 def ends_at(td, copy):
     """The orders that carry a given-out request now: `copy`, or what it became when it was sent out again
-    (-r), moved by the stuck check (-s) or to another machine (-m), handed over (-h), or split, where the
-    last part counts (-p1, -p2, ...)."""
-    nxt = [c for c in (f"{copy}{s}"[:120] for s in ("-r", "-s", "-m", "-h")) if c != copy and (td / c).is_dir()]
+    (-r), moved by the stuck check (-s) or to another machine (-m), handed over (-h), re-filed with checked
+    facts (-w), or split, where the last part counts (-p1, -p2, ...)."""
+    nxt = [c for c in dict.fromkeys(f"{copy}{s}"[:120] for s in ("-r", "-s", "-m", "-h", "-w"))
+           if c != copy and (td / c).is_dir()]
     part = 0
     while (td / f"{copy}-p{part + 1}").is_dir():
         part += 1
@@ -1338,6 +1344,16 @@ def stopped(tp):
     """Whether an order was stopped rather than finished."""
     names = os.listdir(tp)
     return any(n.startswith(GONE) for n in names) or killed(tp, names)
+
+
+def work_of(ch, tid):
+    """(going or finished, stopped): the orders that carry a given-out request now. A stopped one that a
+    later order took the place of is history, not a stop: 41 requests had their -r stopped for a -w."""
+    td = COMMS / ch / "tasks"
+    ends = ends_at(td, tid)
+    halted = [c for c in ends if stopped(td / c)]
+    going = [c for c in ends if c not in halted]
+    return going, [c for c in halted if not any(order_created(ch, g) > order_created(ch, c) for g in going)]
 
 
 STOP_GRACE_MIN, STOP_TELL_D = 10, 7      # wait this long in case it is moving on; older stops are history
@@ -1355,7 +1371,7 @@ def tell_stopped():
             who = order_json(ch, tid).get("issued_by") or "" if copy != tid and (td / copy).is_dir() else ""
             if not who or is_worker(who) or stopped(td / tid):
                 continue                                # a copy itself, or the asker's own request was stopped too
-            at = [c for c in ends_at(td, copy) if stopped(td / c)]
+            going, at = work_of(ch, tid)
             if not at:
                 continue
             by, why, when = "", "", None
@@ -1380,7 +1396,11 @@ def tell_stopped():
             ok, out = ferry("channel", "send", "--from", "charon", "--to", who, "--body",
                             caller_tag(order_text(ch, tid)) + f"Stopped, not done: {plain(order_text(ch, tid))} (your request "
                             f"{tid}). {by or 'Someone'} stopped it" + (f": {why[:400]}" if why else " and gave no reason")
-                            + ". Nobody is working on it now. If you still need it, file it again and say so.", ch=ch)
+                            + (". Another branch of it is still open, so do not file it again yet."
+                               if any(not _accepted(ch, c) or part_left(ch, c) and part_no(c) < MAX_PARTS for c in going) else
+                               ". Another branch of it is finished. If you still need this one, file it again and say so."
+                               if going else
+                               ". Nobody is working on it now. If you still need it, file it again and say so."), ch=ch)
             if ok:
                 mark_note(key)
             lines.append(f"{tid}: stopped, {who} told" if ok else f"{tid}: stopped, {who} not told ({out[-80:]})")

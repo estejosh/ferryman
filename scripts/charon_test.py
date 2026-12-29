@@ -412,11 +412,11 @@ for t_ in ("d3-r-r", "d3-r-s", "d3-r-m", "d3-r-h"):
 STOPS = "stops-ferryman"
 
 
-def sreq(tid, by="charon", files=None):
+def sreq(tid, by="charon", files=None, at="2026-12-28T10:00:00Z", task=""):
     d_ = charon.COMMS / STOPS / "tasks" / tid
     d_.mkdir(parents=True, exist_ok=True)
-    (d_ / "order.json").write_text(json.dumps({"id": tid, "issued_by": by, "created_at": "2026-12-28T10:00:00Z",
-                                               "payload": {"task": f"ask: [hone] paint the {tid.split('-')[0]} shed"}}))
+    (d_ / "order.json").write_text(json.dumps({"id": tid, "issued_by": by, "created_at": at, "payload": {
+        "task": f"ask: [hone] paint the {task or tid.split('-')[0]} shed"}}))
     for n, body in (files or {}).items():
         (d_ / n).write_text(json.dumps(body))
 
@@ -497,6 +497,29 @@ sreq("two2", "hone-chat")
      "payload": {"task": "ask: [hone] paint the two shed"}}))
 assert ("hone-chat", "two") in told_stopped()
 assert charon.same_request(STOPS, "two2") is None
+assert "Another branch of it is finished" in next(c[-1] for c in calls if "your request two)" in c[-1])
+# Third review (29 Dec). One branch still open: say so, and never that nobody has it.
+sreq("mix", "hone-chat", CLOSED); sreq("mix-r"); sreq("mix-r-r"); sreq("mix-r-s"); halt("mix-r-s")
+assert told_stopped() == [("hone-chat", "mix")]
+assert "still open" in calls[-1][-1] and "Nobody" not in calls[-1][-1], calls[-1][-1]
+# Re-filed as -w beside the stopped copy: that is where the work is, open or finished.
+later = "2026-12-28T11:00:00Z"
+sreq("ref", "hone-chat", CLOSED); sreq("ref-r"); halt("ref-r"); sreq("ref-w", at=later)
+sreq("ref2", "hone-chat", at="2026-12-28T12:00:00Z", task="ref")
+assert told_stopped() == []
+assert "same as ref" in charon.same_request(STOPS, "ref2")
+sreq("ref-w", files={"result.w.001.json": {"payload": {"output": "painted"}}, "review.charon.001.json": {"accepted": True}}, at=later)
+assert told_stopped() == [], "the stopped copy was replaced, and the work is done"
+assert "answered from ref" in charon.same_request(STOPS, "ref2")
+sreq("off", "hone-chat", CLOSED); sreq("off-r"); halt("off-r"); sreq("off-w", at=later); halt("off-w")
+assert told_stopped() == [("hone-chat", "off")], "both stopped"
+# Given up after the last part allowed: not done, so a repeat is queued.
+sreq("big", "hone-chat", CLOSED); sreq("big-r"); halt("big-r", "charon", "Split into smaller orders, starting with big-r-p1.")
+for n_ in range(1, charon.MAX_PARTS + 1):
+    sreq(f"big-r-p{n_}", files={"result.w.001.json": {"payload": {"output": "some\nLEFT: the roof"}},
+                                "review.charon.001.json": {"accepted": True}})
+sreq("big2", "hone-chat", at="2026-12-28T12:00:00Z", task="big")
+assert charon.same_request(STOPS, "big2") is None
 # Ids are cut at 120 letters, and so is the copy's.
 sreq("z" * 119, "hone-chat"); sreq("z" * 119 + "-"); halt("z" * 119 + "-")
 assert told_stopped() == [("hone-chat", "z" * 119)]
