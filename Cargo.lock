@@ -1791,6 +1791,7 @@ dependencies = [
  "blake3",
  "chrono",
  "ferryman-channel",
+ "ferryman-ops",
  "hex",
  "iroh",
  "rustls",

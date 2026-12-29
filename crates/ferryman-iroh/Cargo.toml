@@ -35,4 +35,5 @@ webpki-roots = "1"
 rustls = { version = "0.23.46", default-features = false, features = ["std", "ring"] }
 
 [dev-dependencies]
+ferryman-ops = { path = "../ferryman-ops" }
 tempfile = "3.20"

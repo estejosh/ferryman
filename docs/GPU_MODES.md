@@ -15,7 +15,10 @@ Who counts as present, in order (the reason shows in `ferry gpu status`):
 1. **Full stop** (`ferry gpu stop`, the dashboard's GPU page, Telegram `/gpustop`): nothing at
    all is granted, heavy or light, and tenant servers are stopped, until `ferry gpu go`
    (`/gpugo`, Resume). It is the file `GPU_STOP` in the ferryman channel, so it reaches every
-   machine. Grants already held run to their end.
+   machine. Lifting it writes `GPU FULL STOP LIFTED` into the file instead of deleting it:
+   the newest copy wins on every machine, so an old one cannot bring the stop back. To see
+   whether the stop is on, read `ferry gpu status`, not whether the file is there. Grants
+   already held run to their end.
 2. **Call**: an app has the microphone open (Windows privacy ConsentStore). Present, and
    nothing runs, light work included.
 3. **Full-screen app** in front (a game or a video, exclusive or borderless): present, input

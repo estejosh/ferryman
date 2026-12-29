@@ -399,13 +399,18 @@ pub fn state_dir() -> Option<PathBuf> {
     ferryman_channel::licensing::machine_state_dir().map(|dir| dir.join("gpu"))
 }
 
-/// The full stop's file in the home (`ferryman`) channel. While it is there no GPU work runs
-/// on any machine: nothing is granted, light or heavy, and tenant servers are stopped. One
+/// The full stop's file in the home (`ferryman`) channel. While it is there, and does not say
+/// [`LIFTED`], no GPU work runs on any machine: nothing is granted, light or heavy, and tenant
+/// servers are stopped. Lifting writes the file rather than deleting it: a deleted file says
+/// nothing to a machine that still has the old copy, and the iroh lane brought a lifted stop
+/// back from there three minutes later (29 Dec). Of two copies the newer always wins. One
 /// file in a synced channel, so the dashboard on one machine and Telegram on another flip
 /// the same switch. Its text is the note shown in `ferry gpu status`.
 // ponytail: unsigned, so anyone who can write the channel can flip it; sign it like FOCUS
 // if that ever matters. Grants already held run to their end: nothing is killed.
 pub const STOP_FILE: &str = "GPU_STOP";
+/// What the file says once the stop is lifted.
+const LIFTED: &str = "GPU FULL STOP LIFTED";
 
 fn stop_path() -> Option<PathBuf> {
     // Tests never see the real switch: with the GPU stopped, the lane tests waited for ever
@@ -419,21 +424,47 @@ fn stop_path() -> Option<PathBuf> {
 /// The full stop's note, when it is on.
 #[must_use]
 pub fn full_stop() -> Option<String> {
-    let note = fs::read_to_string(stop_path()?).ok()?;
+    read_stop(&stop_path()?)
+}
+
+/// The note in the stop file at `path`, when it is on. [`full_stop`] reads the home channel's.
+#[must_use]
+pub fn read_stop(path: &Path) -> Option<String> {
+    let note = fs::read_to_string(path).ok()?;
     let note = note.trim();
+    if note == LIFTED {
+        return None;
+    }
     Some(if note.is_empty() { "on" } else { note }.to_string())
 }
 
 /// Turn the full stop on (with a note: who, from where) or off.
 ///
 /// # Errors
-/// There is no home channel on this machine, or the file could not be written or removed.
+/// There is no home channel on this machine, or the file could not be written.
 pub fn set_full_stop(note: Option<&str>) -> Result<()> {
     let path = stop_path().context("no ferryman channel on this machine for the GPU switch")?;
-    match note {
-        Some(note) => fs::write(&path, format!("{note}\n"))?,
-        None if path.exists() => fs::remove_file(&path)?,
-        None => {}
+    write_stop(&path, note)
+}
+
+/// Write the stop file at `path`: on with a note, or lifted. It is always newer than the copy
+/// it replaces, even one from a machine whose clock is ahead, so no older copy wins over it.
+///
+/// # Errors
+/// The file could not be written.
+pub fn write_stop(path: &Path, note: Option<&str>) -> Result<()> {
+    let before = fs::metadata(path).and_then(|meta| meta.modified()).ok();
+    let text = match note.map(str::trim) {
+        Some(LIFTED) => "on",
+        Some(note) => note,
+        None => LIFTED,
+    };
+    let mut file = File::create(path)?;
+    std::io::Write::write_all(&mut file, format!("{text}\n").as_bytes())?;
+    if let Some(before) = before
+        && file.metadata()?.modified()? <= before
+    {
+        file.set_modified(before + Duration::from_secs(1))?;
     }
     Ok(())
 }
@@ -1577,6 +1608,28 @@ mod tests {
             "crashed a day ago"
         );
         assert!(!desk::mic_in_use("", now));
+    }
+
+    #[test]
+    fn a_lifted_stop_stays_on_file_and_is_newer_than_what_it_replaces() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(STOP_FILE);
+        assert_eq!(read_stop(&path), None, "never stopped");
+        write_stop(&path, Some("josh")).unwrap();
+        assert_eq!(read_stop(&path).as_deref(), Some("josh"));
+        // Written by a machine whose clock is an hour ahead.
+        let ahead = SystemTime::now() + Duration::from_secs(3600);
+        let file = fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(ahead).unwrap();
+        drop(file);
+        write_stop(&path, None).unwrap();
+        assert_eq!(read_stop(&path), None);
+        assert!(fs::metadata(&path).unwrap().modified().unwrap() > ahead);
+        write_stop(&path, Some("")).unwrap();
+        assert_eq!(read_stop(&path).as_deref(), Some("on"));
+        // A stop whose note is the lifted text is still a stop.
+        write_stop(&path, Some(LIFTED)).unwrap();
+        assert!(read_stop(&path).is_some());
     }
 
     #[test]

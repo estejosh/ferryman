@@ -796,6 +796,43 @@ async fn a_delete_is_not_undone_by_a_peer_that_still_has_the_file() {
 }
 
 #[tokio::test]
+async fn a_gpu_stop_and_its_lift_hold_on_both_machines() {
+    use ferryman_ops::gpu::{STOP_FILE, read_stop, write_stop};
+    let p = pair().await;
+    let (on_a, on_b) = (
+        p.a_demo.communications.join(STOP_FILE),
+        p.b_demo.communications.join(STOP_FILE),
+    );
+    // The mtime must move between writes, as it does between two presses of a button.
+    let pause = || std::thread::sleep(std::time::Duration::from_millis(20));
+    write_stop(&on_a, Some("josh: i need the card")).unwrap();
+    p.a.round().await;
+    assert!(
+        read_stop(&on_b).is_some(),
+        "the stop reaches the other machine"
+    );
+
+    // How it was lifted until 29 Dec: the file deleted. The other machine's copy came back.
+    fs::remove_file(&on_a).unwrap();
+    p.a.round().await;
+    assert!(read_stop(&on_a).is_some(), "a bare delete does not hold");
+
+    // Lifted on one machine, it is lifted on both, whichever of them starts the round.
+    for (here, there) in [(&on_a, &on_b), (&on_b, &on_a)] {
+        for note in [None, Some("josh: stop again")] {
+            pause();
+            write_stop(here, note).unwrap();
+            for _ in 0..2 {
+                p.b.round().await;
+                p.a.round().await;
+            }
+            assert_eq!(read_stop(here).as_deref(), note);
+            assert_eq!(read_stop(there).as_deref(), note);
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_newer_write_after_the_tombstone_survives() {
     let p = pair().await;
     let fang = AgentIdentity::load_or_create("fang", &p.a_demo.attachment).unwrap();

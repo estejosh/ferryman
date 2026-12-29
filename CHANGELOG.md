@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+A GPU pause or a lift now holds on every machine (29 Dec, Josh). Lifting the full stop deleted its file, and the iroh lane fetched the old copy back from the other machine three minutes later, so the card was stopped again. Lifting now writes `GPU FULL STOP LIFTED` into the file, newer than the copy it replaces, and the latest press wins everywhere: `ferry gpu go`, Telegram and the dashboard alike. A machine still on an older version reads a lifted stop as a stop until it updates.
+
 A hung command no longer looks like work (20 Dec, Josh).
 - **"Still running" is not progress.** Claude reports every 30 seconds that a tool is still running, and the stall guard counted that as output, so a hung command held its order until the overall limit, up to two hours. After `stall_secs` of nothing else the worker now logs a warning; after the new `tool_stall_secs` (default 3600, 0 = never) it kills the run as stuck. An engine that prints nothing at all is still killed at `stall_secs`.
 - **Heartbeats say what the run is doing**: `working`, `tool-running <name> <secs>s` or `silent <secs>s`, never the command itself. `ferry agent status` shows it.
