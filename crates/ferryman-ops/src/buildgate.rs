@@ -252,6 +252,14 @@ mod tests {
         first.try_lock_exclusive().unwrap();
         assert!(open().try_lock_exclusive().is_err());
         drop(first);
-        assert!(open().try_lock_exclusive().is_ok());
+        // A child another test is starting holds a copy of the lock until its exec, so the
+        // slot can come free a moment later.
+        assert!((0..100).any(|_| {
+            let free = open().try_lock_exclusive().is_ok();
+            if !free {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            free
+        }));
     }
 }

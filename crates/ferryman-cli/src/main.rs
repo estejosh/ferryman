@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 mod adversary;
+mod choices;
 mod enginepolicy;
 mod fleethome;
 mod fleetsetup;
@@ -604,6 +605,12 @@ enum Command {
         project: Option<String>,
         #[command(subcommand)]
         command: suggest::SuggestionsCommand,
+    },
+    /// Things for a person to judge with buttons on the dashboard, instead of typing: clips,
+    /// pictures, videos. `add` hands a set over, `answers` reads what was pressed.
+    Choices {
+        #[command(subcommand)]
+        command: choices::ChoicesCommand,
     },
     /// What this deployment counts as under the licence.
     License {
@@ -5489,6 +5496,7 @@ async fn run(cli: Cli) -> Result<()> {
         Command::Lane { command } => lane::command(command).await?,
         Command::Lanes { command } => lanes::command(command)?,
         Command::Counter { command } => lanes::counter_command(command)?,
+        Command::Choices { command } => choices::command(command)?,
         Command::Suggest { project, command } => suggest::suggest(project, command).await?,
         Command::Suggestions { project, command } => {
             suggest::suggestions(project, command).await?;

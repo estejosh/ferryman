@@ -7,6 +7,9 @@ A hung command no longer looks like work (20 Dec, Josh).
 - **Heartbeats say what the run is doing**: `working`, `tool-running <name> <secs>s` or `silent <secs>s`, never the command itself. `ferry agent status` shows it.
 - **A kill reaches everything the engine started**, not only the outer wrapper: the process tree on Windows, the process group elsewhere. On Linux and macOS, Ctrl-C on a worker run by hand therefore no longer stops the engine with it; the worker's next start cleans that up.
 - **A process left behind cannot hold the worker.** Once the engine has ended, its output pipes get five seconds to close.
+Buttons instead of typing (26 Dec, Josh). See docs/CHOICES.md.
+- **A Choices page on the dashboard.** `ferry choices add` hands over a set of clips, pictures or videos; the person hears one, presses a button and the next one plays. Quick reasons and a written note are optional, every press is saved at once, and `--pick-one` shows a few side by side. `ferry choices answers` gives the asker the result as JSON.
+- **Questions with their own buttons.** `ferry_ask_human` takes `options` (2 to 6), shown as buttons on the dashboard, the phone and Telegram. The answer comes back as state `chosen`, never as an approval.
 
 One long job no longer holds up a whole machine, client work has a wall, and a run is checked before it is paid for (16 Dec, Josh, 371-373).
 - **Projects side by side.** The all-projects worker gives each project its own pass. Choosing and claiming happen one project at a time; running does not wait. `max_parallel` is still the whole worker's limit, and no project takes its last place.

@@ -84,6 +84,12 @@ result = next(c for c in calls if c[:2] == ("channel", "submit"))
 assert "number 1 in its line" in result[result.index("--result") + 1]
 assert charon.ended(CH, "r1") and not any(i[2] == "r1" for i in charon.waiting())
 assert not any(i[2] == "r1-r" for i in charon.waiting()), "a routed order is not a request again"
+request("rs", "ask: [hone] a chat seat's request whose close was refused")
+assert any(i[2] == "rs" for i in charon.waiting())
+request("rs-r", "the copy an agent has")
+assert not any(i[2] == "rs" for i in charon.waiting()), "given to an agent: never asked about again (22 Dec)"
+for t_ in ("rs", "rs-r"):
+    __import__("shutil").rmtree(charon.COMMS / CH / "tasks" / t_)
 
 def routed(out):
     return "routed to Ichabod" in out or "routed to Crane" in out
@@ -1381,7 +1387,7 @@ import shutil  # noqa: E402
 shutil.rmtree(charon.COMMS)
 charon.card_title = REAL_TITLE
 PC = "demo-ferryman"
-for tid, extra in (("o-1", {}), ("o-1-r", {}), ("o-2", {"review.x.001.json": '{"accepted": true}'}),
+for tid, extra in (("o-1", {}), ("o-1-h", {}), ("o-4", {}), ("o-4-r", {}), ("o-2", {"review.x.001.json": '{"accepted": true}'}),
                    ("o-3", {"interrupt.charon.json": '{"action": "pause", "note": "later"}'})):
     d = charon.COMMS / PC / "tasks" / tid
     d.mkdir(parents=True)
@@ -1389,7 +1395,9 @@ for tid, extra in (("o-1", {}), ("o-1-r", {}), ("o-2", {"review.x.001.json": '{"
     for n, body in extra.items():
         (d / n).write_text(body)
 ask_card(PC, "tap-o-1", "Ship o-1 at 9f3ab12c", tid="o-1")
-ask_card(PC, "tap-o-1-r", "Ship o-1 again", tid="o-1-r", at="2026-12-15T02:00:00Z")
+ask_card(PC, "tap-o-1-h", "Ship o-1 again", tid="o-1-h", at="2026-12-15T02:00:00Z")
+ask_card(PC, "tap-o-4", "Given to an agent before he was asked", tid="o-4")        # 22 Dec, hone-chat
+assert charon.routed(PC, "o-4") and not charon.routed(PC, "o-4-r") and not charon.routed(PC, "o-1")
 ask_card(PC, "tap-o-2", "Already done", tid="o-2")
 ask_card(PC, "hw-o-3", "On hold", tid="o-3")
 ask_card(PC, "engine-hold-build-2026-w51", "no engine", kind="engine-policy")
@@ -1411,7 +1419,7 @@ calls.clear()
 replies[:] = [[{**good, "what": "Crane merges 9f3ab12c."}]]
 charon.cards()
 state = lambda q, ch=PC: charon.card_state(charon.COMMS / ch / "questions", q)  # noqa: E731
-assert [state(q) for q in ("tap-o-1-r", "tap-o-2", "engine-hold-build-2026-w51")] == ["closed"] * 3
+assert [state(q) for q in ("tap-o-1-h", "tap-o-2", "tap-o-4", "engine-hold-build-2026-w51")] == ["closed"] * 4
 assert state("tap-o-1") == "" and state("hw-o-3") == "", "jargon is not shown; a held order is not asked about"
 assert state("ask-9", "convergent-ferryman") == "plain" and "client words" not in asked[0][1], "no model reads client cards"
 replies[:] = [[good], [{"key": good["key"], "ok": False, "why": "what is a camera zoom for"}]]

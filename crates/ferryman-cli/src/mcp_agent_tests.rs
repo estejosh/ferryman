@@ -789,6 +789,43 @@ fn a_rejection_and_a_send_back_come_through_with_the_note() {
     assert_eq!(ok(&sent_back)["note"], "Use the smaller plan instead");
 }
 
+/// An ask can carry its own buttons; the answer comes back as the button pressed, and a
+/// button can never read as an approval.
+#[test]
+fn an_ask_with_its_own_buttons_comes_back_as_the_choice() {
+    let w = world();
+    let member = agent(&w, MEMBER);
+    let ask = |options: Value| {
+        json!({ "action": "raise", "title": "Which voice?", "recommendation": "Voice B",
+                "reasoning": "It is the warmest.", "options": options })
+    };
+    for options in [
+        json!(["Voice A"]),
+        json!(["Approve", "Voice B"]),
+        json!(["A", "a"]),
+    ] {
+        assert!(call(&member, "ferry_ask_human", ask(options))["isError"] == json!(true));
+    }
+    let id = ok(&call(
+        &member,
+        "ferry_ask_human",
+        ask(json!(["Voice A", "Voice B"])),
+    ))["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let question = ferryman_channel::questions::read(&w.route, &id).unwrap();
+    assert_eq!(question.options, ["Voice A", "Voice B", "don't understand"]);
+    ferryman_channel::questions::answer(&w.route, &id, "Voice A", OLD_PRIMARY, &w.master).unwrap();
+    let status = call(
+        &member,
+        "ferry_ask_human",
+        json!({ "action": "status", "id": id }),
+    );
+    assert_eq!(ok(&status)["state"], "chosen");
+    assert_eq!(ok(&status)["note"], "Voice A");
+}
+
 #[test]
 fn asking_refuses_secrets_and_oversize_reasoning() {
     let w = world();
