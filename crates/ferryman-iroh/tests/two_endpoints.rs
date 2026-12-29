@@ -795,6 +795,56 @@ async fn a_delete_is_not_undone_by_a_peer_that_still_has_the_file() {
     assert!(!b_demo.communications.join("claim.fang.json").exists());
 }
 
+/// The connection dies while the first project is being exchanged; the second is still synced
+/// in the same round, over a new one.
+#[tokio::test]
+async fn a_connection_lost_in_one_project_does_not_fail_the_ones_after_it() {
+    let dir = tempfile::tempdir().unwrap();
+    ferryman_channel::licensing::use_machine_state_dir_per_thread(
+        std::env::temp_dir().join(format!("ferryman-iroh-tests-{}", std::process::id())),
+    );
+    let (key_a, key_b) = (SecretKey::generate(), SecretKey::generate());
+    let lookup = MemoryLookup::new();
+    let a_end = endpoint(key_a.clone(), &lookup).await;
+    let b_end = endpoint(key_b.clone(), &lookup).await;
+    lookup.add_endpoint_info(addr(&a_end));
+    lookup.add_endpoint_info(addr(&b_end));
+    let mut routes = (Vec::new(), Vec::new());
+    for project in ["big", "small"] {
+        let a = route(&dir.path().join("a"), project);
+        let b = route(&dir.path().join("b"), project);
+        let fang = AgentIdentity::load_or_create("fang", &a.attachment).unwrap();
+        let wisp = AgentIdentity::load_or_create("wisp", &a.attachment).unwrap();
+        enrol(&a, &fang);
+        enrol(&a, &wisp);
+        for (who, key) in [(&fang, &key_a), (&wisp, &key_b)] {
+            ferryman_channel::transports::publish(&a, who, &endpoint_hex(&key.public()), None)
+                .unwrap();
+        }
+        copy_tree(&a.communications, &b.communications);
+        write(&a, "messages/m-1.json", "{}");
+        routes.0.push(a);
+        routes.1.push(b);
+    }
+    let small = routes.1[1].clone();
+    let a = Lane::new(a_end, routes.0, None, None);
+    let b = Lane::new(b_end.clone(), routes.1, None, None);
+    tokio::spawn(async move {
+        let first = b_end.accept().await.unwrap().await.unwrap();
+        let _stream = first.accept_bi().await;
+        first.close(9u32.into(), b"lost");
+        b.serve().await;
+    });
+
+    a.round().await;
+
+    assert!(small.communications.join("messages/m-1.json").exists());
+    let status = a.status();
+    let error = status.peers.values().next().unwrap().last_error.clone();
+    let error = error.expect("the lost project is still reported");
+    assert!(error.contains("big") && !error.contains("small"), "{error}");
+}
+
 #[tokio::test]
 async fn a_newer_write_after_the_tombstone_survives() {
     let p = pair().await;

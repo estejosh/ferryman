@@ -419,12 +419,14 @@ pub struct Lane {
     /// The channels served. Grows while the worker runs ([`Lane::add_project`]).
     projects: Mutex<Vec<ProjectRoute>>,
     own: String,
-    cache: Mutex<HashCache>,
+    cache: Arc<Mutex<HashCache>>,
     status: Mutex<Status>,
     status_file: Option<PathBuf>,
     /// The agents that run on this machine, so the lane knows when every one of them is a
     /// Worker and the channel is receive-only here. Empty (tests) means none are known.
     local_agents: Mutex<Vec<String>>,
+    /// This machine's state directory, to know the other lanes that run here.
+    machine: Mutex<Option<PathBuf>>,
     /// The relay map the endpoint was bound with, kept when public relays may be added to it
     /// later (`fallback_public_relays`): the endpoint shares it, so an entry added here is
     /// seen by iroh.
@@ -453,9 +455,10 @@ impl Lane {
             endpoint,
             projects: Mutex::new(projects),
             own,
-            cache: Mutex::new(HashCache::default()),
+            cache: Arc::new(Mutex::new(HashCache::default())),
             status_file,
             local_agents: Mutex::new(Vec::new()),
+            machine: Mutex::new(None),
             fallback_map: Mutex::new(None),
         })
     }
@@ -528,6 +531,15 @@ impl Lane {
             .into_iter()
             .map(|route| route.project_id)
             .collect()
+    }
+
+    /// Where this machine keeps its state. The other lanes found there are never dialled:
+    /// they serve the same folders.
+    pub fn set_machine_dir(&self, dir: PathBuf) {
+        *self
+            .machine
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(dir);
     }
 
     /// Say which agents run on this machine. A project in which all of them are Workers is
@@ -622,9 +634,17 @@ impl Lane {
     pub fn trusted(&self) -> BTreeMap<EndpointId, Peer> {
         let mut peers: BTreeMap<EndpointId, Peer> = BTreeMap::new();
         let projects = self.routes();
+        // Read each time: a second worker may have made its key since this one started.
+        let here = self
+            .machine
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_deref()
+            .map(crate::machine_endpoints)
+            .unwrap_or_default();
         for route in &projects {
             for record in ferryman_channel::transports::honoured_records(route) {
-                if record.endpoint_id == self.own {
+                if record.endpoint_id == self.own || here.contains(&record.endpoint_id) {
                     continue;
                 }
                 let Ok(bytes) = hex::decode(&record.endpoint_id) else {
@@ -741,7 +761,7 @@ impl Lane {
             return Ok(Outcome::default());
         };
         let (channel, rules) = (&share.dir, &share.rules);
-        let mut ours = self.scan(channel, rules);
+        let mut ours = self.scan(channel, rules).await?;
         // A file a honoured tombstone covers is not offered: deleting on one machine must
         // remove it everywhere, so the lane must not hand it back out.
         ours.retain(|path, entry| !share.tombstones.is_covered(path, &entry.hash, entry.mtime));
@@ -826,10 +846,7 @@ impl Lane {
         if let Some(relay) = &peer.relay {
             addr = addr.with_relay_url(relay.clone());
         }
-        let connection = tokio::time::timeout(CONNECT_TIMEOUT, self.endpoint.connect(addr, ALPN))
-            .await
-            .context("no answer")?
-            .context("connect")?;
+        let mut connection = self.connect(addr.clone()).await?;
         let mut totals = Outcome::default();
         let mut failures = Vec::new();
         let projects = self.routes();
@@ -837,6 +854,17 @@ impl Lane {
             peer.projects.contains(&route.project_id) || peer.bootstrap.contains(&route.project_id)
         }) {
             for share in self.shares(route, peer) {
+                // A connection lost in one project is not the end of the round: the ones
+                // after it get a new one. (28 Dec: one slow channel failed 31 others.)
+                if connection.close_reason().is_some() {
+                    match self.connect(addr.clone()).await {
+                        Ok(again) => connection = again,
+                        Err(error) => {
+                            failures.push(format!("{} and the rest: {error:#}", share.key));
+                            bail!("{}", failures.join("; "));
+                        }
+                    }
+                }
                 match self.sync_share(&connection, &share, &id).await {
                     Ok(Some((received, sent, version))) => {
                         totals.received += received;
@@ -860,6 +888,13 @@ impl Lane {
         }
     }
 
+    async fn connect(&self, addr: EndpointAddr) -> Result<Connection> {
+        tokio::time::timeout(CONNECT_TIMEOUT, self.endpoint.connect(addr, ALPN))
+            .await
+            .context("no answer")?
+            .context("connect")
+    }
+
     /// `None`: the other side does not share this project with us.
     async fn sync_share(
         &self,
@@ -868,7 +903,7 @@ impl Lane {
         id: &EndpointId,
     ) -> Result<Option<(u64, u64, Option<String>)>> {
         let (channel, rules) = (&share.dir, &share.rules);
-        let mut ours = self.scan(channel, rules);
+        let mut ours = self.scan(channel, rules).await?;
         // A file a honoured tombstone covers is not offered, so a deletion is never undone.
         ours.retain(|path, entry| !share.tombstones.is_covered(path, &entry.hash, entry.mtime));
         // What this side offers: everything it has, or - for a folder it only listens to -
@@ -940,12 +975,18 @@ impl Lane {
         }
     }
 
-    fn scan(&self, channel: &Path, rules: &Rules) -> BTreeMap<String, Entry> {
-        let mut cache = self
-            .cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        manifest::scan(channel, rules, &mut cache)
+    /// Off the async threads: a channel of 80,000 files takes long enough to read that the
+    /// connection it was read for, kept alive on those threads, was given up as idle.
+    async fn scan(&self, channel: &Path, rules: &Rules) -> Result<BTreeMap<String, Entry>> {
+        let cache = Arc::clone(&self.cache);
+        let (channel, rules) = (channel.to_path_buf(), rules.clone());
+        Ok(tokio::task::spawn_blocking(move || {
+            let mut cache = cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            manifest::scan(&channel, &rules, &mut cache)
+        })
+        .await?)
     }
 
     fn note(&self, id: &EndpointId, peer: &Peer, outcome: Result<Outcome>) {

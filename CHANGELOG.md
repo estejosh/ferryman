@@ -7,6 +7,9 @@ A hung command no longer looks like work (20 Dec, Josh).
 - **Heartbeats say what the run is doing**: `working`, `tool-running <name> <secs>s` or `silent <secs>s`, never the command itself. `ferry agent status` shows it.
 - **A kill reaches everything the engine started**, not only the outer wrapper: the process tree on Windows, the process group elsewhere. On Linux and macOS, Ctrl-C on a worker run by hand therefore no longer stops the engine with it; the worker's next start cleans that up.
 - **A process left behind cannot hold the worker.** Once the engine has ended, its output pipes get five seconds to close.
+- **Two workers on one machine no longer share one iroh endpoint** (28 Dec). beastly's own worker and SAM's both used the machine's key, so grouchly reached whichever answered and most channels were not carried in that round. The second worker now has a key and status of its own under `lanes/<agent>`.
+- **One slow channel no longer fails the iroh round for every project after it** (28 Dec). Channels are read off the threads that keep the connection alive, and a connection that is lost is opened again for the next project.
+
 Buttons instead of typing (26 Dec, Josh). See docs/CHOICES.md.
 - **A Choices page on the dashboard.** `ferry choices add` hands over a set of clips, pictures or videos; the person hears one, presses a button and the next one plays. Quick reasons and a written note are optional, every press is saved at once, and `--pick-one` shows a few side by side. `ferry choices answers` gives the asker the result as JSON.
 - **Questions with their own buttons.** `ferry_ask_human` takes `options` (2 to 6), shown as buttons on the dashboard, the phone and Telegram. The answer comes back as state `chosen`, never as an approval.

@@ -89,6 +89,51 @@ pub fn machine_dir() -> Result<PathBuf> {
     )
 }
 
+/// Where this worker's lane keeps its key and status, held for as long as the file lives.
+///
+/// The first worker on a machine takes the machine's own directory. A second one (SAM's, on
+/// beastly) gets `lanes/<agent>` in it, and so a key of its own: two endpoints with one key
+/// are one peer to everyone else, who then reaches whichever answered last and is told it
+/// does not serve most of the projects.
+///
+/// # Errors
+/// The lock file cannot be opened.
+pub fn lane_dir(machine_dir: &Path, agent: &str) -> Result<(PathBuf, fs::File)> {
+    let own = machine_dir
+        .join("lanes")
+        .join(ferryman_channel::canonical_agent_name(agent));
+    for dir in [machine_dir.to_path_buf(), own] {
+        fs::create_dir_all(&dir)?;
+        let path = dir.join("iroh.lock");
+        let lock = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)
+            .with_context(|| format!("open {}", path.display()))?;
+        if lock.try_lock().is_ok() {
+            return Ok((dir, lock));
+        }
+    }
+    bail!("another worker on this machine already runs the iroh lane as '{agent}'")
+}
+
+/// The endpoint ids of every lane on this machine: they share its folders, so there is
+/// nothing for them to exchange.
+#[must_use]
+pub fn machine_endpoints(machine_dir: &Path) -> Vec<String> {
+    let lanes = fs::read_dir(machine_dir.join("lanes"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path());
+    std::iter::once(machine_dir.to_path_buf())
+        .chain(lanes)
+        .filter_map(|dir| load_key(&dir).ok().flatten())
+        .map(|key| endpoint_hex(&key.public()))
+        .collect()
+}
+
 /// This machine's iroh secret key, if it has one. Never creates.
 ///
 /// # Errors
@@ -191,6 +236,35 @@ mod tests {
         let (again, created) = load_or_create_key(dir.path()).unwrap();
         assert!(!created);
         assert_eq!(first.public(), again.public());
+    }
+
+    #[test]
+    fn a_second_worker_on_a_machine_has_an_endpoint_of_its_own() {
+        let machine = tempfile::tempdir().unwrap();
+        let (first, held) = lane_dir(machine.path(), "ichabod-beastly-swarm").unwrap();
+        assert_eq!(
+            first,
+            machine.path(),
+            "one worker is the machine, as before"
+        );
+        let (second, _also_held) = lane_dir(machine.path(), "sam-own-ai").unwrap();
+        assert_ne!(first, second);
+        assert!(lane_dir(machine.path(), "sam-own-ai").is_err(), "not twice");
+        let (a, _) = load_or_create_key(&first).unwrap();
+        let (b, _) = load_or_create_key(&second).unwrap();
+        assert_ne!(a.public(), b.public());
+        let mut ids = machine_endpoints(machine.path());
+        ids.sort();
+        let mut both = vec![endpoint_hex(&a.public()), endpoint_hex(&b.public())];
+        both.sort();
+        assert_eq!(ids, both);
+
+        // Once the first has stopped, the next to start takes the machine's place.
+        drop(held);
+        assert_eq!(
+            lane_dir(machine.path(), "beastly").unwrap().0,
+            machine.path()
+        );
     }
 
     #[test]

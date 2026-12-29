@@ -531,7 +531,8 @@ impl WorkerLane {
         report: &impl Progress,
     ) -> Result<LiveLane> {
         let machine = ferryman_iroh::machine_dir()?;
-        let (key, _) = ferryman_iroh::load_or_create_key(&machine)?;
+        let (own, lock) = ferryman_iroh::lane_dir(&machine, self.identity.name())?;
+        let (key, _) = ferryman_iroh::load_or_create_key(&own)?;
         let (endpoint, fallback_map, shared_map) =
             ferryman_iroh::lane::bind_shared(&self.config, key).await?;
         let id = endpoint.id();
@@ -564,8 +565,9 @@ impl WorkerLane {
             endpoint,
             routes,
             self.config.all_relays().first().cloned(),
-            Some(machine.join(ferryman_iroh::STATUS_FILE)),
+            Some(own.join(ferryman_iroh::STATUS_FILE)),
         );
+        lane.set_machine_dir(machine);
         // Who this machine's worker is, so a Worker-level agent here listens to a channel
         // and publishes none of it (its writes go out through its hand-ins folder).
         lane.set_local_agents(vec![self.identity.name().to_owned()]);
@@ -583,6 +585,7 @@ impl WorkerLane {
             told_of_new_list: std::sync::atomic::AtomicBool::new(false),
             intermittent: self.config.intermittent_peers.clone(),
             reported_health: std::sync::atomic::AtomicBool::new(false),
+            _lock: lock,
         };
         #[cfg(feature = "hive-rescue")]
         crate::hive::start_in_worker(&lane, shared_map, live.identity_ref(), report);
@@ -607,6 +610,8 @@ pub(crate) struct LiveLane {
     intermittent: Vec<String>,
     /// This run has told the fleet folder where it stands at least once.
     reported_health: std::sync::atomic::AtomicBool,
+    /// Held while the lane runs: which endpoint this worker is (`ferryman_iroh::lane_dir`).
+    _lock: std::fs::File,
 }
 
 impl LiveLane {
