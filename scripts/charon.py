@@ -789,13 +789,15 @@ def handin_patch(ch, tid):
 # have it handed to me for me to fix it". Anything that needs fixing goes back to the worker with what to
 # do. Josh only decides: a change to an area only he approves, after its checks pass and the review finds
 # no fault, as one yes/no card. A rules change re-opens what the old rules gave him (CODE_RULES).
-CODE_RULES = 2
+CODE_RULES = 3
 AREAS = ((re.compile(r"secret|token|passw|credential|(^|[/_.-])keys?([/_.-]|$)|\.env\b", re.I), "secrets and keys"),
          (re.compile(r"sign", re.I), "signing"),
          (re.compile(r"auth|passkey", re.I), "sign-in"),
          (re.compile(r"(^|/)\.(github|forgejo|gitea|gitlab)/|(^|/)\.?ci[/.-]|release", re.I), "how releases are built"),
          (re.compile(r"deploy|selfheal|(^|/)install[^/]*\.(sh|ps1)$", re.I), "how it is deployed"),
          (re.compile(r"\.ferryman-gate\.toml$|access-policy", re.I), "the fleet's safety rules"))
+MONEY_PATH = re.compile(r"(^|[/_.-])(pay|pays|payments?|payouts?|payroll|billing|invoices?|wallets?|pricing|prices?|"
+                        r"checkout|stripe|clients?-data|legal|contracts?)([/_.-]|$)", re.I)
 SEND = {
     "elsewhere": ("Ferryman could not check this: the change is not where its checks run. Hand it in with "
                   "`ferry work hand-in` (a signed patch) so it can be checked. If it changed no code, say so "
@@ -851,7 +853,11 @@ def code_path(ch, tid, left=None):
     areas = sorted({name for f in files if SENSITIVE_PATH.search(f)
                     for name in [next((n for rx, n in AREAS if rx.search(f)), "a sensitive part of the system")]})
     decide = ", ".join(areas) or None
-    if tier(order_text(ch, tid)):
+    # The change itself was read, so the order's title and the files it touches say what it is about, not
+    # every word in the body: "signing" and "firewall" in an order's rules sent him a text-escaping fix and
+    # a file of voice notes (23 Dec). The title is held to the longer list: accounts and clients too.
+    title = (gist(order_text(ch, tid)).splitlines() or [""])[0]
+    if his(title, JOSH_WORDS) or any(MONEY_PATH.search(f) for f in files):
         decide = ", ".join(filter(None, [decide, TIER_AREA]))
     if not gated:
         patch = "(This project has no checks configured; review the diff alone.)\n" + patch
@@ -867,7 +873,7 @@ def josh_decides(ch, tid, area, review):
     back."""
     text = order_text(ch, tid)
     qid = f"left-{tid}"[:120]
-    card = (f"{plain(text)}. The work is done, its checks pass and Ferryman read it and found no fault "
+    card = (f"{plain(gist(text))}. The work is done, its checks pass and Ferryman read it and found no fault "
             f"({scrub(review)[:200]}). It changes {area}, which only you approve. "
             f"Approve: it is accepted, ready to merge. Decline: it goes back to be redone.")
     f = scratch(f"{qid}.md", card)
@@ -879,7 +885,7 @@ def josh_decides(ch, tid, area, review):
     left = left_items()
     left[f"{ch}/{tid}"] = {"ch": ch, "tid": tid, "note": f"decide: {area}", "at": now().isoformat()}
     (STATE / "left.json").write_text(json.dumps(left))
-    notify(f"Your yes or no: {plain(text)}. Checked, no fault found; it changes {area}.",
+    notify(f"Your yes or no: {plain(gist(text))}. Checked, no fault found; it changes {area}.",
            level="act", state="waiting", subject="ask")
     return f"{tid}: code checked, Josh decides ({area})" + ("" if ok else f" (tap not filed: {out[-80:]})")
 
@@ -935,7 +941,7 @@ def ferry(*args, ch=None):
             who, rest = rest[i:i + 2], rest[:i] + rest[i + 2:]
         args, ws = (*args[:2], *ws, *who, *rest), []
     p = subprocess.run(["ferry", *args, *ws], cwd=REPO, env=ENV, capture_output=True, text=True, timeout=120)
-    return p.returncode == 0, (p.stdout + p.stderr).strip()[-300:]
+    return p.returncode == 0, (p.stdout + p.stderr).strip()[-800:]   # a refused verdict's whole reason
 
 
 def roster():
@@ -1094,14 +1100,44 @@ def act(v, d, josh):
             if code:
                 return f"{tid}: code accepted ({note})"
             return f"{tid}: accepted ({note})"
-        return ask_josh(ch, tid, f"accept not filed: {note}")
+        done = accept_refused(ch, tid, o)
+        if not done:
+            log(f"{tid}: accept refused: {o}")
+            done = ask_josh(ch, tid, f"accept not filed: {note}")
+        if "not filed" not in done:
+            v["verdict"] = "josh"                          # judged once per revision, not every day
+        return done
     if verdict == "send_back":
         howto = vps_howto(ch, f"{note} {d.get('order') or ''}").strip()
         ok, o = ferry("channel", "review", tid, "--notes", f"Charon: {note}" + (f"\n\n{howto}" if howto else ""), ch=ch)
         if ok:
             return f"{tid}: {'code ' if code else ''}sent back ({note})"
-        return ask_josh(ch, tid, f"send-back not filed: {note}")
-    return settle(ch, tid, d, note or "no decision")
+        return f"{tid}: send-back not filed, tried again tomorrow ({o[-160:]})"   # nothing in it for Josh
+    done = settle(ch, tid, d, note or "no decision")
+    if "not filed" not in done:                            # else tried again tomorrow
+        v["verdict"] = "josh"
+    return done
+
+
+# Why Ferryman itself refuses an accept, whoever gives it (gate.rs, evidence.rs, the order's contract).
+TWO_KEYS = re.compile(r"is an improvement(: only| and needs)|Both keys are needed")
+CANNOT_ACCEPT = re.compile(r"(?:cannot be accepted|does not satisfy the order's contract):\s*(.+)", re.S)
+
+
+def accept_refused(ch, tid, said):
+    """An accept Ferryman refused: what was done about it, or "" when the reason is none it knows. From 22
+    to 28 Dec these became cards ("could not settle this: accept not filed") Josh could not help with: his
+    Approve was refused the same way, dropped, and the card came back (92 times for a few items)."""
+    if TWO_KEYS.search(said):
+        return f"{tid}: checked; an improvement waits for its two keys under Improvements"
+    m = CANNOT_ACCEPT.search(said)
+    if not m:
+        return ""
+    why = " ".join(m.group(1).split())[:400]
+    ok, o = ferry("channel", "review", tid, "--notes", f"Charon: Ferryman cannot accept this hand-in: {why}. "
+                  "Fix that, commit it, and hand it in again.", ch=ch)
+    return f"{tid}: sent back, it cannot be accepted ({why[:120]})" if ok else \
+        f"{tid}: cannot be accepted, and the send-back was not filed ({o[-120:]})"
 
 
 def settle(ch, tid, d, note):
@@ -1121,7 +1157,7 @@ def settle(ch, tid, d, note):
                   f"Charon: Ferryman could not tell from this hand-in whether the order is done ({scrub(note)[:300]}). "
                   "Say plainly in the result what was done and how it was checked, then hand it in again.", ch=ch)
     return (f"{tid}: sent back to be made clear ({note[:80]})" if ok
-            else ask_josh(ch, tid, f"send-back not filed: {note}"))
+            else f"{tid}: send-back not filed ({o[-160:]})")
 
 
 
@@ -1222,6 +1258,11 @@ def scrub(text):
     """Drop order ids, file paths and machine names' jargon from a sentence meant for Josh."""
     text = re.sub(r"\(?\b(o|ask|tap|left|refused|ci)-[\w-]*\d{3,}[\w-]*\)?|\b[A-Za-z]:\\\S+|\S+/\S+\.\w+", "", text or "")
     return " ".join(text.split()).strip(" .,:;-")
+
+
+def gist(text):
+    """What a request is about: a part of a split request opens with how to split it, not with that."""
+    return (text or "").split(PART_MARK, 1)[-1].strip()
 
 
 def no_work(ch, tid):
@@ -1698,7 +1739,7 @@ def ask_josh(ch, tid, note):
     qid = f"left-{tid}"[:120]
     who = home(f"{text} {note}")
     # Rule 317: what happens, why it matters, what No does. No ids, paths or jargon.
-    f = scratch(f"{qid}.md", f"{plain(text or note)}. Ferryman could not settle this on its own: {scrub(note)[:300]}. "
+    f = scratch(f"{qid}.md", f"{plain(gist(text) or note)}. Ferryman could not settle this on its own: {scrub(note)[:300]}. "
                              f"Approve: {who} carries it out. Decline: it stops here, not done.")
     try:
         ok, out = ferry("channel", "head", "tap", "--id", qid, "--text-file", str(f), "--order", tid,
@@ -2784,7 +2825,8 @@ def card_over(ch, q, first):
 def card_key(q):
     """What makes two cards the same request: what asked, and the order it goes back to."""
     tid = q.get("order_id")
-    return (q["id"].split("-")[0], _root(tid)) if tid else \
+    # A join request nobody answered is asked again as "-late11", "-late12": one card, not one a day.
+    return (q["id"].split("-")[0], re.sub(r"-late\d+$", "", _root(tid))) if tid else \
         (q.get("kind"), " ".join((q.get("text") or "").split()).lower())
 
 
@@ -3247,10 +3289,11 @@ def left_carry(ch, tid, answer):
     has_result = any(n.startswith("result.") for n in os.listdir(COMMS / ch / "tasks" / tid))
     if answer == "approve":
         if has_result and not no_work(ch, tid):
-            ok, _ = ferry("channel", "review", tid, "--accept", "--notes", "Josh approved it", ch=ch)
+            ok, said = ferry("channel", "review", tid, "--accept", "--notes", "Josh approved it", ch=ch)
             if ok:
                 tell_requester(ch, tid)
-            return f"{tid}: Josh approved; accepted" if ok else f"{tid}: Josh approved; accept not filed"
+            return f"{tid}: Josh approved; accepted" if ok else \
+                accept_refused(ch, tid, said) or f"{tid}: Josh approved; accept not filed ({said[-160:]})"
         text = order_text(ch, tid)
         return route(ch, tid, home(text), text, "Josh approved.")
     if has_result:
