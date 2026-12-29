@@ -88,8 +88,48 @@ request("rs", "ask: [hone] a chat seat's request whose close was refused")
 assert any(i[2] == "rs" for i in charon.waiting())
 request("rs-r", "the copy an agent has")
 assert not any(i[2] == "rs" for i in charon.waiting()), "given to an agent: never asked about again (22 Dec)"
-for t_ in ("rs", "rs-r"):
-    __import__("shutil").rmtree(charon.COMMS / CH / "tasks" / t_)
+def stop(tid, note):
+    (TASKS / tid / "interrupt.charon.001.json").write_text(json.dumps({"action": "kill", "note": note}))
+
+
+asked_again = lambda: any(i[2] == "rs" for i in charon.waiting())  # noqa: E731
+rs_card = {"id": "tap-rs", "order_id": "rs", "kind": "tap", "text": "x"}
+# 28 Dec: a copy that was stopped is nobody's work, so the request and its card come back.
+assert charon.card_over(CH, rs_card, None).startswith("This work was already given")
+stop("rs-r", "Closed by hand.")
+assert asked_again() and charon.card_over(CH, rs_card, None) == "", "a stopped copy must not hide the request"
+# It goes out under a new id (the stopped one is dead), and the asker hears when that is done.
+rs_order = json.loads((TASKS / "rs" / "order.json").read_text())
+(TASKS / "rs" / "order.json").write_text(json.dumps({**rs_order, "issued_by": "hone-chat"}))
+calls.clear()
+charon.route(CH, "rs", "Crane", "a chat seat's request whose close was refused", "again")
+assert next(c for c in calls if c[:2] == ("channel", "order"))[3] == "rs-r-r"
+for n_ in list((TASKS / "rs").iterdir()):                # its close was refused, as for every chat seat
+    if n_.name != "order.json":
+        n_.unlink()
+request("rs-r-r", "the second copy")
+assert not asked_again(), "with an agent again"
+calls.clear()
+charon.tell_requester(CH, "rs-r-r")
+assert "hone-chat" in next(c for c in calls if c[:2] == ("channel", "send"))
+# Work that only moved on (another agent, another machine, parts) is still with an agent...
+stop("rs-r-r", "Moved on.")
+assert asked_again()
+for end in ("-s", "-m", "-h", "-p1"):
+    request(f"rs-r-r{end}", "what replaced it")
+    assert not asked_again(), end
+    stop(f"rs-r-r{end}", "Closed by hand.")
+    assert asked_again(), f"{end} was stopped too"
+    __import__("shutil").rmtree(TASKS / f"rs-r-r{end}")
+# ...and a duplicate is answered by the request that was kept.
+stop("rs-r-r", "Same request as o-9 in hone, which is kept; this copy is closed by the stuck check.")
+assert not asked_again()
+long_id = "x" * 120                                      # ids stop at 120 letters: its copy's id is its own
+request(long_id, "ask: [hone] a very long id")
+assert not charon.routed(CH, long_id)
+for t_ in ("rs", "rs-r", "rs-r-r", long_id):
+    __import__("shutil").rmtree(TASKS / t_)
+calls.clear()
 
 def routed(out):
     return "routed to Ichabod" in out or "routed to Crane" in out

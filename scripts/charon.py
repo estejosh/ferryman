@@ -1311,7 +1311,7 @@ def tell_requester(ch, tid):
     The original request was closed when it was queued; without this the chat only ever read "queued"."""
     if not tid.endswith("-r"):
         return
-    orig = tid[:-2]
+    orig = tid[:-2 * hops(tid)]                       # sent out twice (-r-r): the first request has the asker
     who = order_json(ch, orig).get("issued_by") or ""
     if who not in PERSON_CHATS:
         return
@@ -1624,6 +1624,10 @@ def route(ch, tid, to, task, note, approved=False):
     if only and ROUTABLE[alias] not in only:
         alias = next((a for a in ROUTABLE if ROUTABLE[a] in only), alias)
     ident, new = ROUTABLE[alias], f"{tid}-r"[:120]
+    if (COMMS / ch / "tasks" / new).is_dir() and not routed(ch, tid):    # its copy was stopped: that id is dead
+        new = f"{tid}-r-r"[:120]
+        if (COMMS / ch / "tasks" / new).is_dir():
+            return tap(ch, tid, home(task), task, f"it was given out twice and stopped both times. {note}", "")
     howto = vps_howto(ch, f"{task} {order_text(ch, tid) or ''}")
     f = scratch(f"{new}.md", f"{task.strip()}\n\n{howto}"
                              f"From Ferryman: {note}\nRequest: {tid} in {ch}.\n"
@@ -1773,8 +1777,23 @@ def judged_mark(ch, tid):
 def routed(ch, tid):
     """Whether a request was already given to an agent as `<id>-r`. A chat seat's own request can stay open
     after that: only the seat may claim it, so Charon's close is refused, and 11 minutes later its deadline
-    put work Josh had said yes to in front of him again (22 Dec, hone-chat)."""
-    return (COMMS / ch / "tasks" / f"{tid}-r"[:120]).is_dir()
+    put work Josh had said yes to in front of him again (22 Dec, hone-chat). A copy that was stopped does not
+    count: nobody works on it, and the request would drop off every list without an answer (28 Dec)."""
+    return _with_agent(COMMS / ch / "tasks", tid, f"{tid}-r"[:120])
+
+
+def _with_agent(td, tid, copy):
+    """Whether `copy` of `tid` is with an agent or finished. A copy stopped because its work moved on (sent
+    again -r, stuck move -s, other machine -m, hand-over -h, split -p1) counts while what replaced it does;
+    one stopped as a duplicate counts, since the kept request answers it."""
+    if copy == tid or not (td / copy).is_dir():
+        return False
+    names = os.listdir(td / copy)
+    if not (any(n.startswith(GONE) for n in names) or killed(td / copy, names)):
+        return True
+    if any(n.startswith("interrupt") and "Same request as " in (td / copy / n).read_text(errors="ignore") for n in names):
+        return True
+    return any(_with_agent(td, copy, f"{copy}{s}"[:120]) for s in ("-r", "-s", "-m", "-h", "-p1"))
 
 
 def open_item(ch, tid):
