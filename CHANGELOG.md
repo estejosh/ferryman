@@ -11,6 +11,10 @@ A hung command no longer looks like work (20 Dec, Josh).
 - **One slow channel no longer fails the iroh round for every project after it** (28 Dec). Channels are read off the threads that keep the connection alive, and a connection that is lost is opened again for the next project.
 - **A killed order is let go of once** (28 Dec, Josh). The worker deleted its claim, a peer that still had the file sent it back, and every pass let go of it again: each time a ledger line and a register request, 594,000 of them on beastly. It now writes a signed release, which counts whatever comes back.
 - **Old register requests can be cleared everywhere at once** (28 Dec, Josh). `ferry channel rm register-requests/`, by the master or the head, writes one signed record; every machine's worker removes its own copies up to that moment and does not take them back. Requests written later stay. Update every machine first: an older release ignores the record.
+Charon reads the whole request before it asks Josh (29 Dec, Josh: "it still is asking me to approve way too much").
+- **Judged by what it would do, not by its words.** Hardware taps and finished work can now be settled as routine. The card's writer and a guard that reads the whole order (and the change itself) must agree, and the guard reads it twice; any doubt goes to Josh.
+- **One answer is enough.** A request he approved on a hand-in card is no longer put to him again as a tap.
+- Replayed on the 33 cards he approved on 29 Dec: 16 settled, 2 repeats gone, 15 still his.
 
 Buttons instead of typing (26 Dec, Josh). See docs/CHOICES.md.
 - **A Choices page on the dashboard.** `ferry choices add` hands over a set of clips, pictures or videos; the person hears one, presses a button and the next one plays. Quick reasons and a written note are optional, every press is saved at once, and `--pick-one` shows a few side by side. `ferry choices answers` gives the asker the result as JSON.

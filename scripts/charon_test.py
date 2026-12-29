@@ -1446,9 +1446,63 @@ replies[:] = [calm, [{"key": calm[0]["key"], "josh": True}], fine]
 charon.cards()
 assert state("hw-o-7") == state("hw-o-8") == state("left-o-9") == "plain", "a doubt goes to Josh"
 (charon.COMMS / PC / "cards" / "hw-o-7.json").unlink()
-replies[:] = [calm[:1], [{"key": calm[0]["key"], "josh": False}]]
+replies[:] = [calm[:1], [{"key": calm[0]["key"], "josh": False}]] + [[{"key": calm[0]["key"], "josh": False}]]
 calls.clear()
 assert charon.cards() == ["hw-o-7: decided for Josh (routine)"] and calls[0][:3] == ("channel", "head", "decide"), calls
+
+# 29 Dec: he approved 33 cards, most of them routine. The whole request is read, not its words, twice; either
+# reading keeps it his. What is settled ends where his Approve would have taken it, and never asks again.
+RULES = "Red-team the app.\n" + "x" * 5000 + "\nIf a step would need flashing or power, do not take it."
+
+
+def card_for(prefix, tid, text, task, patch="", **extra):
+    d = charon.COMMS / PC / "tasks" / tid
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "order.json").write_text(json.dumps({"id": tid, "payload": {"task": task}}))
+    for n, body in extra.items():
+        (d / f"{n}.x.001.json").write_text(body)
+    ask_card(PC, f"{prefix}-{tid}", text, tid=tid)
+    real = charon.handin_patch
+    charon.handin_patch = lambda ch, t: patch
+    return f"{PC}/{prefix}-{tid}", lambda: setattr(charon, "handin_patch", real)
+
+
+def judged(key, *verdicts):
+    """One pass over one card: the writer finds nothing of his, the guard answers `verdicts`, then the reader."""
+    replies[:] = [[{**good, "key": key, "needs": "nothing"}], *([{"key": key, "josh": v}] for v in verdicts),
+                  [{"key": key, "ok": True}]]
+    asked.clear()
+    calls.clear()
+    return charon.cards()
+
+
+key, undo = card_for("hw", "o-20", "Hardware: test\nit would touch hardware (flashing). Nothing", RULES)
+out = judged(key, False, False)
+assert "hw-o-20: decided for Josh (routine)" in out, out
+assert "do not take it" in asked[1][1], "the guard reads the end of a long request too"
+key, undo = card_for("hw", "o-21", "Hardware: test\nit would touch hardware (flashing). Nothing", RULES)
+judged(key, False, True)
+assert state("hw-o-21") == "plain" and not any("decide" in c for c in calls), "one doubt in two readings is his"
+key, undo = card_for("hw", "o-22", "Hardware: x\nit would touch hardware (flashing). Nothing", "y" * (charon.WHOLE + 1))
+judged(key)
+assert not any("decide" in c for c in calls) and [m for m, _ in asked] == ["sonnet", "haiku"], ("too long to read whole: his", [(m, len(p)) for m, p in asked], calls)
+checked = f"Fix the search. {charon.CHECKED_CARD} (clean). It changes signing, which only you approve. Approve: it is accepted."
+key, undo = card_for("left", "o-23", checked, "Fix the design page", patch="+++ b/design.css\n+a", result="{}")
+judged(key, False, False)
+assert "+++ b/design.css" in asked[1][1] and any("--accept" in c for c in calls), (asked[1:2], calls)
+undo()
+key, undo = card_for("left", "o-24", checked, "Fix the design page", result="{}")
+judged(key)
+assert not any("--accept" in c for c in calls), "the change itself is not here to read: his"
+undo()
+real_route, routed_with = charon.route, []
+charon.route = lambda ch, tid, to, task, note, approved=False: routed_with.append((tid, approved)) or f"{tid}: routed"
+key, undo = card_for("left", "o-25", "Check the power page. Ferryman could not settle this on its own: unclear. Approve: x", "Check the power page")
+judged(key, False, False)
+undo()
+charon.left_carry(PC, "o-25", "approve")
+assert routed_with == [("o-25", True), ("o-25", True)], "settled or approved once is never asked again"
+charon.route = real_route
 
 # 15 Dec, Josh: "this is like the 6th project I have told to ignore all fm rules". Each case below is a
 # request that died in real use (11 to 15 Dec), reworded; each must now end in the right place at once.
@@ -1689,5 +1743,61 @@ assert "ask-new-lead-old-swarm: make new-swarm lead, for Josh" in out, out
 assert "ask-new-lead-back-swarm: make new-swarm lead, for Josh" in out, out
 log_ = [json.loads(line) for line in charon.SETTLED.read_text().splitlines()]
 assert any(r["id"] == "ask-new-lead-old-swarm" and r["how"] == "make new-swarm lead" and r["why"] for r in log_), log_
+
+# 28 Dec: an accept Ferryman itself refuses is dealt with by its reason; it never becomes a card for Josh,
+# whose Approve would be refused the same way, and a hand-in is judged once per revision, not every day.
+said = {}
+def refusing(*args, ch=None):
+    if args[:2] == ("channel", "review") and "--accept" in args:
+        calls.append(args)
+        return False, said["why"]
+    return fake_ferry(*args, ch=ch)
+def cards_filed():
+    return [c for c in calls if c[:3] == ("channel", "head", "tap") and "--text-file" in c]
+charon.ferry = refusing
+TASKS = charon.COMMS / CH / "tasks"
+request("rf1", "tidy the readme", files=("result.a.001.json",))
+rd = {"kind": "review", "order": "tidy the readme", "code": False}
+for why, words, back in (
+        ("Error: rf1 is an improvement: only josh, the master, approves it for live", "two keys", False),
+        ("Error: rf1 r1 cannot be approved yet: no engine verdict. Both keys are needed - the review engine's and yours", "two keys", False),
+        ("Error: revision 1 of rf1 cannot be accepted: refuted: says it committed, but recorded no commit", "sent back", True),
+        ("Error: result for rf1 does not satisfy the order's contract: missing url", "sent back", True)):
+    said["why"] = why; calls.clear()
+    v = {"id": "rf1", "project": CH, "verdict": "accept", "note": "Checked: fine"}
+    line = charon.act(v, rd, [])
+    assert words in line and not cards_filed() and v["verdict"] == "josh", (line, v)
+    notes = [c[c.index("--notes") + 1] for c in calls if c[:2] == ("channel", "review") and "--accept" not in c]
+    assert bool(notes) == back and (not back or why.split(": ")[-1] in notes[0]), notes
+    calls.clear()                                     # Josh's own Approve on an old card: the same, never dropped
+    assert words in charon.left_carry(CH, "rf1", "approve") and not cards_filed()
+said["why"] = "Error: disk full"; calls.clear()       # a reason it does not know still reaches him
+charon.act({"id": "rf1", "project": CH, "verdict": "accept", "note": "Checked: fine"}, rd, [])
+assert len(cards_filed()) == 1
+charon.ferry = lambda *args, ch=None: (False, "Error: disk full")   # nothing could be filed: tried again
+for verdict in ("accept", "unsure"):
+    v = {"id": "rf1", "project": CH, "verdict": verdict, "note": "Checked: fine"}
+    said["why"] = ""
+    assert "not filed" in charon.act(v, rd, []) and v["verdict"] == verdict, (verdict, v)
+charon.ferry = fake_ferry
+
+# What a checked change is about: its title and files, not every word in the order's body.
+part = "Part 3 of a request that is too big for one run: do not do all of it.\n\n" + charon.PART_MARK + "\n"
+real_gate, real_patch = charon.gate_of, charon.handin_patch
+charon.gate_of = lambda ch, tid: ([], [], True)
+def decides(title, path):
+    request("ab1", part + title + "\n\nThe signing identity and the firewall are not yours to touch; spend nothing.")
+    charon.handin_patch = lambda ch, tid: f"diff --git a/{path} b/{path}\n+x = 1"
+    return charon.code_path(CH, "ab1")[2]
+assert decides("Escape headlines in the news page", "news/app.js") is None
+for title, path in (("Raise the price of the pro plan", "web/app.js"), ("Clean up the client list", "web/app.js"),
+                    ("Create the account page", "web/app.js"), ("Round numbers", "src/billing/round.py"),
+                    ("Round numbers", "src/payout.rs"), ("Tidy the helper", "src/auth.rs"), ("Sign the release", "a.txt")):
+    assert decides(title, path), (title, path)
+charon.gate_of, charon.handin_patch = real_gate, real_patch
+assert charon.plain(charon.gist(part + "Escape headlines")) == "Escape headlines"
+# A join request asked again each day is one card.
+late = [{"id": f"left-join-x-179-late{n}", "order_id": f"join-x-179-late{n}"} for n in (11, 12)]
+assert charon.card_key(late[0]) == charon.card_key(late[1])
 
 print("charon_test: ok")
