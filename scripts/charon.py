@@ -1281,10 +1281,12 @@ def same_request(ch, tid):
                 best = other
     if not best:
         return None
-    at = [c for c in ends_at(td, f"{best}-r") if not stopped(td / c)]
-    if not at:
-        return None                                   # the earlier one was stopped: queue this one
-    if all(_accepted(ch, c) for c in at):
+    ends = ends_at(td, f"{best}-r")
+    at = [c for c in ends if not stopped(td / c)]
+    done = [c for c in at if _accepted(ch, c) and not part_left(ch, c)]
+    if len(at) < len(ends) and len(done) == len(at):
+        return None                                   # the earlier one, or a branch of it, was stopped: queue this one
+    if len(done) == len(ends):
         said = result_text(ch, at[-1])
         return close(ch, tid, f"You asked this before and it is done. The answer then: {said[:900]}",
                      f"answered from {best}")
@@ -1301,6 +1303,22 @@ def _accepted(ch, tid):
             except Exception:
                 return False
     return False
+
+
+def part_left(ch, tid):
+    """What an accepted part of a split request says is still to do, or "" when nothing is. A part that does
+    not say is not quietly called finished."""
+    part = re.fullmatch(r".+-p(\d+)", tid)
+    if not part or int(part.group(1)) >= MAX_PARTS:
+        return ""
+    left = re.findall(r"^\W*LEFT:\s*(.+)$", result_text(ch, tid), re.M | re.I)
+    rest = left[-1].strip(" `*.") if left else "the last part did not say; compare its work with the request"
+    return "" if rest.lower().startswith("nothing") else rest
+
+
+def first_ask(tid):
+    """The request a given-out order came from: sent out again, moved or handed over, it is the same request."""
+    return re.sub(r"(-[rsmh])+$", "", tid)
 
 
 def ends_at(td, copy):
@@ -1333,11 +1351,12 @@ def tell_stopped():
     for ch in sorted(os.listdir(COMMS)):
         td = COMMS / ch / "tasks"
         for tid in os.listdir(td) if td.is_dir() else []:
-            who = order_json(ch, tid).get("issued_by") or "" if (td / f"{tid}-r").is_dir() else ""
+            copy = f"{tid}-r"[:120]                     # ids are cut at 120, as route() does
+            who = order_json(ch, tid).get("issued_by") or "" if copy != tid and (td / copy).is_dir() else ""
             if not who or is_worker(who) or stopped(td / tid):
                 continue                                # a copy itself, or the asker's own request was stopped too
-            at = ends_at(td, f"{tid}-r")
-            if not all(stopped(td / c) for c in at):
+            at = [c for c in ends_at(td, copy) if stopped(td / c)]
+            if not at:
                 continue
             by, why, when = "", "", None
             for f in [f for c in at for f in (td / c).iterdir() if f.name.startswith(("interrupt", *GONE))]:
@@ -1371,7 +1390,7 @@ def tell_stopped():
 def tell_requester(ch, tid):
     """A routed order is done: tell the chat that asked, so it sees the answer and stops re-asking.
     The original request was closed when it was queued; without this the chat only ever read "queued"."""
-    orig = re.sub(r"(-[rsmh])+$", "", tid)               # sent out again, moved or handed over: the same request
+    orig = first_ask(tid)
     if orig == tid:
         return
     who = order_json(ch, orig).get("issued_by") or ""
@@ -1647,7 +1666,7 @@ def route(ch, tid, to, task, note, approved=False):
                      "handed back: the project does its own server work")
     if tier(task) and not approved:
         return tap(ch, tid, home(task), task, f"only you can decide this. {note}", "")
-    if hops(tid) >= 2:
+    if hops(tid) >= 2 and not approved:               # his yes to that card sends it out: never the same card again
         return tap(ch, tid, home(task), task, f"Crane and Ichabod both sent it back. {note}", "")
     alias = next((a for a in ROUTABLE if a.lower() == str(to or "").lower()
                   or ROUTABLE[a] == to), None)
@@ -2090,7 +2109,7 @@ def split_big():
                 # No LEFT line means the worker did not say: the request is not quietly called finished.
                 rest = left[-1].strip(" `*.") if left else "the last part did not say; compare its work with the request"
                 if rest.lower().startswith("nothing") or n > MAX_PARTS:
-                    root, key = part.group(1), f"split-done:{ch}/{part.group(1)}"
+                    root, key = first_ask(part.group(1)), f"split-done:{ch}/{part.group(1)}"
                     who = order_json(ch, root).get("issued_by") or ""
                     if who in PERSON_CHATS and not notes().get(key):
                         mark_note(key)

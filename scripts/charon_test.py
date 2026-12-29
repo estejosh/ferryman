@@ -469,7 +469,44 @@ calls.clear()
 assert charon.same_request(STOPS, "shut2") is None
 assert "same as gom" in charon.same_request(STOPS, "gom2")
 assert any("(gom-r-m)" in str(c) for c in calls), "it names the order that has the work"
+# Second review (29 Dec). A part that says work is left, or does not say, is not "done": the repeat is told it is queued.
+sreq("cut", "hone-chat", CLOSED); sreq("cut-r"); halt("cut-r", "charon", "Split into smaller orders, starting with cut-r-p1.")
+part = lambda n, says: sreq(f"cut-r-p{n}", files={"result.w.001.json": {"payload": {"output": says}},  # noqa: E731
+                                                  "review.charon.001.json": {"accepted": True}})
+sreq("cut2", "hone-chat")
+(charon.COMMS / STOPS / "tasks" / "cut2" / "order.json").write_text(json.dumps(
+    {"id": "cut2", "issued_by": "hone-chat", "created_at": "2026-12-28T12:00:00Z",
+     "payload": {"task": "ask: [hone] paint the cut shed"}}))
+for says in ("half of it\nLEFT: implement the rest", "half of it"):
+    part(1, says)
+    assert "same as cut" in charon.same_request(STOPS, "cut2"), says
+part(1, "half of it\nLEFT: implement the rest"); part(2, "the rest\nLEFT: nothing")
+calls.clear()
+assert "answered from cut" in charon.same_request(STOPS, "cut2")
+assert any("the rest" in str(c) for c in calls), "the last part's answer"
+# The one who asked hears that every part is done, though Charon filed the order that was split.
+calls.clear()
+charon.split_big()
+assert any(c[c.index("--to") + 1] == "hone-chat" and "your request cut, done in 2 parts" in c[-1]
+           for c in calls if c[:2] == ("channel", "send")), calls
+# One branch finished and the other stopped: the asker is told, and a repeat is not "done".
+sreq("two", "hone-chat", CLOSED); sreq("two-r"); sreq("two-r-r", files=CLOSED); sreq("two-r-s"); halt("two-r-s")
+sreq("two2", "hone-chat")
+(charon.COMMS / STOPS / "tasks" / "two2" / "order.json").write_text(json.dumps(
+    {"id": "two2", "issued_by": "hone-chat", "created_at": "2026-12-28T12:00:00Z",
+     "payload": {"task": "ask: [hone] paint the two shed"}}))
+assert ("hone-chat", "two") in told_stopped()
+assert charon.same_request(STOPS, "two2") is None
+# Ids are cut at 120 letters, and so is the copy's.
+sreq("z" * 119, "hone-chat"); sreq("z" * 119 + "-"); halt("z" * 119 + "-")
+assert told_stopped() == [("hone-chat", "z" * 119)]
 charon.DUP_RATIO = real_ratio
+# Josh's yes to work sent back twice sends it out; without his yes it is his card again.
+sreq("back-r-r", "charon")
+calls.clear()
+assert "one tap" in charon.route(STOPS, "back-r-r", "Crane", "paint the shed", "sent back")
+assert "routed to" in charon.route(STOPS, "back-r-r", "Crane", "paint the shed", "Josh approved.", approved=True)
+t_ = charon.taps(); t_.pop("tap-back-r-r", None); (charon.STATE / "taps.json").write_text(json.dumps(t_))
 shutil_ = __import__("shutil")
 shutil_.rmtree(charon.COMMS / STOPS)
 for t_ in ("d3", "d3-r-r", "d3-r-s", "d3-r-m", "d3-r-h"):
