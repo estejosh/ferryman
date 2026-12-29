@@ -403,9 +403,9 @@ pub fn state_dir() -> Option<PathBuf> {
 /// [`LIFTED`], no GPU work runs on any machine: nothing is granted, light or heavy, and tenant
 /// servers are stopped. Lifting writes the file rather than deleting it: a deleted file says
 /// nothing to a machine that still has the old copy, and the iroh lane brought a lifted stop
-/// back from there three minutes later (29 Dec). Of two copies the newer always wins. One
-/// file in a synced channel, so the dashboard on one machine and Telegram on another flip
-/// the same switch. Its text is the note shown in `ferry gpu status`.
+/// back from there three minutes later (29 Dec). Of two copies the one with the later
+/// time wins. One file in a synced channel, so the dashboard on one machine and Telegram on
+/// another flip the same switch. Its text is the note shown in `ferry gpu status`.
 // ponytail: unsigned, so anyone who can write the channel can flip it; sign it like FOCUS
 // if that ever matters. Grants already held run to their end: nothing is killed.
 pub const STOP_FILE: &str = "GPU_STOP";
@@ -448,7 +448,8 @@ pub fn set_full_stop(note: Option<&str>) -> Result<()> {
 }
 
 /// Write the stop file at `path`: on with a note, or lifted. It is always newer than the copy
-/// it replaces, even one from a machine whose clock is ahead, so no older copy wins over it.
+/// this machine has, even one from a machine whose clock is ahead. A copy it has not received
+/// yet can still win if that machine's clock is ahead, so the clocks must agree.
 ///
 /// # Errors
 /// The file could not be written.
