@@ -1281,17 +1281,14 @@ def same_request(ch, tid):
                 best = other
     if not best:
         return None
-    names = os.listdir(td / f"{best}-r")
-    killed = any(n.startswith("interrupt") and "kill" in (td / f"{best}-r" / n).read_text(errors="ignore")
-                 for n in names)
-    done = any(n.startswith("review") for n in names) and _accepted(ch, f"{best}-r")
-    if done:
-        said = result_text(ch, f"{best}-r")
+    at = [c for c in ends_at(td, f"{best}-r") if not stopped(td / c)]
+    if not at:
+        return None                                   # the earlier one was stopped: queue this one
+    if all(_accepted(ch, c) for c in at):
+        said = result_text(ch, at[-1])
         return close(ch, tid, f"You asked this before and it is done. The answer then: {said[:900]}",
                      f"answered from {best}")
-    if killed:
-        return None                                   # the earlier one was stopped: queue this one
-    return close(ch, tid, f"You asked this before and it is already in the queue ({best}-r). Nothing new "
+    return close(ch, tid, f"You asked this before and it is already in the queue ({at[-1]}). Nothing new "
                           "was queued; the answer comes back to you when that one is done.", f"same as {best}")
 
 
@@ -1306,12 +1303,77 @@ def _accepted(ch, tid):
     return False
 
 
+def ends_at(td, copy):
+    """The orders that carry a given-out request now: `copy`, or what it became when it was sent out again
+    (-r), moved by the stuck check (-s) or to another machine (-m), handed over (-h), or split, where the
+    last part counts (-p1, -p2, ...)."""
+    nxt = [c for c in (f"{copy}{s}"[:120] for s in ("-r", "-s", "-m", "-h")) if c != copy and (td / c).is_dir()]
+    part = 0
+    while (td / f"{copy}-p{part + 1}").is_dir():
+        part += 1
+    if part:
+        nxt.append(f"{copy}-p{part}")
+    return [e for c in nxt for e in ends_at(td, c)] if nxt else [copy]
+
+
+def stopped(tp):
+    """Whether an order was stopped rather than finished."""
+    names = os.listdir(tp)
+    return any(n.startswith(GONE) for n in names) or killed(tp, names)
+
+
+STOP_GRACE_MIN, STOP_TELL_D = 10, 7      # wait this long in case it is moving on; older stops are history
+
+
+def tell_stopped():
+    """A request given to an agent whose work was then stopped must not go quiet (28 Dec): the original reads
+    as closed or given out, so nobody looks at it again. Whoever asked is told once who stopped it and why.
+    It is never started again by itself: a stop can be meant, and only the asker knows if it is still wanted."""
+    lines, t = [], now()
+    for ch in sorted(os.listdir(COMMS)):
+        td = COMMS / ch / "tasks"
+        for tid in os.listdir(td) if td.is_dir() else []:
+            who = order_json(ch, tid).get("issued_by") or "" if (td / f"{tid}-r").is_dir() else ""
+            if not who or is_worker(who) or stopped(td / tid):
+                continue                                # a copy itself, or the asker's own request was stopped too
+            at = ends_at(td, f"{tid}-r")
+            if not all(stopped(td / c) for c in at):
+                continue
+            by, why, when = "", "", None
+            for f in [f for c in at for f in (td / c).iterdir() if f.name.startswith(("interrupt", *GONE))]:
+                try:
+                    d = json.loads(f.read_text(encoding="utf-8-sig"))
+                except Exception:
+                    d = {}
+                d = d if isinstance(d, dict) else {}
+                if f.name.startswith("interrupt") and d.get("action") != "kill":
+                    continue
+                at_ = _iso(d.get("created_at")) or dt.datetime.fromtimestamp(f.stat().st_mtime, dt.timezone.utc)
+                if when is None or at_ >= when:
+                    by, why, when = d.get("issued_by") or "", str(d.get("note") or ""), at_
+            if when is None or not STOP_GRACE_MIN * 60 <= (t - when).total_seconds() <= STOP_TELL_D * 86400:
+                continue
+            if by == who or why.startswith((f"Closed because {who} asked", "Same request as ")):
+                continue                                # the asker stopped it, or was told which copy is kept
+            key = f"stopped:{ch}/{at[-1]}"
+            if notes().get(key):
+                continue
+            ok, out = ferry("channel", "send", "--from", "charon", "--to", who, "--body",
+                            caller_tag(order_text(ch, tid)) + f"Stopped, not done: {plain(order_text(ch, tid))} (your request "
+                            f"{tid}). {by or 'Someone'} stopped it" + (f": {why[:400]}" if why else " and gave no reason")
+                            + ". Nobody is working on it now. If you still need it, file it again and say so.", ch=ch)
+            if ok:
+                mark_note(key)
+            lines.append(f"{tid}: stopped, {who} told" if ok else f"{tid}: stopped, {who} not told ({out[-80:]})")
+    return lines
+
+
 def tell_requester(ch, tid):
     """A routed order is done: tell the chat that asked, so it sees the answer and stops re-asking.
     The original request was closed when it was queued; without this the chat only ever read "queued"."""
-    if not tid.endswith("-r"):
+    orig = re.sub(r"(-[rsmh])+$", "", tid)               # sent out again, moved or handed over: the same request
+    if orig == tid:
         return
-    orig = tid[:-2 * hops(tid)]                       # sent out twice (-r-r): the first request has the asker
     who = order_json(ch, orig).get("issued_by") or ""
     if who not in PERSON_CHATS:
         return
@@ -1624,10 +1686,6 @@ def route(ch, tid, to, task, note, approved=False):
     if only and ROUTABLE[alias] not in only:
         alias = next((a for a in ROUTABLE if ROUTABLE[a] in only), alias)
     ident, new = ROUTABLE[alias], f"{tid}-r"[:120]
-    if (COMMS / ch / "tasks" / new).is_dir() and not routed(ch, tid):    # its copy was stopped: that id is dead
-        new = f"{tid}-r-r"[:120]
-        if (COMMS / ch / "tasks" / new).is_dir():
-            return tap(ch, tid, home(task), task, f"it was given out twice and stopped both times. {note}", "")
     howto = vps_howto(ch, f"{task} {order_text(ch, tid) or ''}")
     f = scratch(f"{new}.md", f"{task.strip()}\n\n{howto}"
                              f"From Ferryman: {note}\nRequest: {tid} in {ch}.\n"
@@ -1777,23 +1835,8 @@ def judged_mark(ch, tid):
 def routed(ch, tid):
     """Whether a request was already given to an agent as `<id>-r`. A chat seat's own request can stay open
     after that: only the seat may claim it, so Charon's close is refused, and 11 minutes later its deadline
-    put work Josh had said yes to in front of him again (22 Dec, hone-chat). A copy that was stopped does not
-    count: nobody works on it, and the request would drop off every list without an answer (28 Dec)."""
-    return _with_agent(COMMS / ch / "tasks", tid, f"{tid}-r"[:120])
-
-
-def _with_agent(td, tid, copy):
-    """Whether `copy` of `tid` is with an agent or finished. A copy stopped because its work moved on (sent
-    again -r, stuck move -s, other machine -m, hand-over -h, split -p1) counts while what replaced it does;
-    one stopped as a duplicate counts, since the kept request answers it."""
-    if copy == tid or not (td / copy).is_dir():
-        return False
-    names = os.listdir(td / copy)
-    if not (any(n.startswith(GONE) for n in names) or killed(td / copy, names)):
-        return True
-    if any(n.startswith("interrupt") and "Same request as " in (td / copy / n).read_text(errors="ignore") for n in names):
-        return True
-    return any(_with_agent(td, copy, f"{copy}{s}"[:120]) for s in ("-r", "-s", "-m", "-h", "-p1"))
+    put work Josh had said yes to in front of him again (22 Dec, hone-chat)."""
+    return (COMMS / ch / "tasks" / f"{tid}-r"[:120]).is_dir()
 
 
 def open_item(ch, tid):
@@ -3744,7 +3787,7 @@ def deadlines():
         return {"ran": False, "why": "stopped"}
     with exclusive():
         try_machine()
-        lines = start_parked() + access_pass() + check_taps() + resettle() + carry_answers() + reraise() + hand_over_idle() + misplaced() + split_big() + stuck_routed() + stuck_requests() + decide_asks() + talk_requests() + daily_health() + signin_cards() + cards()
+        lines = start_parked() + access_pass() + check_taps() + resettle() + carry_answers() + reraise() + hand_over_idle() + misplaced() + split_big() + stuck_routed() + stuck_requests() + tell_stopped() + decide_asks() + talk_requests() + daily_health() + signin_cards() + cards()
         steps_path = STATE / "deadlines.json"
         try:
             steps = json.loads(steps_path.read_text())

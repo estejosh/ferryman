@@ -88,48 +88,8 @@ request("rs", "ask: [hone] a chat seat's request whose close was refused")
 assert any(i[2] == "rs" for i in charon.waiting())
 request("rs-r", "the copy an agent has")
 assert not any(i[2] == "rs" for i in charon.waiting()), "given to an agent: never asked about again (22 Dec)"
-def stop(tid, note):
-    (TASKS / tid / "interrupt.charon.001.json").write_text(json.dumps({"action": "kill", "note": note}))
-
-
-asked_again = lambda: any(i[2] == "rs" for i in charon.waiting())  # noqa: E731
-rs_card = {"id": "tap-rs", "order_id": "rs", "kind": "tap", "text": "x"}
-# 28 Dec: a copy that was stopped is nobody's work, so the request and its card come back.
-assert charon.card_over(CH, rs_card, None).startswith("This work was already given")
-stop("rs-r", "Closed by hand.")
-assert asked_again() and charon.card_over(CH, rs_card, None) == "", "a stopped copy must not hide the request"
-# It goes out under a new id (the stopped one is dead), and the asker hears when that is done.
-rs_order = json.loads((TASKS / "rs" / "order.json").read_text())
-(TASKS / "rs" / "order.json").write_text(json.dumps({**rs_order, "issued_by": "hone-chat"}))
-calls.clear()
-charon.route(CH, "rs", "Crane", "a chat seat's request whose close was refused", "again")
-assert next(c for c in calls if c[:2] == ("channel", "order"))[3] == "rs-r-r"
-for n_ in list((TASKS / "rs").iterdir()):                # its close was refused, as for every chat seat
-    if n_.name != "order.json":
-        n_.unlink()
-request("rs-r-r", "the second copy")
-assert not asked_again(), "with an agent again"
-calls.clear()
-charon.tell_requester(CH, "rs-r-r")
-assert "hone-chat" in next(c for c in calls if c[:2] == ("channel", "send"))
-# Work that only moved on (another agent, another machine, parts) is still with an agent...
-stop("rs-r-r", "Moved on.")
-assert asked_again()
-for end in ("-s", "-m", "-h", "-p1"):
-    request(f"rs-r-r{end}", "what replaced it")
-    assert not asked_again(), end
-    stop(f"rs-r-r{end}", "Closed by hand.")
-    assert asked_again(), f"{end} was stopped too"
-    __import__("shutil").rmtree(TASKS / f"rs-r-r{end}")
-# ...and a duplicate is answered by the request that was kept.
-stop("rs-r-r", "Same request as o-9 in hone, which is kept; this copy is closed by the stuck check.")
-assert not asked_again()
-long_id = "x" * 120                                      # ids stop at 120 letters: its copy's id is its own
-request(long_id, "ask: [hone] a very long id")
-assert not charon.routed(CH, long_id)
-for t_ in ("rs", "rs-r", "rs-r-r", long_id):
-    __import__("shutil").rmtree(TASKS / t_)
-calls.clear()
+for t_ in ("rs", "rs-r"):
+    __import__("shutil").rmtree(charon.COMMS / CH / "tasks" / t_)
 
 def routed(out):
     return "routed to Ichabod" in out or "routed to Crane" in out
@@ -440,6 +400,81 @@ calls.clear()
 charon.tell_requester(CH, "d1-r")
 msg = next(c for c in calls if c[:2] == ("channel", "send"))
 assert "claude-ai-josh" in msg and "smoke test passed" in msg[msg.index("--body") + 1]
+# The answer also comes back when the work was sent out again or moved on the way (28 Dec).
+creq("d3", "ask: [hone] a moved job", "2026-12-11T15:00:00Z", by="hone-chat")
+for t_ in ("d3-r-r", "d3-r-s", "d3-r-m", "d3-r-h"):
+    creq(t_, "a moved job", "2026-12-11T15:01:00Z", by="charon")
+    calls.clear()
+    charon.tell_requester(CH, t_)
+    assert "hone-chat" in next(c for c in calls if c[:2] == ("channel", "send")), t_
+
+# A given-out request whose work was stopped is never silent, and never started again by itself (28 Dec).
+STOPS = "stops-ferryman"
+
+
+def sreq(tid, by="charon", files=None):
+    d_ = charon.COMMS / STOPS / "tasks" / tid
+    d_.mkdir(parents=True, exist_ok=True)
+    (d_ / "order.json").write_text(json.dumps({"id": tid, "issued_by": by, "created_at": "2026-12-28T10:00:00Z",
+                                               "payload": {"task": f"ask: [hone] paint the {tid.split('-')[0]} shed"}}))
+    for n, body in (files or {}).items():
+        (d_ / n).write_text(json.dumps(body))
+
+
+def halt(tid, by="ichabod-beastly-swarm", note="cleanup", mins=30):
+    (charon.COMMS / STOPS / "tasks" / tid / f"interrupt.{by}.json").write_text(json.dumps(
+        {"action": "kill", "issued_by": by, "note": note,
+         "created_at": (charon.now() - charon.dt.timedelta(minutes=mins)).isoformat()}))
+
+
+def told_stopped():
+    calls.clear()
+    charon.tell_stopped()
+    assert not any(c[:2] in (("channel", "order"), ("channel", "head")) for c in calls), "told only: no new work, no card"
+    return sorted((c[c.index("--to") + 1], c[-1].split("your request ")[1].split(")")[0]) for c in calls
+                  if c[:2] == ("channel", "send"))
+
+
+CLOSED = {"result.charon.001.json": {}, "review.charon.001.json": {"accepted": True}}
+sreq("shut", "hone-chat", CLOSED); sreq("shut-r"); halt("shut-r")                       # closed the normal way
+sreq("open", "hone-chat"); sreq("open-r"); halt("open-r", "josh", "not now")            # its close was refused
+sreq("late", "hone-chat"); sreq("late-r"); halt("late-r", mins=2)                       # may still be moving on
+sreq("old", "hone-chat"); sreq("old-r"); halt("old-r", mins=60 * 24 * 8)                # history
+sreq("own", "hone-chat"); sreq("own-r"); halt("own-r", "hone-chat")                     # the asker stopped it
+sreq("said", "hone-chat"); sreq("said-r"); halt("said-r", "charon", "Closed because hone-chat asked by message.")
+sreq("dup", "hone-chat"); sreq("dup-r"); halt("dup-r", "charon", "Same request as o-9 in hone, which is kept")
+sreq("both", "hone-chat"); halt("both"); sreq("both-r"); halt("both-r")                 # stopped at the source too
+sreq("fleet", "ichabod-beastly-swarm"); sreq("fleet-r"); halt("fleet-r")                # nobody outside asked
+for end in ("r", "s", "m", "h", "p1"):                                                  # moved on: still being done
+    sreq(f"go{end}", "hone-chat", CLOSED); sreq(f"go{end}-r"); halt(f"go{end}-r"); sreq(f"go{end}-r-{end}")
+sreq("part", "hone-chat", CLOSED); sreq("part-r"); halt("part-r"); sreq("part-r-p1", files=CLOSED)
+sreq("part-r-p2"); halt("part-r-p2")                                                    # the last part was stopped
+sreq("x" * 120, "hone-chat")                                                            # ids are cut at 120
+sreq("y" * 118, "hone-chat"); sreq("y" * 118 + "-r"); halt("y" * 118 + "-r")
+first = told_stopped()
+assert first == [("hone-chat", t_) for t_ in ("open", "part", "shut", "y" * 118)], first
+body = next(c[-1] for c in calls if "your request open)" in c[-1])
+assert body.startswith("[hone] Stopped, not done: Paint the open shed") and "josh stopped it: not now" in body, body
+assert told_stopped() == [], "told once"
+halt("gos-r-s")
+assert told_stopped() == [("hone-chat", "gos")], "and told when what replaced it is stopped"
+# The same ask again: queued anew when the first was stopped, never beside work that only moved.
+for t_ in ("shut2", "gom2"):
+    sreq(t_, "hone-chat")
+    (charon.COMMS / STOPS / "tasks" / t_ / "order.json").write_text(json.dumps(
+        {"id": t_, "issued_by": "hone-chat", "created_at": "2026-12-28T12:00:00Z",
+         "payload": {"task": f"ask: [hone] paint the {t_[:-1]} shed"}}))
+real_ratio, charon.DUP_RATIO = charon.DUP_RATIO, 1.0
+calls.clear()
+assert charon.same_request(STOPS, "shut2") is None
+assert "same as gom" in charon.same_request(STOPS, "gom2")
+assert any("(gom-r-m)" in str(c) for c in calls), "it names the order that has the work"
+charon.DUP_RATIO = real_ratio
+shutil_ = __import__("shutil")
+shutil_.rmtree(charon.COMMS / STOPS)
+for t_ in ("d3", "d3-r-r", "d3-r-s", "d3-r-m", "d3-r-h"):
+    shutil_.rmtree(TASKS / t_)
+calls.clear()
 # Charon calling something routine routes it; Josh is not asked.
 creq("jr1", "read the hone logs on ferryvps", "2026-12-11T15:00:00Z", by="hone-agent")
 notes_sent.clear()
