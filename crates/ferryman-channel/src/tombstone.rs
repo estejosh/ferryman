@@ -26,6 +26,11 @@ pub const DIR: &str = "tombstones";
 /// no `[iroh] tombstone_days`.
 pub const DEFAULT_TOMBSTONE_DAYS: u32 = 90;
 
+/// The one folder a single tombstone may clear, written with its trailing slash. A register
+/// request is only an ask: the item it names is still in the channel, and one still without a
+/// number is asked for again. One tombstone each was no way to clear 594,000 of them.
+const CLEARABLE: &str = "register-requests/";
+
 /// The retention marker compaction writes when it drops tombstones: the oldest deletion it
 /// no longer keeps a tombstone for, so a long-offline peer cannot resurrect anything.
 const RETENTION_FILE: &str = "archive/retention.json";
@@ -126,7 +131,7 @@ fn safe_relative(path: &str) -> Result<Vec<&str>> {
 /// path of ordinary names (see [`safe_relative`]).
 #[must_use]
 pub fn refused(path: &str, project: &str) -> bool {
-    if safe_relative(path).is_err() {
+    if path != CLEARABLE && safe_relative(path).is_err() {
         return true;
     }
     let lower = path.to_ascii_lowercase();
@@ -194,6 +199,9 @@ pub fn write(
             "refusing to tombstone '{}': a channel never deletes its own bookkeeping",
             path
         );
+    }
+    if path == CLEARABLE && content.is_some() {
+        bail!("a folder is cleared up to a time, not by its contents");
     }
     let mut tombstone = Tombstone {
         v: 1,
@@ -290,6 +298,10 @@ fn honoured_one(route: &ProjectRoute, tombstone: &Tombstone) -> bool {
     if is_master_or_head(route, &roster, &tombstone.signed_by) {
         return true;
     }
+    // A folder has no one author: only the master or the head clears it.
+    if tombstone.path == CLEARABLE {
+        return false;
+    }
     authors_of(route, &tombstone.path)
         .iter()
         .any(|who| who.eq_ignore_ascii_case(&tombstone.signed_by))
@@ -346,9 +358,14 @@ impl Resolved {
     /// honoured tombstone, and so must neither be offered, wanted nor accepted.
     #[must_use]
     pub fn is_covered(&self, path: &str, hash: &str, mtime: i64) -> bool {
+        let folder = path
+            .strip_prefix(CLEARABLE)
+            .and_then(|_| self.by_path.get(CLEARABLE));
         self.by_path
             .get(path)
-            .is_some_and(|tombstone| covered(tombstone, hash, mtime))
+            .into_iter()
+            .chain(folder)
+            .any(|tombstone| covered(tombstone, hash, mtime))
     }
 
     /// Whether the channel holds any honoured tombstone at all.
@@ -369,6 +386,10 @@ impl Resolved {
 pub fn apply(route: &ProjectRoute) -> Result<Vec<String>> {
     let mut removed = Vec::new();
     for tombstone in honoured(route) {
+        if tombstone.path == CLEARABLE {
+            clear_folder(route, &tombstone, &mut removed)?;
+            continue;
+        }
         let full = match resolve_path(&route.communications, &tombstone.path) {
             Ok(full) => full,
             Err(_) => continue,
@@ -387,6 +408,32 @@ pub fn apply(route: &ProjectRoute) -> Result<Vec<String>> {
         }
     }
     Ok(removed)
+}
+
+/// Remove every plain file directly in the clearable folder that is no newer than the
+/// tombstone. The folder itself must be a real one, never a link to somewhere else.
+fn clear_folder(
+    route: &ProjectRoute,
+    tombstone: &Tombstone,
+    removed: &mut Vec<String>,
+) -> Result<()> {
+    let dir = route.communications.join(CLEARABLE.trim_end_matches('/'));
+    if !fs::symlink_metadata(&dir).is_ok_and(|meta| meta.is_dir()) {
+        return Ok(());
+    }
+    for entry in fs::read_dir(&dir)?.flatten() {
+        let Ok(meta) = fs::symlink_metadata(entry.path()) else {
+            continue;
+        };
+        if meta.is_file() && covered(tombstone, "", mtime_ms(&meta)) {
+            fs::remove_file(entry.path())?;
+            removed.push(format!(
+                "{CLEARABLE}{}",
+                entry.file_name().to_string_lossy()
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// What compaction writes to say how far back the channel's deletions reach.
@@ -511,6 +558,55 @@ mod tests {
             refused("messages/m-1.json", "fleet"),
             "fleet channel deletes nothing"
         );
+    }
+
+    #[test]
+    fn only_the_master_clears_the_register_requests_and_only_up_to_its_time() {
+        let (_dir, route) = fixture();
+        let fang = AgentIdentity::load_or_create("fang", &route.attachment).unwrap();
+        let josh = AgentIdentity::load_or_create("josh", &route.attachment).unwrap();
+        enrol(&route, &fang);
+        enrol(&route, &josh);
+        crate::master::initialize_master(&route, &josh, "josh").unwrap();
+        let put = |path: &str, mtime_ms: u64| {
+            let file = route.communications.join(path);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(&file, b"{\"requested_by\":\"fang\"}").unwrap();
+            fs::File::options()
+                .write(true)
+                .open(&file)
+                .unwrap()
+                .set_modified(UNIX_EPOCH + std::time::Duration::from_millis(mtime_ms))
+                .unwrap();
+        };
+        put("register-requests/old.json", 1_000);
+        put("register-requests/new.json", 9_000);
+        put("messages/old.json", 1_000);
+
+        write(&route, CLEARABLE, None, 5_000, &fang).unwrap();
+        assert!(
+            apply(&route).unwrap().is_empty(),
+            "a worker clears no folder"
+        );
+
+        write(&route, CLEARABLE, None, 5_000, &josh).unwrap();
+        assert_eq!(apply(&route).unwrap(), ["register-requests/old.json"]);
+        assert!(
+            route
+                .communications
+                .join("register-requests/new.json")
+                .exists()
+        );
+        assert!(route.communications.join("messages/old.json").exists());
+        let resolved = Resolved::read(&route);
+        assert!(resolved.is_covered("register-requests/old.json", "any", 1_000));
+        assert!(!resolved.is_covered("register-requests/new.json", "any", 9_000));
+        assert!(!resolved.is_covered("messages/old.json", "any", 1_000));
+
+        for path in ["messages/", "tasks/", "register-requests/../", "/"] {
+            assert!(refused(path, "demo"), "{path} is not clearable");
+        }
+        assert!(write(&route, CLEARABLE, Some("abc"), 5_000, &josh).is_err());
     }
 
     #[test]

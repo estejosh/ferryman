@@ -865,6 +865,43 @@ async fn a_connection_lost_in_one_project_does_not_fail_the_ones_after_it() {
     assert!(error.contains("big") && !error.contains("small"), "{error}");
 }
 
+/// One record from the master clears the register requests on both machines, and a peer that
+/// is handed an old one again neither offers it nor takes it back.
+#[tokio::test]
+async fn clearing_the_register_requests_reaches_the_peer_and_they_stay_gone() {
+    let p = pair().await;
+    let fang = AgentIdentity::load_or_create("fang", &p.a_demo.attachment).unwrap();
+    ferryman_channel::master::initialize_master(&p.a_demo, &fang, "fang").unwrap();
+    let count = |route: &ProjectRoute| {
+        fs::read_dir(route.communications.join("register-requests")).map_or(0, Iterator::count)
+    };
+    for n in 0..5 {
+        write(&p.a_demo, &format!("register-requests/{n}.json"), "{}");
+    }
+    p.a.round().await;
+    assert_eq!((count(&p.a_demo), count(&p.b_demo)), (5, 5));
+    let old = p.b_demo.communications.join("register-requests/0.json");
+    let mtime = fs::metadata(&old).unwrap().modified().unwrap();
+
+    let now = chrono::Utc::now().timestamp_millis();
+    ferryman_channel::tombstone::write(&p.a_demo, "register-requests/", None, now, &fang).unwrap();
+    ferryman_channel::tombstone::apply(&p.a_demo).unwrap();
+    p.a.round().await;
+    assert_eq!((count(&p.a_demo), count(&p.b_demo)), (0, 0));
+
+    // An old request turns up on B again, with the date it always had.
+    fs::write(&old, "{}").unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&old)
+        .unwrap()
+        .set_modified(mtime)
+        .unwrap();
+    p.a.round().await;
+    p.b.round().await;
+    assert_eq!((count(&p.a_demo), count(&p.b_demo)), (0, 0));
+}
+
 #[tokio::test]
 async fn a_newer_write_after_the_tombstone_survives() {
     let p = pair().await;

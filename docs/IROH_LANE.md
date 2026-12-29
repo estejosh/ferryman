@@ -307,6 +307,11 @@ older, and the files go across and are written atomically.
   different contents is a new file and survives. A tombstone for the channel's own
   bookkeeping - `tombstones/`, `transports/`, `agents/`, `grants/`, `invites/`, `keys/`,
   `local/`, `master.json`, or anything under the fleet folder - is refused.
+- One tombstone can clear a whole folder, and only `register-requests/`: signed by the
+  master or the head (`ferry channel rm register-requests/`), it covers every file there no
+  newer than its `deleted_at`. Each machine's worker removes its own copies and refuses them
+  if a peer offers them again. A machine on a release before this ignores the record, so
+  update every machine first.
 - Nothing is written outside the channel folder: `..`, absolute paths, drive letters,
   backslashes and Windows device names are refused, and no folder on the path or file at
   the end may be a symlink. Symlinks are never sent.

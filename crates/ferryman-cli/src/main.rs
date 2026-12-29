@@ -2027,7 +2027,8 @@ enum Channel {
     },
     /// Delete one channel file, signed and propagated: writes a tombstone and removes it
     /// here; the lane (and Syncthing) then remove it on every peer. Only the file's
-    /// author, the project's master or the head may do this.
+    /// author, the project's master or the head may do this. `register-requests/` clears
+    /// that whole folder up to now, with one record; only the master or the head may.
     Rm {
         #[arg(long)]
         workspace: Option<PathBuf>,
@@ -14301,7 +14302,10 @@ fn channel(command: Channel) -> Result<()> {
             )?;
             // Remove it here, as the author asked; the tombstone travels to every peer.
             let full = route.communications.join(&path);
-            if full.exists() {
+            if path.ends_with('/') {
+                let removed = ferryman_channel::tombstone::apply(&route)?;
+                println!("removed {} file(s) here", removed.len());
+            } else if full.exists() {
                 fs::remove_file(&full)?;
             }
             println!(
