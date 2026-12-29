@@ -3726,17 +3726,12 @@ pub async fn work_once(
             // agent is started, no revision is owed, and the order is not seen again.
             TaskState::Killed { by, .. } => {
                 or_settle!(
-                    ferryman_channel::interrupt::abandon_claim(route, &id, &config.agent),
-                    None
-                );
-                or_settle!(
-                    ferryman_channel::ledger::append_ledger_entry(
+                    ferryman_channel::interrupt::let_go_of_killed(
                         route,
-                        &identity,
-                        "interrupt",
+                        &id,
                         &config.agent,
-                        &format!("let go of {id}: killed by {by}"),
-                        Some(&id),
+                        &by,
+                        &identity,
                     ),
                     None
                 );
@@ -9302,6 +9297,65 @@ mod tests {
             shape,
         )
         .unwrap();
+    }
+
+    /// A killed order is let go of once, however often its claim comes back. Dropping a claim
+    /// was a plain delete: a peer that still had the file sent it back, or a Syncthing conflict
+    /// copy of it stayed, and every pass let go of it again. Each time was a ledger line and a
+    /// register request, 594,000 of them on beastly by 28 Dec.
+    #[tokio::test]
+    async fn a_killed_order_is_let_go_of_once_even_when_its_claim_comes_back() {
+        hermetic_machine();
+        let comms = tempfile::tempdir().unwrap();
+        let (route, config) = channel_with_order_for_wisp(comms.path(), "t-dead", NO_ENGINE);
+        // Startup recovery is over: it would release the claim before the kill is looked at.
+        let wisp = AgentIdentity::load_or_create("wisp", &route.attachment).unwrap();
+        recover_own_tasks(&route, &config, &wisp, &crate::Silent).unwrap();
+        ferryman_channel::claim_order(&route, "t-dead", "wisp").unwrap();
+        let dir = ferryman_channel::task_dir(&route, "t-dead");
+        let claim = dir.join("claim.wisp.json");
+        let held = std::fs::read(&claim).unwrap();
+        let mut kill = ferryman_channel::interrupt::Interrupt {
+            order_id: "t-dead".into(),
+            action: InterruptAction::Kill,
+            note: "superseded".into(),
+            issued_by: "boss".into(),
+            created_at: chrono::Utc::now(),
+            signed_by: None,
+            signature: None,
+        };
+        boss().sign_interrupt(&mut kill);
+        ferryman_channel::interrupt::write_interrupt(&route, &kill).unwrap();
+
+        let written = || {
+            let lines = std::fs::read_to_string(route.communications.join("ledger.wisp.jsonl"))
+                .unwrap_or_default()
+                .matches("let go of t-dead")
+                .count();
+            let requests = std::fs::read_dir(route.communications.join("register-requests"))
+                .map_or(0, Iterator::count);
+            (lines, requests)
+        };
+        work_once(&route, &config, &crate::Silent).await.unwrap();
+        let once = written();
+        assert_eq!(once.0, 1, "letting go is recorded");
+
+        // A peer that still had the claim sends it back, and a conflict copy of it turns up.
+        std::fs::write(&claim, &held).unwrap();
+        std::fs::write(
+            dir.join("claim.wisp.sync-conflict-20261224-065745-3CZHHVJ.json"),
+            &held,
+        )
+        .unwrap();
+        for _ in 0..3 {
+            work_once(&route, &config, &crate::Silent).await.unwrap();
+        }
+        assert_eq!(written(), once, "it was let go of already");
+        assert!(
+            ferryman_channel::work_for(&route, "wisp")
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[tokio::test]

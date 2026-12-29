@@ -9,6 +9,7 @@ A hung command no longer looks like work (20 Dec, Josh).
 - **A process left behind cannot hold the worker.** Once the engine has ended, its output pipes get five seconds to close.
 - **Two workers on one machine no longer share one iroh endpoint** (28 Dec). beastly's own worker and SAM's both used the machine's key, so grouchly reached whichever answered and most channels were not carried in that round. The second worker now has a key and status of its own under `lanes/<agent>`.
 - **One slow channel no longer fails the iroh round for every project after it** (28 Dec). Channels are read off the threads that keep the connection alive, and a connection that is lost is opened again for the next project.
+- **A killed order is let go of once** (28 Dec, Josh). The worker deleted its claim, a peer that still had the file sent it back, and every pass let go of it again: each time a ledger line and a register request, 594,000 of them on beastly. It now writes a signed release, which counts whatever comes back.
 
 Buttons instead of typing (26 Dec, Josh). See docs/CHOICES.md.
 - **A Choices page on the dashboard.** `ferry choices add` hands over a set of clips, pictures or videos; the person hears one, presses a button and the next one plays. Quick reasons and a written note are optional, every press is saved at once, and `--pick-one` shows a few side by side. `ferry choices answers` gives the asker the result as JSON.

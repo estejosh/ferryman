@@ -216,6 +216,47 @@ pub fn acknowledge(
     Ok(())
 }
 
+/// Let go of a killed order for good: a signed release, and one ledger line. Returns whether
+/// it was recorded.
+///
+/// Not [`abandon_claim`]: that is a plain delete, which the lane undoes (a peer that still has
+/// the file sends it back) and which misses a Syncthing conflict copy of the claim. The
+/// release travels too, and a claim no newer than it does not count, whoever brings it.
+pub fn let_go_of_killed(
+    route: &ProjectRoute,
+    order_id: &str,
+    agent: &str,
+    by: &str,
+    identity: &crate::AgentIdentity,
+) -> Result<bool> {
+    let mut release = crate::Release {
+        order_id: order_id.to_owned(),
+        released: agent.to_owned(),
+        releaser: agent.to_owned(),
+        reason: format!("killed by {by}"),
+        at: Utc::now(),
+        signed_by: None,
+        signature: None,
+    };
+    identity.sign_release(&mut release);
+    // An agent the roster does not know cannot sign one that counts. Its claim is dropped the
+    // old way, and not recorded: this comes round again if the claim does.
+    if crate::verify_release(&release, &route.agents) != crate::SignatureCheck::Valid {
+        abandon_claim(route, order_id, agent)?;
+        return Ok(false);
+    }
+    crate::write_release(route, &release)?;
+    crate::ledger::append_ledger_entry(
+        route,
+        identity,
+        "interrupt",
+        agent,
+        &format!("let go of {order_id}: killed by {by}"),
+        Some(order_id),
+    )?;
+    Ok(true)
+}
+
 /// Abandon this agent's claim on an order, so another machine can take it.
 pub fn abandon_claim(route: &ProjectRoute, order_id: &str, agent: &str) -> Result<()> {
     let path = crate::task_dir(route, order_id).join(format!("claim.{agent}.json"));
@@ -702,7 +743,11 @@ mod tests {
             "nobody else is offered a killed order"
         );
 
-        abandon_claim(&route, "t-held", "claw").unwrap();
+        // `claw` is not on this roster, so its release would not count: the claim is dropped
+        // and nothing is recorded, however often that happens.
+        let claw = crate::AgentIdentity::load_or_create("claw", &route.attachment).unwrap();
+        assert!(!let_go_of_killed(&route, "t-held", "claw", "orchestrator", &claw).unwrap());
+        assert!(!route.communications.join("ledger.claw.jsonl").exists());
         assert!(
             crate::work_for(&route, "claw").unwrap().is_empty(),
             "once it has let go, the killed order is gone for everyone"

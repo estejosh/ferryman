@@ -719,6 +719,26 @@ async fn a_delete_on_one_machine_removes_the_file_everywhere_and_stays_gone() {
     assert!(!p.b_demo.communications.join("claim.fang.json").exists());
 }
 
+/// A claim dropped by plain delete comes back from a peer that still has it, so nothing may
+/// rely on the file staying gone. A signed release travels too, and still counts beside it.
+#[tokio::test]
+async fn a_claim_deleted_without_a_tombstone_comes_back_from_the_peer() {
+    let p = pair().await;
+    let claim = "tasks/t-1/claim.fang.json";
+    let text = "{\"order_id\":\"t-1\",\"agent\":\"fang\",\"claimed_at\":\"2026-12-11T00:00:00Z\"}";
+    write(&p.a_demo, claim, text);
+    p.a.round().await;
+    assert!(p.b_demo.communications.join(claim).exists());
+
+    ferryman_channel::interrupt::abandon_claim(&p.a_demo, "t-1", "fang").unwrap();
+    assert!(!p.a_demo.communications.join(claim).exists());
+    p.a.round().await;
+    assert_eq!(
+        fs::read_to_string(p.a_demo.communications.join(claim)).unwrap(),
+        text
+    );
+}
+
 #[tokio::test]
 async fn a_delete_is_not_undone_by_a_peer_that_still_has_the_file() {
     // Three machines share `demo`. A deletes; B learns of it; C, which still has the
