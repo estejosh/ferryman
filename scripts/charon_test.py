@@ -520,6 +520,15 @@ for n_ in range(1, charon.MAX_PARTS + 1):
                                 "review.charon.001.json": {"accepted": True}})
 sreq("big2", "hone-chat", at="2026-12-28T12:00:00Z", task="big")
 assert charon.same_request(STOPS, "big2") is None
+# Work handed in and never judged is pointed at, not asked for again; work sent back is not done.
+RESULT = {"result.w.001.json": {"payload": {"output": "fixed it"}}}
+sreq("sub", "hone-chat", CLOSED); sreq("sub-r", files=RESULT); halt("sub-r")
+assert told_stopped() == [("hone-chat", "sub")]
+assert "Stopped: Paint" in calls[-1][-1] and "handed in work first (sub-r)" in calls[-1][-1], calls[-1][-1]
+assert "file it again" not in calls[-1][-1]
+sreq("bad", "hone-chat", CLOSED); sreq("bad-r", files={**RESULT, "review.charon.001.json": {"accepted": False}}); halt("bad-r")
+assert told_stopped() == [("hone-chat", "bad")]
+assert "Stopped, not done" in calls[-1][-1] and "Nobody is working on it now" in calls[-1][-1], calls[-1][-1]
 # Ids are cut at 120 letters, and so is the copy's.
 sreq("z" * 119, "hone-chat"); sreq("z" * 119 + "-"); halt("z" * 119 + "-")
 assert told_stopped() == [("hone-chat", "z" * 119)]

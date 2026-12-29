@@ -1393,14 +1393,23 @@ def tell_stopped():
             key = f"stopped:{ch}/{at[-1]}"
             if notes().get(key):
                 continue
+            # Handed in and never judged (22 Dec, a sweep of paused projects): asking for it again would do it twice.
+            unread = [c for c in at if any(n.startswith("result") for n in os.listdir(td / c))
+                      and (resubmitted(os.listdir(td / c)) or _accepted(ch, c))]
+            again = "If you still need it, file it again and say so."
+            if any(not _accepted(ch, c) or part_left(ch, c) and part_no(c) < MAX_PARTS for c in going):
+                rest = "Another branch of it is still open, so do not file it again yet."
+            elif unread:
+                rest = (f"But it had handed in work first ({', '.join(unread)}). Read that before you ask for it again: "
+                        "it may be done, or say why it cannot be.")
+            elif going:
+                rest = f"Another branch of it is finished. {again}"
+            else:
+                rest = f"Nobody is working on it now. {again}"
             ok, out = ferry("channel", "send", "--from", "charon", "--to", who, "--body",
-                            caller_tag(order_text(ch, tid)) + f"Stopped, not done: {plain(order_text(ch, tid))} (your request "
-                            f"{tid}). {by or 'Someone'} stopped it" + (f": {why[:400]}" if why else " and gave no reason")
-                            + (". Another branch of it is still open, so do not file it again yet."
-                               if any(not _accepted(ch, c) or part_left(ch, c) and part_no(c) < MAX_PARTS for c in going) else
-                               ". Another branch of it is finished. If you still need this one, file it again and say so."
-                               if going else
-                               ". Nobody is working on it now. If you still need it, file it again and say so."), ch=ch)
+                            caller_tag(order_text(ch, tid)) + f"Stopped{'' if unread else ', not done'}: "
+                            f"{plain(order_text(ch, tid))} (your request {tid}). {by or 'Someone'} stopped it"
+                            + (f": {why[:400]}" if why else " and gave no reason") + f". {rest}", ch=ch)
             if ok:
                 mark_note(key)
             lines.append(f"{tid}: stopped, {who} told" if ok else f"{tid}: stopped, {who} not told ({out[-80:]})")
