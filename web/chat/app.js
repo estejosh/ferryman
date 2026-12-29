@@ -88,12 +88,7 @@ async function takeKeyLists(lists) {
   state.homes = S.homesOf(best);
 }
 
-/** Merge the chat of every home machine's list, newest list's copy winning for the same line. */
-function takeLists(lists) {
-  const map = new Map();
-  for (const l of lists) for (const c of l.chat ?? []) map.set(`${c.who}|${c.at}|${c.text}`, c);
-  state.lines = [...map.values()].sort((a, b) => (a.at < b.at ? -1 : 1));
-}
+const takeLists = (lists) => { state.lines = S.mergeChat(lists); };
 
 async function poll() {
   if (state.busy || document.hidden) return;

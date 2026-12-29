@@ -79,6 +79,22 @@ class ChatTest {
         assertEquals("QQ==", shown[0].audio); assertEquals("words", shown[0].transcript)
     }
 
+    @Test fun oneMessageFromTwoHomeMachinesIsOneBubble() {
+        // 23 Dec, as the two machines sent it: grouchly from its conversation, beastly from the order.
+        val grouchly = listOf(
+            ChatLine("josh", "what's going on with hone?", "2026-12-24T02:55:50+00:00", "app-1", "answered"),
+            ChatLine("concierge", "Quiet.", "2026-12-24T02:55:56+00:00", "app-1", "answered"),
+        )
+        val beastly = listOf(ChatLine("josh", "what's going on with hone?", "2026-12-24T02:55:55.373499100+00:00", "app-1", "sent"))
+        for (lists in listOf(listOf(grouchly, beastly), listOf(beastly, grouchly))) {
+            val shown = Chat.show(lists, emptyList())
+            assertEquals(listOf("josh", "concierge"), shown.map { it.who })
+            assertEquals("answered", shown[0].state)
+        }
+        // Really sent twice: two orders, two bubbles.
+        assertEquals(2, Chat.show(listOf(beastly, listOf(beastly[0].copy(order = "app-2"))), emptyList()).size)
+    }
+
     @Test fun whatIsNewIsReadWithoutAnyKey() {
         // The front of a list as home writes it (relay_sync.rs AskBlob), cut off mid-way.
         val head = """{"news":{"chat":1766500000,"brief":true,"ask":1766400000},"format":"ferry-seal-v1","slots":[{"to":"ab"""
