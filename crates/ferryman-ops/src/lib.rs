@@ -20,6 +20,7 @@ pub mod agent;
 pub mod askmachine;
 pub mod attach;
 pub mod buildgate;
+pub mod confine;
 pub mod console;
 pub mod desk;
 pub mod digest;

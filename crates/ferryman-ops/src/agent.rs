@@ -1732,6 +1732,25 @@ async fn run_agent(
             .collect(),
         None => args,
     };
+    // The client wall (`confine`), before anything wraps the command further. A heartbeat
+    // carries the order's project, so a walled lane working in a worktree keeps its own
+    // client's folder.
+    let (binary, args) = {
+        let mut homes = vec![workspace];
+        if let Some(beat) = &heartbeat {
+            homes.extend([
+                beat.route.workspace.as_path(),
+                beat.route.attachment.as_path(),
+            ]);
+        }
+        match config.runner {
+            Runner::Bare => crate::confine::confine(&binary, &args, &homes)?,
+            Runner::Podman(_) | Runner::Docker(_) => {
+                crate::confine::check_mounts(workspace, &config.mounts, &homes)?;
+                (binary, args)
+            }
+        }
+    };
     // ADR 0028, pending snifrig agreement: a heavy order runs through the machine's snifrig
     // queue, but only when the operator turned `snifrig_heavy` on and a snifrig that has the
     // can-i-start check is on PATH. Otherwise this is the same command as always.
@@ -2123,6 +2142,13 @@ pub async fn run_engine_prompt(
         bail!("'{}' failed: {}", command, engine_failure_detail(&run));
     }
     Ok(run.stdout)
+}
+
+/// The engine spawn site, for the client wall's tests.
+#[cfg(test)]
+pub(crate) async fn run_for_test(config: &AgentConfig, workspace: &Path) -> Result<(bool, String)> {
+    let run = run_agent(config, workspace, "go", &[], None).await?;
+    Ok((run.ok, run.stdout))
 }
 
 /// The prompt for a first attempt, or for a revision.
@@ -6172,8 +6198,15 @@ async fn do_work(
         // Recorded here, by the worker, before anything is committed or torn down - and
         // counted for or against the engine on this machine.
         let answer = engine_answer(&run.stdout);
-        let found =
-            collect_evidence(&workdir, git_before.as_ref(), ran, task, &answer, report).await;
+        let found = collect_evidence(
+            (&route.workspace, &workdir),
+            git_before.as_ref(),
+            ran,
+            task,
+            &answer,
+            report,
+        )
+        .await;
         if found.status == ferryman_channel::evidence::Status::Refuted {
             report.warn(&format!("  {id}: evidence {}", found.describe()));
         } else {
@@ -6335,7 +6368,7 @@ const CHECK_LIMIT: Duration = Duration::from_secs(30 * 60);
 /// the order requires, run here rather than asked about. Git is read first, so a
 /// check's build output is never taken for the work.
 async fn collect_evidence(
-    workdir: &Path,
+    (home, workdir): (&Path, &Path),
     before: Option<&ferryman_channel::evidence::Before>,
     (started_at, seconds): (chrono::DateTime<chrono::Utc>, u64),
     task: &Task,
@@ -6366,20 +6399,46 @@ async fn collect_evidence(
     for argv in evidence::required_checks(&task.order.payload) {
         let command = argv.join(" ");
         report.info(&format!("  {id}: running `{command}` to check the claim"));
-        let dir = workdir.to_path_buf();
-        let check =
-            tokio::task::spawn_blocking(move || evidence::run_check(&dir, &argv, CHECK_LIMIT))
-                .await
-                .unwrap_or_else(|error| evidence::CheckRun {
-                    command,
-                    error: Some(format!("{error}")),
-                    ..evidence::CheckRun::default()
-                });
+        let (home, dir) = (home.to_path_buf(), workdir.to_path_buf());
+        let check = tokio::task::spawn_blocking(move || run_confined_check(&home, &dir, &argv))
+            .await
+            .unwrap_or_else(|error| evidence::CheckRun {
+                command,
+                error: Some(format!("{error}")),
+                ..evidence::CheckRun::default()
+            });
         found.checks.push(check);
     }
-    run_gate(&mut found, workdir, id, report).await;
+    run_gate(&mut found, (home, workdir), id, report).await;
     evidence::judge(&mut found, &task.order.payload, answer);
     found
+}
+
+/// The argv of a check behind the client wall: a check runs what the engine wrote.
+fn confined_argv(home: &Path, dir: &Path, argv: &[String]) -> Result<Vec<String>> {
+    let Some((program, args)) = argv.split_first() else {
+        return Ok(Vec::new());
+    };
+    let (program, args) = crate::confine::confine(program, args, &[dir, home])?;
+    Ok(std::iter::once(program).chain(args).collect())
+}
+
+/// [`ferryman_channel::evidence::run_check`] on a confined argv, recorded as the plain one.
+/// Where the wall cannot be built the check does not run, and says why.
+fn run_confined_check(
+    home: &Path,
+    dir: &Path,
+    argv: &[String],
+) -> ferryman_channel::evidence::CheckRun {
+    let mut check = match confined_argv(home, dir, argv) {
+        Ok(confined) => ferryman_channel::evidence::run_check(dir, &confined, CHECK_LIMIT),
+        Err(error) => ferryman_channel::evidence::CheckRun {
+            error: Some(format!("{error:#}")),
+            ..Default::default()
+        },
+    };
+    check.command = argv.join(" ");
+    check
 }
 
 /// Run the project's gate on work that changed something, cheapest check first, and
@@ -6388,7 +6447,7 @@ async fn collect_evidence(
 /// work goes back to the project on what the checks printed, before any model reads it.
 async fn run_gate(
     found: &mut ferryman_channel::evidence::Evidence,
-    workdir: &Path,
+    (home, workdir): (&Path, &Path),
     id: &str,
     report: &dyn Progress,
 ) {
@@ -6417,16 +6476,22 @@ async fn run_gate(
             continue;
         }
         report.info(&format!("  {id}: gate: running `{command}`"));
-        let dir = workdir.to_path_buf();
-        let argv_copy = argv.clone();
-        let mut check =
-            tokio::task::spawn_blocking(move || evidence::run_check(&dir, &argv, CHECK_LIMIT))
-                .await
-                .unwrap_or_else(|error| evidence::CheckRun {
-                    command,
-                    error: Some(format!("{error}")),
-                    ..evidence::CheckRun::default()
-                });
+        // A gate that cannot be run behind the wall judges nothing, either way.
+        let confined = match confined_argv(home, workdir, &argv) {
+            Ok(confined) => confined,
+            Err(error) => {
+                report.warn(&format!("  {id}: gate: `{command}` did not run: {error:#}"));
+                return;
+            }
+        };
+        let (home, dir) = (home.to_path_buf(), workdir.to_path_buf());
+        let mut check = tokio::task::spawn_blocking(move || run_confined_check(&home, &dir, &argv))
+            .await
+            .unwrap_or_else(|error| evidence::CheckRun {
+                command,
+                error: Some(format!("{error}")),
+                ..evidence::CheckRun::default()
+            });
         check.gate = true;
         let mut failed = check.exit_code != Some(0);
         if failed && !strict {
@@ -6434,7 +6499,7 @@ async fn run_gate(
                 "  {id}: gate: `{}` failed; checking whether it failed before this change",
                 check.command
             ));
-            let (dir, base, argv) = (workdir.to_path_buf(), base.clone(), argv_copy);
+            let (dir, base, argv) = (workdir.to_path_buf(), base.clone(), confined);
             check.already_failing = tokio::task::spawn_blocking(move || {
                 evidence::fails_at(&dir, &base, &argv, CHECK_LIMIT)
             })

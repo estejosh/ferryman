@@ -40,7 +40,23 @@ pub enum Scored {
 fn scorer_passes(scorer: &str, output: &str) -> Scored {
     use std::io::Write;
     use std::process::Stdio;
-    let Ok(mut child) = ferryman_channel::source::shell_command(scorer)
+    // A scorer may run what the engine wrote, so it is behind the client wall too.
+    let mut shell = ferryman_channel::source::shell_command(scorer);
+    let program = shell.get_program().to_string_lossy().into_owned();
+    let args: Vec<String> = shell
+        .get_args()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    match crate::confine::confine(&program, &args, &[]) {
+        Err(_) => return Scored::NotRun,
+        // Left as built when there is nothing to hide: Windows quoting depends on it.
+        Ok((wrapper, args)) if wrapper != program => {
+            shell = ferryman_channel::proc::command(wrapper);
+            shell.args(args);
+        }
+        Ok(_) => {}
+    }
+    let Ok(mut child) = shell
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

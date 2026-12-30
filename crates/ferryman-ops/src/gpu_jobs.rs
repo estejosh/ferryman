@@ -462,9 +462,12 @@ fn run_command(queue: &Queue, job: &Job, grant: &str) -> Result<(Option<i32>, St
         .open(queue.log(&job.id))
         .context("open the job's log")?;
     let (program, args) = job.command.split_first().context("no command")?;
-    let mut command = ferryman_channel::proc::command(program);
+    // Any agent can queue a job, and the queue runs it outside that agent's own wall.
+    let home = job.cwd.as_deref().map(std::path::Path::new);
+    let (program, args) = crate::confine::confine(program, args, home.as_slice())?;
+    let mut command = ferryman_channel::proc::command(&program);
     command
-        .args(args)
+        .args(&args)
         .env("FERRYMAN_GPU_GRANT", grant)
         .env("FERRYMAN_GPU_VRAM_MB", job.vram_mb.to_string())
         .env("FERRYMAN_GPU_JOB", &job.id)
