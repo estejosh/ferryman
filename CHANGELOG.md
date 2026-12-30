@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Orders that can only wait for the stopped GPU no longer hold up the rest** (29 Dec). While the GPU is stopped, or the project is walled, the worker leaves GPU engines out when it picks work, so such an order is skipped instead of taking a slot every pass.
+
 A hung command no longer looks like work (20 Dec, Josh).
 - **"Still running" is not progress.** Claude reports every 30 seconds that a tool is still running, and the stall guard counted that as output, so a hung command held its order until the overall limit, up to two hours. After `stall_secs` of nothing else the worker now logs a warning; after the new `tool_stall_secs` (default 3600, 0 = never) it kills the run as stuck. An engine that prints nothing at all is still killed at `stall_secs`.
 - **Heartbeats say what the run is doing**: `working`, `tool-running <name> <secs>s` or `silent <secs>s`, never the command itself. `ferry agent status` shows it.

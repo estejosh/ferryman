@@ -5622,6 +5622,21 @@ fn next_engine(
     next_routed(route, config, task, tried).map(|(engine, _)| engine)
 }
 
+/// The GPU engines nothing may be handed to while the card is `shut`: a full stop, or a walled
+/// project. Counted as able to run, one made an order only it was left for take a slot every
+/// pass, and three such orders kept every newer one from starting (29 Dec).
+fn shut_out(
+    engines: &[crate::engines::EngineSpec],
+    shut: bool,
+    is_gpu: impl Fn(&str) -> bool,
+) -> Vec<String> {
+    engines
+        .iter()
+        .filter(|engine| shut && is_gpu(&engine.name))
+        .map(|engine| engine.name.clone())
+        .collect()
+}
+
 /// [`next_unheld`], under the shared limits ([`crate::limits`]): routine work never takes
 /// an engine whose budget is down to the share kept for urgent work, and uses an engine
 /// ahead of its pace line only when nothing else can run it. High-priority work (a
@@ -5638,6 +5653,10 @@ fn next_routed(
     ),
     String,
 > {
+    let shut = crate::gpu::full_stop().is_some() || ferryman_channel::wall::walled(route);
+    let mut tried = tried.to_vec();
+    tried.extend(shut_out(&config.engines, shut, crate::gpu::is_gpu_engine));
+    let tried = tried.as_slice();
     let urgent = task.order.priority == Some(ferryman_channel::Priority::High);
     let ledger = crate::engines::Ledger::load(&config.agent);
     let (reserved, paced) = crate::limits::held(
@@ -10769,6 +10788,32 @@ mod tests {
             "texty lacks code: {:?}",
             held.map(|h| h.0.name)
         );
+    }
+
+    /// With the card shut and every other engine barred, a sent-back order has nothing to run
+    /// on, so the pass skips it instead of giving it a slot.
+    #[test]
+    fn a_shut_card_is_no_engine_to_redo_on() {
+        hermetic_machine();
+        let engines = fleet(
+            "engines = [\"cloud\", \"card\"]
+             engine.cloud.command = \"ferryman-no-such-engine\"
+             engine.card.command = \"ferryman-no-such-engine\"
+",
+        );
+        let comms = tempfile::tempdir().unwrap();
+        let (route, config) =
+            channel_with_shaped_order_for_wisp(comms.path(), "t-redo", &engines, |order| {
+                order.payload = json!({ "task": "write one line about ferries" });
+            });
+        let task = ferryman_channel::read_task(&route, "t-redo").unwrap();
+        let pick = |shut| {
+            let mut barred = vec!["cloud".to_string()];
+            barred.extend(shut_out(&config.engines, shut, |name| name == "card"));
+            next_engine(&route, &config, &task, &barred)
+        };
+        assert_eq!(pick(false).unwrap().name, "card");
+        assert!(pick(true).is_err());
     }
 
     /// What the worker does with an improvement order whose kind the rules cannot tell: it asks
