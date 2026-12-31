@@ -1272,9 +1272,19 @@ def gist(text):
     return (text or "").split(PART_MARK, 1)[-1].strip()
 
 
+def code_order(ch, tid):
+    """Whether the order itself calls for a code change, judged from the whole request, not its
+    opening line. An unchanged head only means no work was done when a change was expected: an
+    order marked read-only (READ_ONLY, anywhere in it) is not expected to touch code, so an
+    unchanged head there is the normal, correct outcome, not a refusal."""
+    return not READ_ONLY.search(order_text(ch, tid) or "")
+
+
 def no_work(ch, tid):
     """Whether the newest hand-in is a refusal or changed nothing (14 Dec: Crane refused the Beads
-    order, no commit, and Charon accepted it as done)."""
+    order, no commit, and Charon accepted it as done). An unchanged git head only counts against a
+    code-change order (code_order): a read-only order with head_before == head_after did what it
+    was asked."""
     td = COMMS / ch / "tasks" / tid
     try:
         res = sorted((n for n in os.listdir(td) if n.startswith("result.") and "sync-conflict" not in n), key=_rev)
@@ -1283,9 +1293,10 @@ def no_work(ch, tid):
         return False
     ev = p.get("evidence") or {}
     said = str(p.get("output") or p.get("text") or p.get("summary") or "").lstrip()
-    return (said.lower().startswith(("refused", "refusing", "i refuse", "cannot do", "can't do"))
-            or bool(re.search(r"\b(?:no changes (?:were|have been|are) made|nothing (?:was|has been) changed)\b", said, re.I))
-            or (ev.get("git") and ev.get("head_before") and ev.get("head_before") == ev.get("head_after")))
+    refused = (said.lower().startswith(("refused", "refusing", "i refuse", "cannot do", "can't do"))
+               or bool(re.search(r"\b(?:no changes (?:were|have been|are) made|nothing (?:was|has been) changed)\b", said, re.I)))
+    unchanged = bool(ev.get("git") and ev.get("head_before") and ev.get("head_before") == ev.get("head_after"))
+    return refused or (unchanged and code_order(ch, tid))
 
 
 def result_text(ch, tid):
