@@ -1063,6 +1063,9 @@ def act(v, d, josh):
     tid, ch, verdict, note = v.get("id"), v.get("project"), v.get("verdict"), (v.get("note") or "").strip()
     if d is None:
         return f"{tid}: unknown item, ignored"
+    if d.get("kind") == "review" and no_work(ch, tid):
+        text = order_text(ch, tid)
+        return route(ch, tid, home(text), text, "The hand-in refused or reports no work; route it for the work to be done.", rework=True)
     code = d.get("code") and d.get("kind") == "review"
     # Josh is never handed code to fix: what the review cannot settle is tried again tomorrow, and he
     # only gets a yes or no on a clean change to an area he approves (josh_decides).
@@ -1274,13 +1277,14 @@ def no_work(ch, tid):
     order, no commit, and Charon accepted it as done)."""
     td = COMMS / ch / "tasks" / tid
     try:
-        res = sorted(n for n in os.listdir(td) if n.startswith("result.") and "sync-conflict" not in n)
+        res = sorted((n for n in os.listdir(td) if n.startswith("result.") and "sync-conflict" not in n), key=_rev)
         p = json.loads((td / res[-1]).read_text(encoding="utf-8-sig")).get("payload") or {}
     except Exception:
         return False
     ev = p.get("evidence") or {}
     said = str(p.get("output") or p.get("text") or p.get("summary") or "").lstrip()
     return (said.lower().startswith(("refused", "refusing", "i refuse", "cannot do", "can't do"))
+            or bool(re.search(r"\b(?:no changes (?:were|have been|are) made|nothing (?:was|has been) changed)\b", said, re.I))
             or (ev.get("git") and ev.get("head_before") and ev.get("head_before") == ev.get("head_after")))
 
 
@@ -1605,7 +1609,7 @@ def cannot_start(alias):
     return f"{alias} has not run for over {GONE_AFTER_H} hours" if gone(alias) else ""
 
 
-def route(ch, tid, to, task, note, approved=False):
+def route(ch, tid, to, task, note, approved=False, rework=False):
     """Accepted and queued: re-issue the request as an order to an agent with a queue, then close
     the request with the new order's id and its place in that agent's line.
 
@@ -1631,13 +1635,13 @@ def route(ch, tid, to, task, note, approved=False):
                      "handed back: the project does its own server work")
     if tier(task) and not approved:
         return tap(ch, tid, home(task), task, f"only you can decide this. {note}", "")
-    if hops(tid) >= 2:
+    if hops(tid) >= 2 and not rework:
         return tap(ch, tid, home(task), task, f"Crane and Ichabod both sent it back. {note}", "")
     alias = next((a for a in ROUTABLE if a.lower() == str(to or "").lower()
                   or ROUTABLE[a] == to), None)
     if not alias:                                     # Cerberus and other no-queue names: never a dead end
         return leave_request(ch, tid, {"order": task}, f"no queue at '{to}'")
-    dup = same_request(ch, tid)
+    dup = None if rework else same_request(ch, tid)
     if dup:
         return dup
     sam = alias == "SAM" or ch == "sem-ferryman" or SAM_RE.search(f"{task} {order_text(ch, tid)}")
@@ -1649,7 +1653,7 @@ def route(ch, tid, to, task, note, approved=False):
         if missing:
             return park(ch, tid, to, task, note, approved, missing)
         left = [a for a in ok if ROUTABLE[a] != came_back]
-        if came_back and not left:                    # the one that can do it sent it back: say so, never try one that cannot
+        if came_back and not left and not rework:     # the one that can do it sent it back: say so, never try one that cannot
             return close(ch, tid, f"Not done. Only {ok[0] if ok else 'one agent'} can do this and it sent it back. {note} "
                                   "Fix that and file it again with a line starting 'What changed:'.",
                          "refused: the only agent that can do it sent it back")
@@ -1702,6 +1706,9 @@ def route(ch, tid, to, task, note, approved=False):
                if quiet and quiet > 30 and ident not in OWN_AI else "")
             + ("" if blocked else line_note(ident))
             + f"Why {alias}: {note}")
+    if rework:
+        ok, why = ferry("channel", "review", tid, "--notes", f"Charon: no work delivered; routed to {alias} as {new}.", ch=ch)
+        return f"{tid}: routed to {alias} ({new}, #{place})" if ok else f"{tid}: routed to {alias}, send-back not filed ({why[-120:]})"
     return close(ch, tid, text, f"routed to {alias} ({new}, #{place})")
 
 
@@ -2569,6 +2576,9 @@ def who_decides(q, order=""):
 def accept_checked(ch, q):
     """Accept the checked, fault-free hand-in behind a card, for Josh: "" or why it failed. Never merges."""
     tid = q["order_id"]
+    if no_work(ch, tid):
+        text = order_text(ch, tid)
+        return route(ch, tid, home(text), text, "The hand-in refused or reports no work.", rework=True)
     ok, out = ferry("channel", "review", tid, "--accept", "--notes", "Charon accepted it for Josh: checked, "
                     "no fault found, and nothing in it is his to decide (Josh, 22 Dec).", ch=ch)
     if not ok:
@@ -3342,6 +3352,8 @@ def left_carry(ch, tid, answer):
             return f"{tid}: Josh approved; accepted" if ok else \
                 accept_refused(ch, tid, said) or f"{tid}: Josh approved; accept not filed ({said[-160:]})"
         text = order_text(ch, tid)
+        if has_result:
+            return route(ch, tid, home(text), text, "Josh approved.", approved=True, rework=True)
         return route(ch, tid, home(text), text, "Josh approved.", approved=True)   # 29 Dec: it asked him twice
     if has_result:
         ferry("channel", "review", tid, "--notes", f"Josh answered '{answer}': redo it", ch=ch)
@@ -4044,6 +4056,9 @@ def judge(items, budget, lim, day, month, reason="manual", model="sonnet", gener
     lines, josh = [], []
     gated, diffs, left = {}, 0, {"gates": GATE_PER_WAKE, "until": time.monotonic() + GATE_WAKE_SECS}
     for d in dossiers:
+        if d["kind"] == "review" and no_work(d["project"], d["id"]):
+            d["review"] = "no_work"
+            continue
         if d["code"] and d["kind"] == "review":
             how, why, area = code_path(d["project"], d["id"], left)
             if how == "model" and diffs + len(why) > wake_diff_cap(lim):
@@ -4057,7 +4072,7 @@ def judge(items, budget, lim, day, month, reason="manual", model="sonnet", gener
                 continue
             else:
                 gated[(d["project"], d["id"])] = (how, why)
-    paid = [d for d in dossiers if not d["code"] or d.get("review") == "model"]
+    paid = [d for d in dossiers if d.get("review") != "no_work" and (not d["code"] or d.get("review") == "model")]
     # The spend is recorded *before* anything that can raise, and never taken back: a call that
     # fails or times out has still been paid for, so it counts against the wake and the day and
     # month caps and the retry is not free. Until the call reports its real cost, the estimate is
@@ -4084,6 +4099,10 @@ def judge(items, budget, lim, day, month, reason="manual", model="sonnet", gener
     judged = {(v.get("project"), v.get("id")) for v in verdicts}
     for d in dossiers:            # gate failures and Josh's code: decided with no model call
         key = (d["project"], d["id"])
+        if d.get("review") == "no_work":
+            verdicts = [v for v in verdicts if (v.get("project"), v.get("id")) != key]
+            verdicts.append({"id": d["id"], "project": d["project"], "verdict": "send_back", "note": "No work delivered"})
+            continue
         if d.get("review") == "later" or key in gated:      # never the model's call on these
             verdicts = [v for v in verdicts if (v.get("project"), v.get("id")) != key]
         if d.get("review") == "later":

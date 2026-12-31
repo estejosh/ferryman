@@ -738,6 +738,20 @@ calls.clear()
 out = charon.left_carry(CC, "j12", "approve")
 assert "routed to" in out and not any("Josh approved it" in c for c in calls), out
 assert charon.no_work(CC, "j12") and not charon.no_work(CC, "j5")
+
+# Fructly's handed-over request: none of these hand-ins may reach model approval,
+# even after multiple routing hops or when the code request starts with context.
+for suffix, output, before, after in [("a", "Refused: outside my charter", "a", "b"),
+                                      ("b", "No changes were made.", "a", "b"),
+                                      ("c", "Completed.", "same", "same")]:
+    tid = "o-claude-ai-josh-1797258576846-r-r-" + suffix
+    item = handin(tid, order="Background and context\nPlease implement the requested fix.")
+    path = charon.COMMS / CC / "tasks" / tid / "result.crane.001.json"
+    path.write_text(json.dumps({"payload": {"output": output, "evidence": {
+        "git": True, "head_before": before, "head_after": after}}}))
+    out = run([item], model=[{"id": tid, "verdict": "accept", "note": "fine"}])
+    assert not asked and not any("--accept" in c or "tap" in c for c in calls), (out, calls)
+    assert any(c[:2] == ("channel", "order") for c in calls), (out, calls)
 # A rules change looks again, once, at what the old rules gave Josh.
 assert charon.josh_mark(CC, "j5") == f"josh:1:{charon.CODE_RULES}" and charon.josh_mark(CC, "j5") != "josh:1"
 
