@@ -152,6 +152,16 @@ pub fn key_list_holds(list: &KeyList, master: &str, master_key: &str) -> bool {
         ) == SignatureCheck::Valid
 }
 
+/// The owner's id: the SHA-256 of their master's Ed25519 public key, in hex (ADR 0039
+/// amendment, 8 Dec 2026). A mailbox on the shared relay is named by it; nobody registers,
+/// and nobody but that key can change who writes there. Hashes the key's bytes, not its
+/// hex: the app and the server must agree bit for bit.
+#[must_use]
+pub fn owner_id(master_public_key_hex: &str) -> String {
+    let bytes = hex::decode(master_public_key_hex.trim()).unwrap_or_default();
+    hex::encode(Sha256::digest(&bytes))
+}
+
 /// The list as a roster, to verify requests against.
 #[must_use]
 pub fn roster_of(list: &KeyList) -> Vec<AgentRoute> {
