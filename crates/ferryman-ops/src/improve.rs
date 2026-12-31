@@ -890,6 +890,10 @@ fn plan_prompt(project: &str, evidence: &str, max: usize) -> String {
          engine grades every finished improvement on exactly this, and a failing grade \
          counts against the engines that planned and built it. Fewer is better than \
          padded: plan nothing rather than something that is not objective.\n\n\
+         Channel bridge settings, including grants in the git-excluded \
+         .ferryman/bridge.toml, are Ferryman configuration, not project repository \
+         improvements. Do not issue project-repository orders to change or commit them; \
+         Ferryman owns their configuration and rollout.\n\n\
          If something only the project's owner can answer would change what you plan, \
          add at most two short questions, each with a few answers to choose from; leave \
          \"questions\" out otherwise. Plan anyway: the owner answers on their phone, and \
