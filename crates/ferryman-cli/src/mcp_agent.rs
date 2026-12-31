@@ -1801,6 +1801,9 @@ impl Agent {
             }
             r
         };
+        // Wishes first: a person asked for these to be built, and only the head can decide.
+        let wishes = ferryman_channel::wish::pending(&route);
+        open.sort_by_key(|t| !wishes.iter().any(|w| w.id == t.order.id));
         let open_rows: Vec<Value> = open.iter().take(open_cap).map(|t| row(t)).collect();
         let mine: Vec<Value> = tasks
             .iter()
@@ -1908,6 +1911,19 @@ impl Agent {
             "waiting_on_you": waiting,
             "next": next,
         });
+        if !wishes.is_empty() {
+            data["wishes"] = json!(
+                wishes
+                    .iter()
+                    .take(open_cap)
+                    .map(|w| {
+                        let mut v = ferryman_channel::wish::summary(w);
+                        v["said"] = json!(short(&w.quote, 200));
+                        v
+                    })
+                    .collect::<Vec<_>>()
+            );
+        }
         if open_total > open_cap {
             data["open_total"] = json!(open_total);
         }

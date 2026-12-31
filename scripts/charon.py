@@ -86,6 +86,9 @@ RERAISE_MIN = 30                                                                
 ROUTINE_WORDS = ("merge", "deploy", "restart", "seat")                                                 # standing approval, SYSTEMDIRECTIVES v26
 # ponytail: keyword match; a request with these words needs Josh (tier 2 or 3) whatever else it says.
 TIER_WORDS = ("flash", "power", "spend", "money", "lockout", "firewall", "dns", "tailscale", "delete", "legal", "signing")
+# "build this into <project>" (the firm phrases of wishes.toml): Charon's wish route files it as a
+# signed draft order for the head with `ferry wish`, with no model, and closes the request.
+WISH = re.compile(r"\b(?:build this into|should be built into|this should be in)\s+([\w-]+)", re.I)
 SUPERSEDED = re.compile(r"superseded|duplicate|already done", re.I)
 
 # The projects Charon leads: its heartbeat is taken in each, so ferry_primary shows it alive there.
@@ -631,6 +634,8 @@ def waiting(access=False):
                     items.append(("access", ch, tid, title, last))
             elif low.startswith(("ask:", "vps:", "refused:")) or "for charon" in low:
                 items.append(("ask" if low.startswith(("ask:", "vps:")) else "route", ch, tid, title, last))
+            elif (m := WISH.search((o.get("payload") or {}).get("task") or "")) and (COMMS / f"{m.group(1).lower()}-ferryman").is_dir():
+                items.append(("wish", ch, tid, title, last))
             elif (not is_worker(o.get("issued_by")) and not low.startswith("join request")
                   and t.timestamp() - last > 1800):
                 # A project's own request that names no agent and has no prefix: nobody else ever
@@ -1703,6 +1708,26 @@ def route(ch, tid, to, task, note, approved=False):
             + ("" if blocked else line_note(ident))
             + f"Why {alias}: {note}")
     return close(ch, tid, text, f"routed to {alias} ({new}, #{place})")
+
+
+def file_wishes(items):
+    """The wish route: each "build this into <project>" request becomes a signed draft order in that
+    project (`ferry wish`) and the request ends with its id. One that could not be filed (the asker is
+    no operator there, say) goes on as an ordinary ask for the model. Returns the items left to judge."""
+    left = []
+    for kind, ch, tid, title, last in items:
+        if kind != "wish":
+            left.append((kind, ch, tid, title, last))
+            continue
+        text = order_text(ch, tid)
+        proj = WISH.search(text).group(1).lower()
+        ok, out = ferry("wish", text, "--project", proj, "--via", "charon", ch=f"{proj}-ferryman")
+        if ok:
+            log(close(ch, tid, f"Saved as a draft for the head of {proj}: {out}", f"filed as a wish in {proj}"))
+        else:
+            log(f"{tid}: wish not filed ({out[-120:]}); judged as an ask")
+            left.append(("ask", ch, tid, title, last))
+    return left
 
 
 def routine(text):
@@ -3977,8 +4002,8 @@ def wake(reason="n8n"):
     except Exception:
         pass
     today = f"{now():%Y-%m-%d}"
-    items = [i for i in waiting() if seen.get(f"{i[1]}/{i[2]}") not in (judged_mark(i[1], i[2]), josh_mark(i[1], i[2]))
-             and not (i[0] in REQUESTS and ended(i[1], i[2]))]
+    items = file_wishes([i for i in waiting() if seen.get(f"{i[1]}/{i[2]}") not in (judged_mark(i[1], i[2]), josh_mark(i[1], i[2]))
+                         and not (i[0] in REQUESTS + ("wish",) and ended(i[1], i[2]))])
     if not items:
         return {"ran": False, "why": "nothing waiting", "day": day, "month": month, "heartbeat": True}
     if month >= lim["per_month_usd"]:
@@ -4417,7 +4442,7 @@ def judge_command(items, budget=None, reason="manual"):
         for tid in sorted(missing):
             print(f"{tid}: not waiting (no order, claimed, or already answered)")
     else:
-        chosen = sorted(waiting(), key=lambda i: ({"ask": 0, "route": 1, "review": 2}[i[0]], -i[4]))
+        chosen = sorted(file_wishes(waiting()), key=lambda i: ({"ask": 0, "route": 1, "review": 2}[i[0]], -i[4]))
         chosen = chosen[:wake_items(lim)]
     if not chosen:
         print("nothing waiting")
