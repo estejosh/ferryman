@@ -34,6 +34,7 @@ pub mod entitlement;
 pub mod events;
 pub mod evidence;
 pub mod ferry;
+pub mod fleet_guard;
 pub mod fleethome;
 pub mod focus;
 pub mod focus_suggest;
