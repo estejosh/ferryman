@@ -417,10 +417,9 @@ class MainActivity : AppCompatActivity() {
                 }
                 Api.pair(base, s, label)
             }
-            val p = code.split(":")
             // A malformed code (an old computer, a cut-off reply) must not crash the app.
-            if (p.size != 5 || p[0] != "ferry1") throw RuntimeException("Your computer's Ferry gave an answer this app doesn't understand. Update Ferry on your computer, then try again.")
-            val session = Api.login(base, p[1], p[2], p[3])
+            val p = Pairing.parse(code) ?: throw RuntimeException(Pairing.UNREADABLE)
+            val session = Api.login(base, p.name, p.id, p.unlock)
             runOnUiThread {
                 val seal = try { Vault.sealCipher() } catch (e: Exception) {
                     busy = false
@@ -435,7 +434,8 @@ class MainActivity : AppCompatActivity() {
                         error = "Setting up didn't finish. Try again."
                         return@fingerprint
                     }
-                    Vault.setBase(this, base)
+                    // A v2 code says where the computer is; a v1 code leaves the address we paired on.
+                    Vault.setBase(this, p.computer.ifEmpty { base })
                     token = session
                     screen = Screen.Home
                     refresh()
