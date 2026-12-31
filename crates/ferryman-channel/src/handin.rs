@@ -729,6 +729,9 @@ pub struct Entry {
     /// The verdict that lets this exact hand-in be landed, when there is one. See [`approval`].
     #[serde(skip_serializing_if = "Option::is_none")]
     pub approval: Option<Approval>,
+    /// Why there is none, in plain words, for a hand-in that is waiting.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub not_approved: Option<&'static str>,
 }
 
 /// A signed yes on a hand-in, by someone other than whoever made it.
@@ -739,34 +742,104 @@ pub struct Approval {
     pub notes: String,
 }
 
+/// No yes on the newest result: the everyday state of a hand-in nobody has judged.
+pub const NO_YES_YET: &str = "nobody has said yes to it yet";
+
 /// The newest verdict on the newest result, if it is a yes that covers this hand-in: given
-/// after the hand-in was signed (a patch replaced since is not what was read), by neither the
-/// agent that did the work nor the one that signed the patch, on an order nobody stopped.
+/// after the hand-in was signed (a patch replaced since is not what was read), on the round
+/// the hand-in was made for ([`is_for`]), by neither the agent that did the work nor the one
+/// that signed the patch, on an order nobody stopped. Otherwise why not, in plain words.
 /// `read_task` has already dropped verdicts whose signature or authority does not hold.
-fn approval(route: &ProjectRoute, manifest: &Manifest) -> Option<Approval> {
-    let task = crate::read_task(route, &manifest.order).ok()?;
+fn approval(
+    route: &ProjectRoute,
+    manifest: &Manifest,
+    patch: &[u8],
+) -> std::result::Result<Approval, &'static str> {
+    let task = crate::read_task(route, &manifest.order).map_err(|_| "its order cannot be read")?;
     if !task.kills.is_empty() {
-        return None;
+        return Err("the order was stopped");
     }
-    let result = task.results.iter().max_by_key(|r| r.revision)?;
-    let review = task
-        .reviews
-        .iter()
-        .max_by_key(|r| (r.revision, r.reviewed_at))?;
+    let (Some(result), Some(review)) = (
+        task.results.iter().max_by_key(|r| r.revision),
+        task.reviews
+            .iter()
+            .max_by_key(|r| (r.revision, r.reviewed_at)),
+    ) else {
+        return Err(NO_YES_YET);
+    };
+    if !review.accepted || review.revision != result.revision {
+        return Err(NO_YES_YET);
+    }
     let signer = review.signed_by.as_deref().unwrap_or(&review.reviewer);
     let own = |name: &str| {
         name.eq_ignore_ascii_case(&result.agent) || name.eq_ignore_ascii_case(&manifest.agent)
     };
-    (review.accepted
-        && review.revision == result.revision
-        && review.reviewed_at > manifest.created_at
-        && !own(&review.reviewer)
-        && !own(signer))
-    .then(|| Approval {
+    if own(&review.reviewer) || own(signer) {
+        return Err("the yes is from the agent that did the work");
+    }
+    if review.reviewed_at <= manifest.created_at {
+        return Err("it was handed in after the yes, so nobody has read this copy");
+    }
+    if !is_for(result, &task.results, manifest, patch) {
+        return Err("the yes is for a newer round than the one handed in");
+    }
+    Ok(Approval {
         by: review.reviewer.clone(),
         at: review.reviewed_at,
         notes: review.notes.clone().unwrap_or_default(),
     })
+}
+
+/// Whether the hand-in carries the work of `result`, going only by signed records.
+///
+/// A worker writes the digest of the patch it cut into its result. Results without one (older
+/// ones, and those submitted by an engine or a chat) match when the patch ends at the commit
+/// the result names, or when the hand-in was made after the round before was submitted and
+/// this round does not say its own hand-in failed.
+fn is_for(
+    result: &crate::TaskResult,
+    all: &[crate::TaskResult],
+    manifest: &Manifest,
+    patch: &[u8],
+) -> bool {
+    let said = |key: &str| result.payload.get(key).and_then(|value| value.as_str());
+    if let Some(digest) = said("handin_sha256") {
+        return digest == manifest.patch_sha256;
+    }
+    if let Some(tip) = patch_tip(patch)
+        && ["worktree_head", "ref"]
+            .iter()
+            .filter_map(|key| said(key))
+            .any(|commit| commit.len() >= 7 && tip.starts_with(commit))
+    {
+        return true;
+    }
+    said("handin_failed").is_none()
+        && all
+            .iter()
+            .filter(|earlier| earlier.revision < result.revision)
+            .all(|earlier| earlier.submitted_at < manifest.created_at)
+}
+
+/// The commit a `git format-patch` stream ends at: the last `From <commit> <fixed date>` line.
+fn patch_tip(patch: &[u8]) -> Option<&str> {
+    patch
+        .split(|byte| *byte == b'\n')
+        .rev()
+        .filter_map(|line| std::str::from_utf8(line).ok())
+        .find_map(|line| {
+            line.trim_end()
+                .strip_prefix("From ")?
+                .strip_suffix(" Mon Sep 17 00:00:00 2001")
+        })
+        .filter(|commit| commit.len() >= 40 && commit.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// The digest of the patch in a hand-in folder, as its manifest says it.
+#[must_use]
+pub fn digest(folder: &Path) -> Option<String> {
+    let text = fs::read_to_string(folder.join("handin.json")).ok()?;
+    Some(serde_json::from_str::<Manifest>(&text).ok()?.patch_sha256)
 }
 
 fn signature_label(check: &SignatureCheck) -> &'static str {
@@ -830,17 +903,22 @@ fn list_one(route: &ProjectRoute, dir: &Path, entries: &mut Vec<Entry>) {
         else {
             continue;
         };
-        let signature = match read(route, &folder) {
+        let (signature, patch) = match read(route, &folder) {
             // A hand-in found in some other agent's folder is not that agent's to write.
-            Ok(_) if !in_its_agents_folder(dir, &folder, &manifest) => "invalid",
-            Ok((_, check, _)) => signature_label(&check),
-            Err(_) => "invalid",
+            Ok(_) if !in_its_agents_folder(dir, &folder, &manifest) => ("invalid", Vec::new()),
+            Ok((_, check, patch)) => (signature_label(&check), patch),
+            Err(_) => ("invalid", Vec::new()),
         };
         let status = status_of(route, &folder, &manifest);
         // Reading the order costs time, so only where the answer can matter.
-        let approval = (status == Status::Waiting && signature == "valid")
-            .then(|| approval(route, &manifest))
-            .flatten();
+        let (approval, not_approved) = if status == Status::Waiting && signature == "valid" {
+            match approval(route, &manifest, &patch) {
+                Ok(yes) => (Some(yes), None),
+                Err(why) => (None, Some(why)),
+            }
+        } else {
+            (None, None)
+        };
         entries.push(Entry {
             status,
             order,
@@ -851,6 +929,7 @@ fn list_one(route: &ProjectRoute, dir: &Path, entries: &mut Vec<Entry>) {
             branch: manifest.branch.clone(),
             path: folder,
             approval,
+            not_approved,
         });
     }
 }
@@ -1388,6 +1467,127 @@ mod tests {
             "old patch"
         );
         assert!(say(&fleet.worker, true, later, false).is_none(), "its own");
+    }
+
+    /// charon-buttons-1121 (Dec 2026): round 1 was handed in, round 5 was accepted with no
+    /// hand-in, and the yes was read as a yes to round 1's patch.
+    #[test]
+    fn a_yes_counts_only_for_the_round_that_was_handed_in() {
+        let fleet = fleet();
+        let (repo, base) = worker_checkout(&fleet);
+        let work = fleet.dir.path().join("work").join("proj");
+        let start = Utc::now();
+        let folder = make(&fleet, &fleet.worker, "o-5", &repo, Some(&base)).unwrap();
+        let tip = git(&repo, &["rev-parse", "HEAD"]);
+        let order: crate::Order = serde_json::from_value(serde_json::json!({
+            "id": "o-5", "project_id": "proj", "issued_by": "josh", "assigned_to": "worker",
+            "requires_approval": false, "requires_review": true, "depends_on": [],
+            "payload": {"task": "do the thing"}, "created_at": start,
+        }))
+        .unwrap();
+        let dir = fleet.route.communications.join("tasks").join("o-5");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("order.json"), serde_json::to_vec(&order).unwrap()).unwrap();
+        let submit = |revision: u32, minutes: i64, payload: serde_json::Value| {
+            let mut result = crate::TaskResult {
+                order_id: "o-5".into(),
+                agent: "worker".into(),
+                revision,
+                submitted_at: start + chrono::Duration::minutes(minutes),
+                payload,
+                signed_by: None,
+                signature: None,
+            };
+            fleet.worker.sign_result(&mut result);
+            fs::write(
+                dir.join(format!("result.worker.{revision:03}.json")),
+                serde_json::to_vec(&result).unwrap(),
+            )
+            .unwrap();
+            let mut review = crate::Review {
+                order_id: "o-5".into(),
+                revision,
+                reviewer: "josh".into(),
+                reviewed_at: start + chrono::Duration::minutes(minutes + 1),
+                accepted: true,
+                notes: Some("read it".into()),
+                signed_by: None,
+                signature: None,
+            };
+            fleet.josh.sign_review(&mut review);
+            fs::write(
+                dir.join(format!("review.{revision:03}.json")),
+                serde_json::to_vec(&review).unwrap(),
+            )
+            .unwrap();
+            list(&fleet.route, &work).unwrap().remove(0)
+        };
+        let other = "c".repeat(40);
+        let head = |commit: &str| serde_json::json!({ "worktree_head": commit });
+        assert!(submit(1, 1, head(&tip)).approval.is_some(), "its own round");
+        let stale = submit(5, 10, head(&other));
+        assert!(stale.approval.is_none(), "round 5 was never handed in");
+        assert_eq!(
+            stale.not_approved,
+            Some("the yes is for a newer round than the one handed in")
+        );
+        // Sent in again unchanged, by commit or by a short ref: the same patch still stands.
+        assert!(submit(6, 20, head(&tip)).approval.is_some());
+        let short = serde_json::json!({ "ref": &tip[..9] });
+        assert!(submit(7, 30, short).approval.is_some());
+        // A worker's result names the patch itself, and then only that patch counts.
+        let named =
+            |digest: &str| serde_json::json!({ "worktree_head": tip, "handin_sha256": digest });
+        assert!(
+            submit(8, 40, named(&digest(&folder).unwrap()))
+                .approval
+                .is_some()
+        );
+        assert!(submit(9, 50, named("0")).approval.is_none());
+    }
+
+    /// Hand-ins made before results named their patch: an extra commit after the hand-in does
+    /// not undo the yes, but a round that says its own hand-in failed has none.
+    #[test]
+    fn an_older_hand_in_with_no_digest_still_counts_for_its_own_round() {
+        let now = Utc::now();
+        let result = |revision, submitted_at, payload| crate::TaskResult {
+            order_id: "o".into(),
+            agent: "worker".into(),
+            revision,
+            submitted_at,
+            payload,
+            signed_by: None,
+            signature: None,
+        };
+        let manifest = Manifest {
+            format: FORMAT.into(),
+            order: "o".into(),
+            project: "proj".into(),
+            agent: "worker".into(),
+            base: String::new(),
+            branch: "b".into(),
+            files: Vec::new(),
+            patch_sha256: "d".into(),
+            created_at: now,
+            signed_by: None,
+            signature: None,
+        };
+        let patch = format!(
+            "From {} Mon Sep 17 00:00:00 2001\nSubject: x\n",
+            "a".repeat(40)
+        );
+        let hour = chrono::Duration::hours(1);
+        let head = serde_json::json!({ "worktree_head": "b".repeat(40) });
+        let first = result(1, now - hour, serde_json::json!({}));
+        let second = result(2, now + hour, head.clone());
+        let all = [first, second.clone()];
+        assert!(is_for(&second, &all, &manifest, patch.as_bytes()));
+        let mut failed = second;
+        failed.payload["handin_failed"] = serde_json::json!("no");
+        assert!(!is_for(&failed, &all, &manifest, patch.as_bytes()));
+        assert_eq!(patch_tip(patch.as_bytes()), Some("a".repeat(40).as_str()));
+        assert_eq!(patch_tip(b"From x\n"), None);
     }
 
     #[test]

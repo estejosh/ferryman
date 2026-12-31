@@ -61,7 +61,9 @@ not a machine: when the master appoints another head (by signed words, from anyw
 including Telegram), the new head inherits the queue. Nothing waits on the old machine.
 
 Workers that already push (`push = "<remote>"` in `agent.toml`) keep pushing **only if they
-are the current head**. Otherwise their finished branch becomes a hand-in automatically.
+are the current head**, or while the project has no head. Otherwise their finished branch
+becomes a hand-in automatically; so does any branch with nowhere to push or whose push failed,
+head or no head (2026-12-31).
 
 ### 4. Areas, for teams
 

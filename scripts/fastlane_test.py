@@ -5,11 +5,14 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 tmp = Path(tempfile.mkdtemp())
 os.environ["HOME"] = str(tmp)
 os.environ["FERRYMAN_ROOT"] = str(tmp / "root")
+os.environ["FASTLANE_TMP"] = str(tmp / "test-tmp")
 spec = importlib.util.spec_from_file_location("fastlane", Path(__file__).with_name("fastlane.py"))
 lane = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(lane)
@@ -18,7 +21,8 @@ entry = {"order": "o-1", "agent": "w", "status": "waiting", "signature": "valid"
          "created_at": "2026-12-15T09:00:00Z"}
 v = lambda files=("src/a.rs",), project="demo", **k: lane.verdict(project, {**entry, **k}, files)  # noqa: E731
 assert v() == ""
-assert v(approval=None) == "not approved yet"
+assert v(approval=None) == lane.NO_YES
+assert v(approval=None, not_approved="the yes is for a newer round than the one handed in").startswith("the yes is for a newer")
 assert "signature" in v(signature="invalid")
 assert "nobody has read it" in v(approval={**YES, "notes": "Charon: routed to Ichabod (o-1-r, #47)"})
 assert v(approval={**YES, "notes": "Charon: the request is routed to the right page now"}) == ""
@@ -33,8 +37,6 @@ assert "only Josh" in v(files=["src/auth.rs"])
 assert "only Josh" in v(files=["src/auth.rs"], approval={**YES, "by": "claude-ai-josh"})   # a chat head is not Josh
 assert v(files=["src/auth.rs"], approval={**YES, "by": "charon", "notes": "Josh approved it"}) == ""
 assert "only Josh" in v(files=["src/auth.rs"], approval={**YES, "notes": "Josh approved it"})        # anyone can write that
-assert lane.landed(["a", "b"], {"a", "b", "c"}, "x") and not lane.landed(["a", "z"], {"a"}, "x")
-assert not lane.landed([], set(), "x") and lane.landed([], set(), "")
 old = "1796259759288"
 assert set(lane.spent_reminders([f"join-up-{old}-late3-r", f"join-up-{old}", "o-1"], {"up"})) == {f"join-up-{old}-late3-r", f"join-up-{old}"}
 assert set(lane.spent_reminders([f"join-a-b-{old}-late{n}" for n in (2, 10, 9)] + [f"join-a-b-{old}-h"], set())) == \
@@ -105,4 +107,111 @@ held = {"path": str(tmp / "ch" / "handins" / "o-p"), "order": "o-p"}
 assert not lane.paused(held)
 (d / "interrupt.1.json").write_text('{"action": "pause"}')
 assert lane.paused(held)
+
+# A later round is not "already there" because an earlier one, with the same subject, landed.
+git(work, "fetch", "-q")
+git(work, "checkout", "-q", "-B", "main", "origin/main")
+(work / "bad.txt").unlink()
+commit(work, "r.py", "round one\n", "o-r: the work")
+git(work, "push", "-q", "origin", "main")
+time.sleep(1.1)
+soon = datetime.now(timezone.utc).isoformat().replace("+00:00", "123Z")          # nanoseconds, as Rust writes them
+second = {**handin("o-r", "r.py", "round five\n", "o-r: the work"), "created_at": soon}
+assert go(second)[0] == "landed" and git(hub, "show", "main:r.py") == "round five"
+assert go(second)[0] == "already there"
+# A person merged it in another shape, after it was handed in: there already.
+soon = lane.stamp()
+shaped = {**handin("o-m", "m.py", "as handed in\n", "o-m: the work"), "created_at": soon}
+git(work, "fetch", "-q")
+git(work, "checkout", "-q", "-B", "main", "origin/main")
+commit(work, "m.py", "as merged by hand\n", "o-m: the work")
+git(work, "push", "-q", "origin", "main")
+assert go(shaped)[0] == "already there"
+
+# Tests run with a temp folder outside the ferry folder, cleaned up after, and the live folders read-only.
+root = tmp / "root"
+(root / "fleet").mkdir(parents=True, exist_ok=True)
+probe = tmp / "probe"
+probe.mkdir()
+(probe / "t.py").write_text(
+    "import os, sys, tempfile\n"
+    f"root = {str(root)!r}\n"
+    "assert not os.path.realpath(tempfile.gettempdir()).startswith(os.path.realpath(root)), 'inside'\n"
+    "open(os.path.join(tempfile.gettempdir(), 'left'), 'w').close()\n"
+    "open(os.path.join(root, 'fleet', 'forged.json'), 'w').close()\n")
+py = Path(sys.executable).as_posix()
+failed, _ = lane.prove(probe, [f"{py} t.py"])
+assert not (tmp / "test-tmp").exists()
+if lane.read_only():
+    assert failed and not (root / "fleet" / "forged.json").exists()        # it could not write there
+else:
+    assert failed == "" and (root / "fleet" / "forged.json").exists()      # no bwrap here: only the temp folder protects
+    (root / "fleet" / "forged.json").unlink()
+lane.TEST_TMP = root / "tmp" / "x"
+assert lane.prove(probe, [f"{py} t.py"])[0] is None                        # never inside the ferry folder
+lane.TEST_TMP = tmp / "test-tmp"
+assert lane.prove(probe, ["no-such-program"])[0] is None
+
+# A whole pass: refusals are written down, a held order waits until it is let go, and code
+# accepted a day ago that is not on main is told once.
+space = root / "repos" / "demo"
+space.mkdir(parents=True)
+chan = root / "comms" / "demo-ferryman"
+lane.workspaces = lambda: {"demo": (space, str(hub))}
+sent, listed = [], []
+lane.ferry = lambda *a, ws: (sent.append(a), (0, json.dumps(listed) if a[:2] == ("work", "list") else ""))[1]
+real_run = lane.run
+lane.run = lambda *c, **k: (sent.append(c), (0, ""))[1] if c[0] == "ferry" else real_run(*c, **k)
+book = lambda: json.loads(lane.STATE.read_text())  # noqa: E731
+nobody, stale, twokeys, wait = (handin(n, f"{n}.md", "x\n", n) for n in ("o-none", "o-stale", "improve-1", "o-held"))
+nobody.update(approval=None, not_approved=lane.NO_YES)
+stale.update(approval=None, not_approved="the yes is for a newer round than the one handed in")
+listed += [nobody, stale, twokeys, wait]
+lane.HOLD.parent.mkdir(parents=True, exist_ok=True)
+lane.HOLD.write_text('{"demo/o-held": "older work"}')
+at = main_at()
+lane.main(False)
+b = book()
+assert "demo/o-none" not in b and "newer round" in b["demo/o-stale"]["words"] and "two keys" in b["demo/improve-1"]["words"]
+assert b["demo/o-held"]["words"] == "held: older work" and main_at() == at
+lane.HOLD.write_text("{oops")
+lane.HOLD.with_name("lane.json").write_text(json.dumps({k: b[k] for k in b if k != "demo/o-held"}))
+lane.main(False)
+assert main_at() == at                                                     # an unreadable hold list lets nothing go
+lane.HOLD.write_text("{}")
+lane.main(False)
+assert book()["demo/o-held"]["what"] == "landed" and main_at() != at
+
+hours = lambda h: (datetime.now(timezone.utc) - timedelta(hours=h)).strftime("%Y-%m-%dT%H:%M:%SZ")  # noqa: E731
+
+
+def done(order, rev, at, **body):
+    d = chan / "tasks" / order
+    d.mkdir(parents=True, exist_ok=True)
+    (d / f"result.w.{rev:03}.json").write_text(json.dumps({"revision": rev, "agent": "w", "submitted_at": at,
+                                                           "payload": {"branch_kept": True, "worktree_head": "c" * 40, **body}}))
+    (d / f"review.{rev:03}.json").write_text(json.dumps({"revision": rev, "accepted": True, "reviewer": "r", "reviewed_at": at}))
+
+
+assert json.loads(lane.LATE.read_text())["told"] == {}                     # the first run only starts the clock
+told = lambda: [a for a in sent if a[:3] == ("ferry", "notify", "send")]  # noqa: E731
+done("o-before", 1, hours(80))                                             # accepted before the check existed
+done("o-lost", 1, hours(30))
+done("o-lost2", 1, hours(29))
+done("o-young", 1, hours(2))
+done("o-there", 1, hours(30), worktree_head=git(hub, "rev-parse", "main"))
+done("o-report", 1, hours(30), branch_kept=False, worktree_head=None)
+lane.LATE.write_text(json.dumps({"since": hours(48), "checked": "", "told": {}}))
+lane.main(False)
+assert len(told()) == 1 and "demo: 2 finished changes" in told()[0][-1] and "2 because it was never handed in" in told()[0][-1], told()
+assert "o-lost" not in told()[0][-1] and "info" in told()[0]
+for _ in range(2):
+    lane.LATE.write_text(json.dumps({**json.loads(lane.LATE.read_text()), "checked": ""}))
+    lane.main(False)
+assert len(told()) == 1                                                    # once
+(chan / "WALLED").write_text("")
+done("o-lost", 2, hours(26))                                               # a new round is new news, in its own channel
+lane.LATE.write_text(json.dumps({**json.loads(lane.LATE.read_text()), "checked": ""}))
+lane.main(False)
+assert len(told()) == 1 and any(a[:2] == ("channel", "send") and "demo: 1 finished change " in a[-1] for a in sent)
 print("fastlane_test: ok")

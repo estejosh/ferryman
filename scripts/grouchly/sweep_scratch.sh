@@ -9,6 +9,8 @@
 # Paths it may touch, and nothing else:
 #   <ferry root>/tmp/runtime/*        per-order runtime scratch (test machines, TMPDIR)
 #   <ferry root>/tmp/*-target         per-order cargo build copies (never cargo-target*)
+#   /mnt/nvme-storage/ferrytest-tmp/fastlane/*   the merge lane's test temp folder (it cleans up
+#                                     after itself; this is for a pass that was killed)
 # With --builds (selfheal runs it when a disk is over 90%; Josh, q210), also, at any age:
 #   <ferry root>/tmp/cargo-target*    the shared cargo caches (rebuilt on the next build)
 #   <shared cargo root>/*             the shared cargo cache on grouchly (/mnt/nvme-storage/cargo-target)
@@ -206,6 +208,14 @@ if [ -d "$RUNTIME" ]; then
     while IFS= read -r path; do
         sweep_entry "$path"
     done < <(find "$RUNTIME" -mindepth 1 -maxdepth 1 -mtime +"$AGE_DAYS" 2>/dev/null | sort)
+fi
+
+# What a killed merge-lane test run left behind (fastlane.py TEST_TMP, outside the ferry root).
+LANE_TMP="${LANE_TMP:-/mnt/nvme-storage/ferrytest-tmp/fastlane}"
+if [ -d "$LANE_TMP" ]; then
+    while IFS= read -r path; do
+        sweep_entry "$path"
+    done < <(find "$LANE_TMP" -mindepth 1 -maxdepth 1 -mtime +"$AGE_DAYS" 2>/dev/null | sort)
 fi
 
 # Stale per-order cargo build copies: tmp/*-target, but never the shared

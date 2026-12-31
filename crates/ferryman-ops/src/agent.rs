@@ -2456,7 +2456,9 @@ const WORKER_OWNED_KEYS: &[&str] = &[
 
 fn worker_owned(key: &str) -> bool {
     let key = key.trim().to_ascii_lowercase();
-    key.starts_with("worktree_") || WORKER_OWNED_KEYS.contains(&key.as_str())
+    key.starts_with("worktree_")
+        || key.starts_with("handin")
+        || WORKER_OWNED_KEYS.contains(&key.as_str())
 }
 
 /// The prompt for a first attempt or revision, without task-matched skills.
@@ -6499,7 +6501,7 @@ fn record_touched(
 /// [`ferryman_channel::worktree::retire_worktree`] already makes the judgement: it
 /// returns `Ok(true)` when the branch carries anything not reachable from `base`.
 /// So the push happens after the worktree is retired, which makes a kept branch
-/// always a pushed branch (by the head) or a handed-in one (by anyone else; ADR 0023).
+/// always a pushed branch or a handed-in one (ADR 0023), or a result that says why neither.
 /// A branch with no work is retired without either.
 //
 // Nine arguments, each load-bearing: splitting them into a struct would move
@@ -6517,8 +6519,8 @@ fn settle_worktree(
     payload: &mut Value,
     report: &dyn Progress,
 ) {
-    // Hand-in mode is on only when the project has a head (ADR 0023). With none named,
-    // or with the head unreadable, everyone behaves as before: push if `push` is set.
+    // A worker stops pushing only when the project has a head (ADR 0023). With none named,
+    // or with the head unreadable, `push` still pushes, and with no `push` it hands in.
     let role = match ferryman_channel::head::current(&route.communications, &route.project_id) {
         Ok(Some(head)) if head.agent.eq_ignore_ascii_case(&config.agent) => Standing::Head,
         Ok(Some(_)) => Standing::Worker,
@@ -6547,7 +6549,7 @@ fn settle_worktree(
 /// Where this agent stands on pushing versus handing in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Standing {
-    /// The project has no head: behave as v0.5.26 did (push if `push` is set).
+    /// The project has no head: push if `push` is set, else hand in.
     NoHead,
     /// This agent is the head.
     Head,
@@ -6557,10 +6559,11 @@ enum Standing {
 
 /// [`settle_worktree`], told its [`Standing`] rather than asking.
 ///
-/// With no head named nothing changes. Once there is one, the head with a `push` remote
-/// publishes the branch as it always has; everyone else - and the head with nowhere to
-/// push - hands the branch in as a signed patch in the work folder, so finished work never
-/// stays on one disk and a worker never needs a write token.
+/// The head, or anyone in a project with no head, publishes the branch when there is a `push`
+/// remote. Everyone else hands it in as a signed patch in the work folder, and so does anyone
+/// with nowhere to push or whose push failed, so finished work never stays on one disk. (In
+/// Dec 2026 a project lost its head record, and with no `push` its workers did neither and
+/// said nothing: accepted work never reached main.)
 #[allow(clippy::too_many_arguments)]
 fn settle_worktree_as(
     route: &ProjectRoute,
@@ -6596,12 +6599,11 @@ fn settle_worktree_as(
         Ok(true) => {
             payload["branch_kept"] = json!(true);
             let push_to = config.push.as_ref().filter(|_| role != Standing::Worker);
-            if push_to.is_none() && role != Standing::NoHead {
-                hand_in(route, config, id, branch, base_commit, payload, report);
-            }
+            let mut pushed = false;
             if let Some(remote) = push_to {
                 match ferryman_channel::worktree::push_branch(&route.workspace, remote, branch) {
                     Ok(()) => {
+                        pushed = true;
                         payload["pushed"] = json!(remote);
                         report.info(&format!("  {id}: pushed {branch} to {remote}"));
                     }
@@ -6615,6 +6617,9 @@ fn settle_worktree_as(
                         ));
                     }
                 }
+            }
+            if !pushed {
+                hand_in(route, config, id, branch, base_commit, payload, report);
             }
         }
         Ok(false) => {}
@@ -6655,6 +6660,10 @@ fn hand_in(
     match written {
         Ok(folder) => {
             payload["handin"] = json!(folder.display().to_string());
+            // Signed with the result, so a yes to this result is a yes to this very patch.
+            if let Some(digest) = ferryman_channel::handin::digest(&folder) {
+                payload["handin_sha256"] = json!(digest);
+            }
             report.info(&format!(
                 "  {shown}: handed in {branch} at {}",
                 folder.display()
@@ -9009,10 +9018,11 @@ mod tests {
         let _ = fs::remove_dir_all(&remote);
     }
 
-    /// A push that fails is loud but not fatal: the work is already committed and the
-    /// result still goes out, with `push_failed` saying where the copy is missing.
+    /// A push that fails is loud but not fatal: the result still goes out, with `push_failed`
+    /// saying where the copy is missing, and the branch is handed in instead.
     #[test]
-    fn a_push_failure_does_not_fail_the_task() {
+    fn a_push_failure_does_not_fail_the_task_and_hands_the_work_in() {
+        hermetic_machine();
         let repo = unique("ferryman-agent-repo");
         fs::create_dir_all(&repo).unwrap();
         run_git(&repo, &["init", "-q", "--template="]);
@@ -9056,6 +9066,10 @@ mod tests {
         assert!(
             payload["push_failed"].is_string(),
             "the failure must be recorded, not swallowed"
+        );
+        assert!(
+            payload["handin"].is_string(),
+            "it must not stay on one disk"
         );
 
         let _ = fs::remove_dir_all(&repo);
@@ -9117,6 +9131,7 @@ mod tests {
             serde_json::from_slice(&fs::read(folder.join("handin.json")).unwrap()).unwrap();
         assert_eq!(manifest.base, base);
         assert_eq!(manifest.files, ["answer.txt"]);
+        assert_eq!(payload["handin_sha256"], json!(manifest.patch_sha256));
         assert_eq!(manifest.signed_by.as_deref(), Some("worker"));
 
         let _ = fs::remove_dir_all(&repo);
@@ -9161,10 +9176,10 @@ mod tests {
         let _ = fs::remove_dir_all(&repo);
     }
 
-    /// With no head named, nothing changes from v0.5.26: `push` pushes, and with no `push`
-    /// the branch is left alone. No hand-in is written either way.
+    /// With no head named, `push` pushes as it always has, and with no `push` the branch is
+    /// handed in. Never neither: that is how accepted work was lost in Dec 2026.
     #[test]
-    fn with_no_head_named_agents_push_as_before_and_never_hand_in() {
+    fn with_no_head_named_agents_push_or_else_hand_in() {
         hermetic_machine();
         for (order, push) in [("NOHEAD-A", true), ("NOHEAD-B", false)] {
             let repo = unique("ferryman-agent-nohead");
@@ -9205,7 +9220,8 @@ mod tests {
                 &crate::Silent,
                 Standing::NoHead,
             );
-            assert!(payload.get("handin").is_none() && payload.get("handin_failed").is_none());
+            assert_eq!(payload.get("handin").is_some(), !push);
+            assert!(payload.get("handin_failed").is_none());
             assert_eq!(payload.get("pushed").is_some(), push);
             assert_eq!(
                 !run_git(&repo, &["ls-remote", "origin", branch.as_str()]).is_empty(),
@@ -9654,6 +9670,7 @@ mod tests {
             \"usage\": {\"prompt_tokens\": 1}, \"effort\": \"high\", \"engine\": \"e\", \
             \"machine\": \"m\", \"produced_by\": \"p\", \"evidence\": {\"status\": \"verified\"}, \
             \"cost_usd\": 0, \"committed\": \"c\", \"branch_kept\": true, \"pushed\": \"origin\", \
+            \"handin\": \"/x\", \"handin_sha256\": \"d\", \
             \"user\": {\"id\": 7}}\n```";
         merge_result_fields(&mut payload, answer);
         assert_eq!(
