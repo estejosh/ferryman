@@ -1,4 +1,5 @@
 """python3 scripts/fastlane_test.py: what the fast lane lands, what it leaves, against real git repos."""
+import hashlib
 import importlib.util
 import json
 import os
@@ -66,6 +67,11 @@ commit(work, "a.py", "one\n", "a")
 git(work, "push", "-q", "origin", "main")
 said = []
 lane.ferry = lambda *a, ws: (said.append(a), (0, ""))[1]
+walled = lane.read_only() is not None
+if not walled:
+    lane.read_only = lambda: []                             # no bwrap here: only the temp folder protects
+really_unchanged, lane.unchanged = lane.unchanged, lambda *a: True
+lane.shutil.disk_usage = lambda p: type("Disk", (), {"free": 2**40})        # not this machine's room
 
 
 def handin(order, name, text, msg, base="origin/main"):
@@ -74,7 +80,7 @@ def handin(order, name, text, msg, base="origin/main"):
     d = tmp / "handins" / order
     d.mkdir(parents=True)
     (d / "handin.patch").write_text(git(work, "format-patch", "--stdout", "HEAD~1") + "\n")
-    return {**entry, "order": order, "path": str(d)}
+    return {**entry, "order": order, "path": str(d), "patch_sha256": hashlib.sha256((d / "handin.patch").read_bytes()).hexdigest()}
 
 
 main_at = lambda: git(hub, "rev-parse", "main")  # noqa: E731
@@ -126,7 +132,37 @@ git(work, "fetch", "-q")
 git(work, "checkout", "-q", "-B", "main", "origin/main")
 commit(work, "m.py", "as merged by hand\n", "o-m: the work")
 git(work, "push", "-q", "origin", "main")
-assert go(shaped)[0] == "already there"
+assert go(shaped)[0] == "waits" and "same title" in go(shaped)[1]            # or other work of that name: a person looks
+
+
+def on_top(name, text, msg):
+    git(work, "fetch", "-q")
+    git(work, "checkout", "-q", "-B", "main", "origin/main")
+    commit(work, name, text, msg)
+    git(work, "push", "-q", "origin", "main")
+
+
+# Other work with the same title does not make this "already there", and neither does work that was undone.
+same_name = {**handin("o-ci", "ci1.py", "mine\n", "Fix CI"), "created_at": lane.stamp()}
+on_top("ci2.py", "theirs\n", "Fix CI")
+at = main_at()
+assert go(same_name)[0] == "waits" and main_at() == at
+undone = handin("o-undone", "u.py", "u\n", "add u")
+assert go(undone)[0] == "landed"
+git(work, "fetch", "-q")
+git(work, "checkout", "-q", "-B", "main", "origin/main")
+git(work, "revert", "--no-edit", "HEAD")
+git(work, "push", "-q", "origin", "main")
+at = main_at()
+assert go(undone) == ("waits", lane.UNDONE) and main_at() == at
+# A patch swapped after it was approved, or an approval taken back during the tests, lands nothing.
+swapped = handin("o-swap", "s.py", "read\n", "add s")
+(Path(swapped["path"]) / "handin.patch").write_text((Path(undone["path"]) / "handin.patch").read_text())
+assert "not the one that was approved" in go(swapped)[1] and main_at() == at
+taken = handin("o-taken", "k.py", "k\n", "add k")
+lane.unchanged = lambda *a: False
+assert "changed while" in go(taken)[1] and main_at() == at
+lane.unchanged = really_unchanged
 
 # Tests run with a temp folder outside the ferry folder, cleaned up after, and the live folders read-only.
 root = tmp / "root"
@@ -142,14 +178,19 @@ probe.mkdir()
 py = Path(sys.executable).as_posix()
 failed, _ = lane.prove(probe, [f"{py} t.py"])
 assert not (tmp / "test-tmp").exists()
-if lane.read_only():
+if walled:
     assert failed and not (root / "fleet" / "forged.json").exists()        # it could not write there
 else:
-    assert failed == "" and (root / "fleet" / "forged.json").exists()      # no bwrap here: only the temp folder protects
+    assert failed == "" and (root / "fleet" / "forged.json").exists()
     (root / "fleet" / "forged.json").unlink()
 lane.TEST_TMP = root / "tmp" / "x"
 assert lane.prove(probe, [f"{py} t.py"])[0] is None                        # never inside the ferry folder
+lane.TEST_TMP = tmp
+assert lane.prove(probe, [f"{py} t.py"])[0] is None and root.exists()      # nor around it: it is emptied
 lane.TEST_TMP = tmp / "test-tmp"
+wall, lane.read_only = lane.read_only, lambda: None
+assert "bwrap" in lane.prove(probe, [f"{py} t.py"])[1]                     # no wall, no tests
+lane.read_only = wall
 assert lane.prove(probe, ["no-such-program"])[0] is None
 
 # A whole pass: refusals are written down, a held order waits until it is let go, and code
@@ -160,22 +201,24 @@ chan = root / "comms" / "demo-ferryman"
 lane.workspaces = lambda: {"demo": (space, str(hub))}
 sent, listed = [], []
 lane.ferry = lambda *a, ws: (sent.append(a), (0, json.dumps(listed) if a[:2] == ("work", "list") else ""))[1]
-real_run = lane.run
-lane.run = lambda *c, **k: (sent.append(c), (0, ""))[1] if c[0] == "ferry" else real_run(*c, **k)
+real_run, down = lane.run, []
+lane.run = lambda *c, **k: (sent.append(c), (len(down), ""))[1] if c[0] == "ferry" else real_run(*c, **k)
 book = lambda: json.loads(lane.STATE.read_text())  # noqa: E731
 nobody, stale, twokeys, wait = (handin(n, f"{n}.md", "x\n", n) for n in ("o-none", "o-stale", "improve-1", "o-held"))
 nobody.update(approval=None, not_approved=lane.NO_YES)
 stale.update(approval=None, not_approved="the yes is for a newer round than the one handed in")
-listed += [nobody, stale, twokeys, wait]
+broken = {**handin("o-broken", "x.py", "x\n", "add x"), "created_at": "2026-12-01T00:00:00Z"}
+(Path(broken["path"]) / "handin.patch").unlink()
+listed += [broken, nobody, stale, twokeys, wait]
 lane.HOLD.parent.mkdir(parents=True, exist_ok=True)
 lane.HOLD.write_text('{"demo/o-held": "older work"}')
 at = main_at()
 lane.main(False)
 b = book()
+assert "could not read it" in b["demo/o-broken"]["words"]                  # and the ones after it still had their turn
 assert "demo/o-none" not in b and "newer round" in b["demo/o-stale"]["words"] and "two keys" in b["demo/improve-1"]["words"]
 assert b["demo/o-held"]["words"] == "held: older work" and main_at() == at
 lane.HOLD.write_text("{oops")
-lane.HOLD.with_name("lane.json").write_text(json.dumps({k: b[k] for k in b if k != "demo/o-held"}))
 lane.main(False)
 assert main_at() == at                                                     # an unreadable hold list lets nothing go
 lane.HOLD.write_text("{}")
@@ -194,6 +237,11 @@ def done(order, rev, at, **body):
 
 
 assert json.loads(lane.LATE.read_text())["told"] == {}                     # the first run only starts the clock
+bad = chan / "tasks" / "o-damaged"                                         # raw files anyone can sync
+done("o-damaged", 1, hours(30))
+(bad / "review.001.json").write_text(json.dumps({"revision": 1, "accepted": True, "reviewed_at": None}))
+done("o-damaged2", 1, hours(30))
+(chan / "tasks" / "o-damaged2" / "interrupt.1.json").write_text("[]")
 told = lambda: [a for a in sent if a[:3] == ("ferry", "notify", "send")]  # noqa: E731
 done("o-before", 1, hours(80))                                             # accepted before the check existed
 done("o-lost", 1, hours(30))
@@ -202,6 +250,12 @@ done("o-young", 1, hours(2))
 done("o-there", 1, hours(30), worktree_head=git(hub, "rev-parse", "main"))
 done("o-report", 1, hours(30), branch_kept=False, worktree_head=None)
 lane.LATE.write_text(json.dumps({"since": hours(48), "checked": "", "told": {}}))
+down.append(1)
+lane.main(False)
+assert len(told()) == 1 and json.loads(lane.LATE.read_text())["told"] == {}                          # not sent, so not told
+down.clear()
+sent.clear()
+lane.LATE.write_text(json.dumps({**json.loads(lane.LATE.read_text()), "checked": ""}))
 lane.main(False)
 assert len(told()) == 1 and "demo: 2 finished changes" in told()[0][-1] and "2 because it was never handed in" in told()[0][-1], told()
 assert "o-lost" not in told()[0][-1] and "info" in told()[0]

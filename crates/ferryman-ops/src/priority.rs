@@ -105,9 +105,11 @@ mod tests {
         // nothing to assert, and failing here would make the suite depend on the
         // container's tooling rather than on Ferryman.
         if let (Some(before), Some(after)) = (before, after) {
+            // A suite that itself runs low (the merge lane's timer has Nice=10) starts the
+            // child there already, so the level it ends at is what counts, not the drop.
             assert!(
-                after > before,
-                "the child should have been moved down: before {before}, after {after}"
+                after >= before.max(10),
+                "the child should be at background priority: before {before}, after {after}"
             );
         }
     }

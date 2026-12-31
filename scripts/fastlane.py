@@ -19,6 +19,7 @@ Accepted code that is not in main a day later is told once, one line per project
   fastlane.py --dry     the same decisions, nothing tested, pushed or written
 """
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -53,6 +54,7 @@ SENSITIVE = re.compile(r"secret|token|passw|credential|passkey|sign|auth|(^|[/_.
 # Project docs and pictures or sound only. Never .txt or a nested .md: requirements and test fixtures look like that.
 NO_TEST_NEEDED = re.compile(r"^docs?/.*\.md$|^[^/]+\.md$|\.(png|jpe?g|webp|gif|wav|mp3|ogg|svg)$|^LICENSE$", re.I)
 NO_YES = "nobody has said yes to it yet"                     # handin.rs NO_YES_YET
+UNDONE = "the same change was on main before and was taken out again; a person decides if it goes back"
 PROGRAMS = {"cargo", "npm", "pnpm", "yarn", "go", "pytest", "make"}
 
 
@@ -64,11 +66,13 @@ def week_ago():
     return (datetime.now(timezone.utc) - timedelta(days=7)).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def run(*cmd, cwd=None, timeout=300, env=None, stdin=None):
+def run(*cmd, cwd=None, timeout=300, env=None, stdin=None, mixed=False):
+    """(exit code, what it said). mixed keeps both streams in the order they were written."""
     try:
-        p = subprocess.run([str(c) for c in cmd], cwd=cwd, env=env, capture_output=True, text=True,
+        p = subprocess.run([str(c) for c in cmd], cwd=cwd, env=env, stdout=subprocess.PIPE, text=True,
+                           stderr=subprocess.STDOUT if mixed else subprocess.PIPE,
                            encoding="utf-8", errors="replace", timeout=timeout, input=stdin)
-        return p.returncode, (p.stdout + p.stderr).strip()
+        return p.returncode, (p.stdout + (p.stderr or "")).strip()
     except subprocess.TimeoutExpired:
         return 124, f"did not finish in {timeout // 60} minutes"
     except OSError as e:
@@ -123,24 +127,23 @@ def patch_ids(git, patch):
 
 
 def landed(git, branch, patch, made_at):
-    """Every commit of the patch is on main: the same change, or its subject on a commit made after
-    the hand-in was (a hand merge that reshaped it). An older commit with that subject is another
-    round of the same order, whose commits all carry the same subject."""
+    """"same" when every change of the patch is in main's history, "title" when all its subjects are
+    on commits made after the hand-in was (a hand merge that reshaped it, or other work that happens
+    to be called the same), else "". An older commit with that subject is another round of the order."""
     text = re.sub(r"\n[ \t]+", " ", patch)
     subjects = [re.sub(r"^\[PATCH[^\]]*\]\s*", "", s).strip() for s in re.findall(r"^Subject: (.+)$", text, re.M)]
     if not subjects:
-        return False
+        return ""
     since = datetime.fromisoformat(re.sub(r"(\.\d{6})\d+", r"\1", made_at).replace("Z", "+00:00")).timestamp()
     rows = [line.split("\t", 1) for line in git("log", "--format=%ct%x09%s", "-n", "5000", f"origin/{branch}")[1].splitlines()]
     newer = {row[1] for row in rows if len(row) == 2 and row[0].isdigit() and int(row[0]) >= since}
-    if all(s in newer for s in subjects):
-        return True
+    title = "title" if all(s in newer for s in subjects) else ""
     files = sorted({f for pair in re.findall(r"^diff --git a/(.+) b/(.+)$", patch, re.M) for f in pair})
     ours = patch_ids(git, patch)
     if not ours or not files:
-        return False
+        return title
     code, theirs = git("log", "-p", "--no-merges", "-n", "2000", f"origin/{branch}", "--", *files)
-    return code == 0 and ours <= patch_ids(git, theirs)
+    return "same" if code == 0 and ours <= patch_ids(git, theirs) else title
 
 
 def checks(copy, files):
@@ -170,19 +173,21 @@ def prove(copy, commands):
     keep = ("PATH", "HOME", "LANG", "USER")                # no tokens reach a test run
     env = {k: os.environ[k] for k in keep if k in os.environ}
     tmp = TEST_TMP
-    if tmp.resolve().is_relative_to(ROOT.resolve()):
-        return None, f"the tests' temp folder {tmp} is inside the ferry folder"
+    if tmp.resolve().is_relative_to(ROOT.resolve()) or ROOT.resolve().is_relative_to(tmp.resolve()):
+        return None, f"the tests' temp folder {tmp} is not apart from the ferry folder"
+    wall = read_only()
+    if wall is None:
+        return None, "tests cannot be kept out of the live fleet folders here (bwrap does not work)"
     shutil.rmtree(tmp, ignore_errors=True)                 # what a killed pass left behind
     tmp.mkdir(parents=True, exist_ok=True)
     env |= {"PATH": f"{env.get('PATH', '/usr/bin:/bin')}:{Path.home()}/.cargo/bin:{Path.home()}/.local/bin",
             "CARGO_TARGET_DIR": str(COPIES / "_target" / copy.name), "TMPDIR": str(tmp), "CI": "1"}
-    wall = read_only()
     try:
         for c in commands:
             words = shlex.split(c)
             if not shutil.which(words[0], path=env["PATH"]):
                 return None, f"`{c}` cannot start here: {words[0]} is not installed"
-            code, out = run(*wall, *words, cwd=copy, timeout=TEST_SECS, env=env)
+            code, out = run(*wall, *words, cwd=copy, timeout=TEST_SECS, env=env, mixed=True)
             if code == 127:
                 return None, f"`{c}` cannot start here: {out[-200:]}"
             if code:
@@ -194,13 +199,13 @@ def prove(copy, commands):
 
 def read_only():
     """The words before a test command that make the fleet's live folders read-only to it (bwrap),
-    or none where that cannot be done. A test that writes there fails instead of changing them."""
+    or None where that cannot be done. A test that writes there fails instead of changing them."""
     wall = ["bwrap", "--die-with-parent", "--dev-bind", "/", "/"]
     for name in ("fleet", "comms", "secrets"):
         live = (ROOT / name).resolve()
         if live.is_dir():
             wall += ["--ro-bind", str(live), str(live)]
-    return wall if shutil.which("bwrap") and run(*wall, "true")[0] == 0 else []
+    return wall if shutil.which("bwrap") and run(*wall, "true")[0] == 0 else None
 
 
 def ferry(*args, ws):
@@ -243,16 +248,42 @@ def fresh(git, copy, url):
         code, out = run("git", "clone", "-q", url, copy, timeout=900)
         if code:
             return None, f"could not copy the project from Forgejo: {out[-160:]}"
-    code, out = git("fetch", "-q", "--prune", "origin", timeout=600)
+    prune = ["--prune"] if copy.is_relative_to(COPIES) else []       # never tidy someone's own work copy
+    code, out = git("fetch", "-q", *prune, "origin", timeout=600)
     if code:
         return None, f"could not read Forgejo: {out[-160:]}"
     branch = next((b for b in ("main", "master") if git("rev-parse", "-q", "--verify", f"origin/{b}")[0] == 0), None)
     return branch, "" if branch else "the project has no main on Forgejo"
 
 
+def holds():
+    """The orders a person holds back, or None when the list is there but cannot be read."""
+    held = read_json(HOLD, None) if HOLD.exists() else {}
+    return held if isinstance(held, dict) else None
+
+
+def handins(ws):
+    code, out = ferry("work", "list", "--json", ws=ws)
+    try:
+        return json.loads(out[out.index("["):]) if code == 0 else []
+    except ValueError:
+        return []
+
+
+def unchanged(project, ws, entry):
+    """Whether what was tested may still land: tests take long enough to say no in the meantime."""
+    now = next((e for e in handins(ws) if e.get("path") == entry["path"]), {})
+    held = holds()
+    return (all(now.get(k) == entry.get(k) for k in ("status", "signature", "patch_sha256", "approval"))
+            and held is not None and f"{project}/{entry['order']}" not in held and not paused(entry))
+
+
 def land(project, ws, url, entry, dry):
     """One approved hand-in. Returns (what happened, plain words)."""
-    copy, patch = COPIES / project, Path(entry["path"]) / "handin.patch"
+    copy, patch = COPIES / project, COPIES / f"{project}.patch"
+    body = (Path(entry["path"]) / "handin.patch").read_bytes()
+    if hashlib.sha256(body).hexdigest() != entry.get("patch_sha256"):
+        return "waits", "its patch is not the one that was approved"
     git = lambda *a, **k: run("git", "-c", "user.name=Ferryman", "-c", "user.email=helpmeagent@agentmail.to",  # noqa: E731
                               "-c", "commit.gpgsign=false", *a, cwd=copy, **k)
     branch, why = fresh(git, copy, url)
@@ -261,12 +292,16 @@ def land(project, ws, url, entry, dry):
     git("am", "--abort")
     git("checkout", "-q", "-f", "--detach", f"origin/{branch}")
     git("clean", "-fdq")
-    if landed(git, branch, patch.read_text(encoding="utf-8", errors="replace"), entry["created_at"]):
-        return "already there", f"its changes are already on {branch}"
+    there = landed(git, branch, body.decode("utf-8", "replace"), entry["created_at"])
+    patch.write_bytes(body)                                # what was read above, whatever becomes of the hand-in
     code, out = git("am", "--3way", "--quiet", patch)
     if code:
         clash = ", ".join(git("diff", "--name-only", "--diff-filter=U")[1].splitlines()[:4])
         git("am", "--abort")
+        if there == "same":
+            return "already there", f"its changes are already on {branch}"
+        if there:
+            return "waits", f"{branch} has newer work with the same title; a person decides if this is in it"
         if entry["approval"]["at"] < week_ago():
             return "old conflict", f"approved over a week ago and clashes with {branch}{' in ' + clash if clash else ''}; a head decides if it is still wanted"
         if dry:
@@ -276,6 +311,8 @@ def land(project, ws, url, entry, dry):
     files = git("diff", "--name-only", f"origin/{branch}", "HEAD")[1].splitlines()
     if not files:
         return "already there", f"its changes are already on {branch}"
+    if there:                                              # it still applies, so it is not there now
+        return "waits", UNDONE if there == "same" else f"{branch} has newer work with the same title; a person decides if this is in it"
     why = verdict(project, entry, files)
     if why:
         return "waits", why
@@ -293,6 +330,8 @@ def land(project, ws, url, entry, dry):
         if prove(copy, [c for c in commands if c == failed or c.startswith("npm ")])[0] != "":
             return "waits", f"`{failed}` already fails on {branch} without this change"
         return "tests failed", back_to_author(ws, entry, f"`{failed}` fails once it is on top of {branch}:\n{said[-700:]}")
+    if not unchanged(project, ws, entry):
+        return "waits", "its approval changed while its tests ran"
     code, out = git("push", "origin", f"{head}:refs/heads/{branch}", timeout=600)
     if code:
         return "waits", f"Forgejo did not take it, so it is tried again: {out[-160:]}"
@@ -344,22 +383,34 @@ def rounds(folder, kind):
 
 def accepted_code(channel, since, until):
     """(order, newest result, its yes) for each order with a commit that was accepted between the two times."""
+    start = datetime.fromisoformat(since.replace("Z", "+00:00")).timestamp()
     for folder in (channel / "tasks").glob("*/"):
-        reviews = [f for f in folder.glob("review*.json")]
-        if not reviews or max(f.stat().st_mtime for f in reviews) < datetime.fromisoformat(since.replace("Z", "+00:00")).timestamp():
+        try:
+            found = accepted_round(folder, start, since, until)
+        except Exception as e:                             # raw files: one bad one never hides the rest
+            print(f"{stamp()} late: an order's records cannot be read ({type(e).__name__})", flush=True)
             continue
-        results, reviews = rounds(folder, "result"), rounds(folder, "review")
-        if not results or not reviews:
-            continue
-        result = max(results, key=lambda r: r["revision"])
-        yes = max(reviews, key=lambda r: (r["revision"], r.get("reviewed_at", "")))
-        if not yes.get("accepted") or yes["revision"] != result["revision"] or not since <= yes.get("reviewed_at", "") <= until:
-            continue
-        if any(read_json(f, {}).get("action") == "kill" for f in folder.glob("interrupt*.json")):
-            continue
-        body = result.get("payload") if isinstance(result.get("payload"), dict) else {}
-        if body.get("branch_kept") or re.fullmatch(r"[0-9a-f]{7,40}", str(body.get("ref") or "")):
-            yield folder.name, result, yes
+        if found:
+            yield folder.name, *found
+
+
+def accepted_round(folder, start, since, until):
+    """(newest result, its yes) of one order when that is code accepted between the two times."""
+    reviews = list(folder.glob("review*.json"))
+    if not reviews or max(f.stat().st_mtime for f in reviews) < start:
+        return None
+    results, reviews = rounds(folder, "result"), rounds(folder, "review")
+    if not results or not reviews:
+        return None
+    result = max(results, key=lambda r: r["revision"])
+    yes = max(reviews, key=lambda r: (r["revision"], r.get("reviewed_at", "")))
+    if not yes.get("accepted") or yes["revision"] != result["revision"] or not since <= yes.get("reviewed_at", "") <= until:
+        return None
+    if any(read_json(f, {}).get("action") == "kill" for f in folder.glob("interrupt*.json")):
+        return None
+    body = result.get("payload")
+    code = isinstance(body, dict) and (body.get("branch_kept") or re.fullmatch(r"[0-9a-f]{7,40}", str(body.get("ref") or "")))
+    return (result, yes) if code else None
 
 
 def on_main(git, branch, order, result, handin):
@@ -374,7 +425,7 @@ def on_main(git, branch, order, result, handin):
         return True
     made, patch = read_json(handin / "handin.json", {}), handin / "handin.patch"
     return bool(made.get("created_at") and patch.is_file()
-                and landed(git, branch, patch.read_text(encoding="utf-8", errors="replace"), made["created_at"]))
+                and landed(git, branch, patch.read_text(encoding="utf-8", errors="replace"), made["created_at"]) == "same")
 
 
 def why_late(project, body, handin, old):
@@ -396,6 +447,14 @@ def round_key(project, order, result, _yes=None):
     return f"{project}/{order}#{result['revision']}"
 
 
+def channel_of(project, ws):
+    """Where this work copy's channel is: its own bridge says so; not every repo is named after it."""
+    try:
+        return Path(tomllib.loads((ws / ".ferryman" / "bridge.toml").read_text(encoding="utf-8-sig"))["communications"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return ROOT / "comms" / f"{project}-ferryman"
+
+
 def late(book, spaces, dry):
     """Tell, once, about code accepted more than a day ago that is not on main: one line per
     project, for orders accepted since this check first ran. A walled or law project hears it in
@@ -408,40 +467,63 @@ def late(book, spaces, dry):
     ago = lambda hours: (datetime.now(timezone.utc) - timedelta(hours=hours)).strftime("%Y-%m-%dT%H:%M:%SZ")  # noqa: E731
     if known.get("checked", "") > ago(1) and not dry:
         return
-    for project, (ws, url) in sorted(spaces.items()):
-        channel, copy = ROOT / "comms" / f"{project}-ferryman", COPIES / project
-        due = [d for d in accepted_code(channel, known["since"], ago(24)) if round_key(project, *d) not in known["told"]]
-        if not due:
-            continue
-        git = lambda *a, **k: run("git", *a, cwd=copy, **k)  # noqa: E731,B023
-        branch = fresh(git, copy, url)[0]
-        if not branch:
-            continue                                       # Forgejo is away: asked again next hour
-        reasons, asker = {}, ""
-        for order, result, yes in due:
-            key, handin = f"{project}/{order}", channel / "handins" / order
-            if not on_main(git, branch, order, result, handin):
-                why = why_late(project, result["payload"], handin, book.get(key))
-                reasons[why] = reasons.get(why, 0) + 1
-                asker = yes.get("reviewer", "")
-            known["told"][round_key(project, order, result)] = stamp()
-        if not reasons:
-            continue
-        n = sum(reasons.values())
-        text = (f"{project}: {n} finished change{'s' if n > 1 else ''} approved over a day ago "
-                f"{'are' if n > 1 else 'is'} still not in its main code. "
-                + "; ".join(f"{c} because {w}" for w, c in sorted(reasons.items(), key=lambda r: -r[1])) + ".")
-        own = project in OWN_WAY or any((channel / name).exists() for name in ("WALLED", "ONLY_AGENTS"))
-        print(f"{stamp()} late: {'one project that keeps to its own channel' if own else text}", flush=True)
-        if dry:
-            continue
-        if own:
-            ferry("channel", "send", "--from", "charon", "--to", asker, "--body", text, ws=ws)
-        else:
-            run("ferry", "notify", "send", "--source", "merge-lane", "--subject", f"late-{project}", "--state", stamp()[:10],
-                "--level", "info", "--text", text, cwd=ws)
     if not dry:
-        write_json(LATE, {**known, "checked": stamp()})
+        known["checked"] = stamp()
+        write_json(LATE, known)
+    for project, (ws, url) in sorted(spaces.items()):
+        try:
+            told = late_in(project, ws, url, book, known, ago(24), dry)
+        except Exception as e:                             # one project never silences the others
+            print(f"{stamp()} late: one project could not be checked ({type(e).__name__})", flush=True)
+            continue
+        if told and not dry:
+            known["told"] |= dict.fromkeys(told, stamp())
+            write_json(LATE, known)                        # now, so a later fault cannot tell it twice
+
+
+def late_in(project, ws, url, book, known, until, dry):
+    """One project's line, if it owes one. Returns the rounds that are dealt with."""
+    channel = channel_of(project, ws)
+    due = [d for d in accepted_code(channel, known["since"], until) if round_key(project, *d) not in known["told"]]
+    if not due:
+        return []
+    own = project in OWN_WAY or any((channel / name).exists() for name in ("WALLED", "ONLY_AGENTS"))
+    copy = ws if own else COPIES / project                 # no second copy of private work
+    git = lambda *a, **k: run("git", *a, cwd=copy, **k)  # noqa: E731
+    branch = fresh(git, copy, url)[0]
+    if not branch:
+        return []                                          # Forgejo is away: asked again next hour
+    reasons, to = {}, ""
+    for order, result, yes in due:
+        old, handin = book.get(f"{project}/{order}") or {}, channel / "handins" / order
+        try:
+            if old.get("words") != UNDONE and on_main(git, branch, order, result, handin):
+                continue
+            why = why_late(project, result["payload"], handin, old)
+        except Exception:
+            why = "its records cannot be read"
+        reasons[why] = reasons.get(why, 0) + 1
+        to = next((n for n in (yes.get("reviewer"), result.get("agent")) if n and n != "charon"), to)
+    done = [round_key(project, *d) for d in due]
+    if not reasons:
+        return done
+    n = sum(reasons.values())
+    top = sorted(reasons.items(), key=lambda r: -r[1])     # a notice takes 1000 characters
+    text = (f"{project}: {n} finished change{'s' if n > 1 else ''} approved over a day ago "
+            f"{'are' if n > 1 else 'is'} still not in its main code. "
+            + "; ".join(f"{c} because {w[:200]}" for w, c in top[:3])
+            + (f"; {sum(c for _, c in top[3:])} for other reasons" if top[3:] else "") + ".")
+    print(f"{stamp()} late: {'one project that keeps to its own channel' if own else text}", flush=True)
+    if dry:
+        return []
+    if own:
+        code, _ = ferry("channel", "send", "--from", "charon", "--to", to, "--body", text, ws=ws)
+    else:
+        code, _ = run("ferry", "notify", "send", "--source", "merge-lane", "--subject", f"late-{project}", "--state", stamp()[:10],
+                      "--level", "info", "--text", text, cwd=ws)
+    if code:
+        print(f"{stamp()} late: that could not be sent; tried again in an hour", flush=True)
+    return [] if code else done
 
 
 def main(dry):
@@ -454,8 +536,8 @@ def main(dry):
     tidy(dry)
     hour_ago = (datetime.now(timezone.utc) - timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
     book, spaces = read_json(STATE, {}), workspaces()
-    held = read_json(HOLD, None) if HOLD.exists() else {}
-    if not isinstance(held, dict):
+    held = holds()
+    if held is None:
         print(f"{stamp()} {HOLD} cannot be read; nothing is merged until it can", flush=True)
         return
 
@@ -468,16 +550,14 @@ def main(dry):
             book[key] = {"seen": seen, "what": what, "words": words, "at": stamp(), "by": by}
             write_json(STATE, book)
 
-    late(book, spaces, dry)
+    try:
+        late(book, spaces, dry)
+    except Exception as e:                                 # a warning never stands in the way of merging
+        print(f"{stamp()} late: could not be checked ({type(e).__name__})", flush=True)
     for project, (ws, url) in sorted(spaces.items()):
         if project in OWN_WAY:
             continue                                       # never landed here, and never listed here either
-        code, out = ferry("work", "list", "--json", ws=ws)
-        try:
-            entries = json.loads(out[out.index("["):]) if code == 0 else []
-        except ValueError:
-            entries = []
-        for e in sorted(entries, key=lambda e: e["created_at"]):
+        for e in sorted(handins(ws), key=lambda e: e["created_at"]):
             key, seen = f"{project}/{e['order']}", f"{e['created_at']}|{(e.get('approval') or {}).get('at')}"
             old = book.get(key) or {}
             if old.get("seen") == seen and old.get("what") != "waits":
@@ -494,11 +574,13 @@ def main(dry):
                 old = {}                                   # let go: tried now, not in an hour
             if old.get("seen") == seen and old.get("at", "") > hour_ago and not dry:
                 continue                                   # testing the same wait every pass would never end
-            e["paused"] = paused(e)
             if shutil.disk_usage(COPIES).free < 20 * 2**30:
                 print(f"{stamp()} under 20 GB free; nothing is merged until there is room", flush=True)
                 return
-            what, words = ("waits", "paused") if e["paused"] else land(project, ws, url, e, dry)
+            try:
+                what, words = ("waits", "paused") if paused(e) else land(project, ws, url, e, dry)
+            except Exception as fault:                     # one bad hand-in never stops the ones after it
+                what, words = "waits", f"the lane could not read it: {type(fault).__name__}: {str(fault)[:120]}"
             note(key, seen, what, words, by)
 
 

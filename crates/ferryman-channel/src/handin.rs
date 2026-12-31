@@ -726,6 +726,8 @@ pub struct Entry {
     pub files: usize,
     pub branch: String,
     pub path: PathBuf,
+    /// The digest of the patch this row was judged on, so what is landed is what was read.
+    pub patch_sha256: String,
     /// The verdict that lets this exact hand-in be landed, when there is one. See [`approval`].
     #[serde(skip_serializing_if = "Option::is_none")]
     pub approval: Option<Approval>,
@@ -755,7 +757,7 @@ fn approval(
     manifest: &Manifest,
     patch: &[u8],
 ) -> std::result::Result<Approval, &'static str> {
-    let task = crate::read_task(route, &manifest.order).map_err(|_| "its order cannot be read")?;
+    let task = crate::read_task(route, &manifest.order).map_err(|_| NO_YES_YET)?;
     if !task.kills.is_empty() {
         return Err("the order was stopped");
     }
@@ -794,8 +796,9 @@ fn approval(
 ///
 /// A worker writes the digest of the patch it cut into its result. Results without one (older
 /// ones, and those submitted by an engine or a chat) match when the patch ends at the commit
-/// the result names, or when the hand-in was made after the round before was submitted and
-/// this round does not say its own hand-in failed.
+/// the worker recorded, or when the hand-in was made after the round before was submitted and
+/// this round neither failed to hand in nor was pushed instead. An engine can write `ref`, so
+/// it counts only where no worker recorded a commit.
 fn is_for(
     result: &crate::TaskResult,
     all: &[crate::TaskResult],
@@ -806,19 +809,24 @@ fn is_for(
     if let Some(digest) = said("handin_sha256") {
         return digest == manifest.patch_sha256;
     }
-    if let Some(tip) = patch_tip(patch)
-        && ["worktree_head", "ref"]
-            .iter()
-            .filter_map(|key| said(key))
-            .any(|commit| commit.len() >= 7 && tip.starts_with(commit))
-    {
+    let ends_at = |key: &str| {
+        said(key).is_some_and(|commit| {
+            commit.len() >= 7 && patch_tip(patch).is_some_and(|tip| tip.starts_with(commit))
+        })
+    };
+    if ends_at("worktree_head") {
         return true;
     }
-    said("handin_failed").is_none()
-        && all
-            .iter()
-            .filter(|earlier| earlier.revision < result.revision)
-            .all(|earlier| earlier.submitted_at < manifest.created_at)
+    let has = |key: &str| result.payload.get(key).is_some();
+    if has("handin_failed") || has("pushed") {
+        return false;
+    }
+    if !has("worktree_head") && ends_at("ref") {
+        return true;
+    }
+    all.iter()
+        .filter(|earlier| earlier.revision < result.revision)
+        .all(|earlier| earlier.submitted_at < manifest.created_at)
 }
 
 /// The commit a `git format-patch` stream ends at: the last `From <commit> <fixed date>` line.
@@ -928,6 +936,7 @@ fn list_one(route: &ProjectRoute, dir: &Path, entries: &mut Vec<Entry>) {
             files: manifest.files.len(),
             branch: manifest.branch.clone(),
             path: folder,
+            patch_sha256: manifest.patch_sha256.clone(),
             approval,
             not_approved,
         });
@@ -1583,9 +1592,18 @@ mod tests {
         let second = result(2, now + hour, head.clone());
         let all = [first, second.clone()];
         assert!(is_for(&second, &all, &manifest, patch.as_bytes()));
-        let mut failed = second;
+        let mut failed = second.clone();
         failed.payload["handin_failed"] = serde_json::json!("no");
         assert!(!is_for(&failed, &all, &manifest, patch.as_bytes()));
+        // An engine's own `ref` cannot bring an older patch back for a round that failed.
+        failed.payload["ref"] = serde_json::json!("a".repeat(40));
+        assert!(!is_for(&failed, &all, &manifest, patch.as_bytes()));
+        let mut pushed = second;
+        pushed.payload["pushed"] = serde_json::json!("origin");
+        assert!(
+            !is_for(&pushed, &all, &manifest, patch.as_bytes()),
+            "pushed instead, so a hand-in cut on the way is not the whole of it"
+        );
         assert_eq!(patch_tip(patch.as_bytes()), Some("a".repeat(40).as_str()));
         assert_eq!(patch_tip(b"From x\n"), None);
     }
