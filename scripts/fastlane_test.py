@@ -212,6 +212,9 @@ broken = {**handin("o-broken", "x.py", "x\n", "add x"), "created_at": "2026-12-0
 listed += [broken, nobody, stale, twokeys, wait]
 lane.HOLD.parent.mkdir(parents=True, exist_ok=True)
 lane.HOLD.write_text('{"demo/o-held": "older work"}')
+stray = root / "comms" / "ferryman-ferryman" / "tasks" / "join-x.tmp"
+stray.parent.mkdir(parents=True)
+stray.write_text("")                                                       # not a folder: tidying trips, merging goes on
 at = main_at()
 lane.main(False)
 b = book()

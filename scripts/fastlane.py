@@ -215,7 +215,8 @@ def ferry(*args, ws):
 def workspaces():
     """project -> its work copy here, from each copy that has a channel and a Forgejo origin."""
     found = {}
-    for ws in [*ROOT.glob("repos/*"), *ROOT.glob("*/*/repo")]:
+    # The shortest name first: a leftover copy made for one order never stands in for the project's own.
+    for ws in sorted([*ROOT.glob("repos/*"), *ROOT.glob("*/*/repo")], key=lambda p: len(p.name)):
         if (ws / ".git").exists() and (ws / ".ferryman").exists():
             code, url = run("git", "remote", "get-url", "origin", cwd=ws)
             if code == 0 and url.startswith("forgejo:"):
@@ -517,7 +518,7 @@ def late_in(project, ws, url, book, known, until, dry):
     if dry:
         return []
     if own:
-        code, _ = ferry("channel", "send", "--from", "charon", "--to", to, "--body", text, ws=ws)
+        code, _ = ferry("channel", "send", "--from", "charon", "--to", to or "josh", "--body", text, ws=ws)
     else:
         code, _ = run("ferry", "notify", "send", "--source", "merge-lane", "--subject", f"late-{project}", "--state", stamp()[:10],
                       "--level", "info", "--text", text, cwd=ws)
@@ -533,7 +534,10 @@ def main(dry):
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
         return                                             # the last pass is still testing
-    tidy(dry)
+    try:
+        tidy(dry)
+    except Exception as e:                                 # a stray file there is no reason to merge nothing
+        print(f"{stamp()} old join requests could not be tidied ({type(e).__name__})", flush=True)
     hour_ago = (datetime.now(timezone.utc) - timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
     book, spaces = read_json(STATE, {}), workspaces()
     held = holds()
