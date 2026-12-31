@@ -320,14 +320,18 @@ class MainActivity : AppCompatActivity() {
 
     /** A code to pair with, from a scanned QR, shown in the code field. */
     private var incoming by mutableStateOf<String?>(null)
+    private var incomingBase by mutableStateOf<String?>(null)
 
-    /** ferry://pair?base=...&ticket=... from the dashboard's QR: pair straight away. */
+    /** Show a pairing link for confirmation before contacting the computer. */
     private fun opened(intent: Intent?): Boolean {
         val data = intent?.data ?: return false
         if (data.scheme != "ferry" || data.host != "pair" || Vault.paired(this)) return false
         val base = Address.normalize(data.getQueryParameter("base")) ?: return false
         val ticket = data.getQueryParameter("ticket") ?: return false
-        return pairWith(base, ticket)
+        incomingBase = base
+        incoming = ticket
+        screen = Screen.Pair
+        return true
     }
 
     private fun pairWith(base: String, ticket: String): Boolean {
@@ -1200,6 +1204,14 @@ class MainActivity : AppCompatActivity() {
         // Scanning is the way; typing the code, or the password, are the fallbacks.
         var typed by remember { mutableStateOf(incoming != null) }
         var withPassword by remember { mutableStateOf(false) }
+        LaunchedEffect(incomingBase, incoming) {
+            incomingBase?.let { address ->
+                base = address
+                ticket = incoming ?: ""
+                typed = true
+                withPassword = false
+            }
+        }
         // On a small phone the boxes open below the fold: focus the first so it scrolls into view.
         val first = remember { FocusRequester() }
         LaunchedEffect(typed, withPassword) { if (typed || withPassword) runCatching { first.requestFocus() } }
