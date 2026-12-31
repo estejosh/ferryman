@@ -1,0 +1,19 @@
+[Unit]
+Description=Ferryman encrypted mailbox relay
+After=network.target
+
+[Service]
+Type=simple
+User=ferry-relay
+Group=ferry-relay
+EnvironmentFile=/etc/ferry-relay/relay.conf
+ExecStart=/usr/local/bin/ferry relay serve --dir /var/lib/ferry-relay --listen 127.0.0.1:7880 --master ${RELAY_MASTER} --master-key ${RELAY_MASTER_PUBLIC_KEY}
+Restart=on-failure
+StateDirectory=ferry-relay
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target

@@ -50,6 +50,7 @@ struct Inner {
     seen: HashMap<String, i64>,
     /// Per key: the minute and how many requests in it.
     rate: HashMap<String, (i64, u32)>,
+    storage: Arc<Mutex<()>>,
 }
 
 #[derive(Clone)]
@@ -80,6 +81,7 @@ impl RelayState {
                 issued_at: None,
                 seen: HashMap::new(),
                 rate: HashMap::new(),
+                storage: Arc::new(Mutex::new(())),
             })),
         };
         // A list on disk is checked again: the folder is not trusted more than the network.
@@ -236,6 +238,13 @@ fn store(path: &Path, body: &[u8]) -> Result<(), Refusal> {
 }
 
 /// `[{name, at, size}]` for a mailbox, newest last.
+fn expired(meta: &std::fs::Metadata) -> bool {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.elapsed().ok())
+        .is_some_and(|age| age >= std::time::Duration::from_secs(KEEP_DAYS as u64 * 86_400))
+}
+
 fn listing(dir: &Path) -> Response {
     let mut items: Vec<(String, i64, u64)> = std::fs::read_dir(dir)
         .into_iter()
@@ -244,7 +253,7 @@ fn listing(dir: &Path) -> Response {
         .filter_map(|entry| {
             let name = entry.file_name().to_string_lossy().into_owned();
             let meta = entry.metadata().ok()?;
-            if name.ends_with(".part") || !meta.is_file() {
+            if name.ends_with(".part") || !meta.is_file() || expired(&meta) {
                 return None;
             }
             let at = meta
@@ -264,6 +273,9 @@ fn listing(dir: &Path) -> Response {
 }
 
 fn read_blob(path: &Path) -> Response {
+    if path.metadata().is_ok_and(|meta| expired(&meta)) {
+        return (StatusCode::NOT_FOUND, "no such blob").into_response();
+    }
     match std::fs::read(path) {
         Ok(bytes) => bytes.into_response(),
         Err(_) => (StatusCode::NOT_FOUND, "no such blob").into_response(),
@@ -312,6 +324,10 @@ async fn put_ask(
         if !agent.name.eq_ignore_ascii_case(&writer) {
             return Err((StatusCode::FORBIDDEN, "a machine writes only its own asks"));
         }
+        let storage = state.lock().storage.clone();
+        let _guard = storage
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         make_room(&state.dir)?;
         store(&state.dir.join("asks").join(&writer), &body)?;
         Ok(StatusCode::NO_CONTENT.into_response())
@@ -366,6 +382,10 @@ async fn post_answer(
         }
         let agent = authorize(&state, &method, &uri, &headers, &body)?;
         require(&agent, ROLE_PHONE)?;
+        let storage = state.lock().storage.clone();
+        let _guard = storage
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         make_room(&state.dir)?;
         let id = format!(
             "{}-{}",
@@ -436,7 +456,10 @@ async fn get_app(State(state): State<RelayState>, UrlPath(file): UrlPath<String>
     if !APP_FILES.contains(&file.as_str()) {
         return refused((StatusCode::NOT_FOUND, "no such app file"));
     }
-    read_blob(&state.dir.join("app").join(&file))
+    match std::fs::read(state.dir.join("app").join(&file)) {
+        Ok(bytes) => bytes.into_response(),
+        Err(_) => (StatusCode::NOT_FOUND, "no such blob").into_response(),
+    }
 }
 
 pub fn router(state: RelayState) -> Router {
@@ -461,6 +484,19 @@ pub fn router(state: RelayState) -> Router {
 /// Serve on `addr`, behind caddy on ferryvps (which holds the TLS).
 pub async fn serve(state: RelayState, addr: std::net::SocketAddr) -> Result<()> {
     let listener = tokio::net::TcpListener::bind(addr).await?;
+    let cleanup = state.clone();
+    tokio::spawn(async move {
+        let mut timer = tokio::time::interval(std::time::Duration::from_secs(3600));
+        loop {
+            timer.tick().await;
+            let storage = cleanup.lock().storage.clone();
+            let _guard = storage
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            // Also runs when no one writes, so old ciphertext does not persist indefinitely.
+            let _ = make_room(&cleanup.dir);
+        }
+    });
     tracing::info!("relay listening on http://{addr}");
     axum::serve(listener, router(state)).await?;
     Ok(())
@@ -799,22 +835,61 @@ mod tests {
     async fn a_key_is_held_to_its_rate() {
         let f = fixture();
         admit(&f).await;
-        let minute = Utc::now().timestamp() / 60;
-        for _ in 0..RATE_PER_MINUTE {
-            // Distinct requests: the path's query makes each signature new.
-            let path = format!("/v1/asks?n={}", uuid::Uuid::new_v4());
-            assert_eq!(
-                signed(&f.state, &f.phone, "GET", &path, b"").await.0,
-                StatusCode::OK
-            );
+        // Seed the current window immediately before the request; no wall-clock loop can
+        // silently skip the assertion when a minute rolls over.
+        let now = Utc::now().timestamp();
+        f.state
+            .lock()
+            .rate
+            .insert(f.phone.name().to_string(), (now / 60, RATE_PER_MINUTE));
+        let result = authorize(
+            &f.state,
+            &Method::GET,
+            &"/v1/asks".parse().unwrap(),
+            &sign_request(&f.phone, "GET", "/v1/asks", b"")
+                .into_iter()
+                .map(|(k, v)| {
+                    (
+                        axum::http::header::HeaderName::from_bytes(k.as_bytes()).unwrap(),
+                        v.parse().unwrap(),
+                    )
+                })
+                .collect(),
+            b"",
+        );
+        assert_eq!(result.unwrap_err().0, StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    #[tokio::test]
+    async fn full_mailbox_refuses_and_expired_blobs_are_not_readable() {
+        let f = fixture();
+        admit(&f).await;
+        let dir = f.state.dir.join("answers");
+        let old = dir.join("old");
+        std::fs::write(&old, b"expired").unwrap();
+        let file = std::fs::OpenOptions::new().write(true).open(&old).unwrap();
+        file.set_times(std::fs::FileTimes::new().set_modified(
+            std::time::SystemTime::now()
+                - std::time::Duration::from_secs((KEEP_DAYS as u64 + 1) * 86_400),
+        ))
+        .unwrap();
+        assert_eq!(
+            signed(&f.state, &f.beastly, "GET", "/v1/answers/old", b"")
+                .await
+                .0,
+            StatusCode::NOT_FOUND
+        );
+        let (_, list) = signed(&f.state, &f.beastly, "GET", "/v1/answers", b"").await;
+        assert!(!String::from_utf8(list).unwrap().contains("old"));
+        for n in 0..MAX_BLOBS {
+            std::fs::write(dir.join(format!("{n}")), b"").unwrap();
         }
-        let last = signed(&f.state, &f.phone, "GET", "/v1/asks?n=last", b"")
-            .await
-            .0;
-        // On a loaded machine the minute may turn over mid-loop and the count restart, which
-        // is right; the limit is only checked when it did not.
-        if Utc::now().timestamp() / 60 == minute {
-            assert_eq!(last, StatusCode::TOO_MANY_REQUESTS);
-        }
+        assert_eq!(
+            signed(&f.state, &f.phone, "POST", "/v1/answers", b"new")
+                .await
+                .0,
+            StatusCode::INSUFFICIENT_STORAGE
+        );
+        assert!(!old.exists());
     }
 }

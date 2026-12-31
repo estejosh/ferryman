@@ -43,5 +43,9 @@ url = "2.5"
 uuid.workspace = true
 zstd.workspace = true
 
+[target.'cfg(all(target_os = "linux", target_env = "musl"))'.dependencies]
+# The keyring's D-Bus dependency needs to be linked into static Linux builds.
+dbus = { version = "0.9", features = ["vendored"] }
+
 [dev-dependencies]
 tempfile = "3.20"
