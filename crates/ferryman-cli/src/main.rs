@@ -2850,6 +2850,20 @@ enum HeadAction {
     },
     /// Give the role up.
     StepDown,
+    /// Another tool's own confirmation, in the one approval inbox: Approve or Deny, on the
+    /// master's phone only. Prints JSON: whether it is asked or closed, the signed
+    /// answer, and `effect` (true only when that answer may carry an effect by itself).
+    Confirm {
+        /// The question id, starting `confirm-`.
+        #[arg(long)]
+        id: String,
+        /// Ask these plain words (once per id).
+        #[arg(long)]
+        text_file: Option<PathBuf>,
+        /// Take it off every list: it was settled somewhere else. Only its asker.
+        #[arg(long)]
+        close: Option<String>,
+    },
     /// Put one action to the master as a single tap (approve, reject, send back), shown
     /// on the dashboard's "Needs your approval". With `--text-file` it asks (once per id);
     /// with only `--id` it prints `pending` or the master's verified answer, so a head can
@@ -14597,6 +14611,56 @@ fn channel(command: Channel) -> Result<()> {
                         }
                     }
                 },
+                Some(HeadAction::Confirm {
+                    id,
+                    text_file,
+                    close,
+                }) => {
+                    use ferryman_channel::{cards, questions};
+                    if !id.starts_with(questions::CONFIRM_PREFIX) {
+                        anyhow::bail!(
+                            "a confirmation's id starts with {}",
+                            questions::CONFIRM_PREFIX
+                        );
+                    }
+                    if text_file.is_some() || close.is_some() {
+                        let agent = ferryman_ops::identity::resolve(agent, &route.attachment)?;
+                        let identity = signing_identity(&route, &agent)?;
+                        if let Some(path) = text_file {
+                            let text = std::fs::read_to_string(&path)
+                                .with_context(|| format!("read {}", path.display()))?;
+                            questions::ask(
+                                &route,
+                                &identity,
+                                &id,
+                                questions::HEAD,
+                                text.trim(),
+                                &["Approve".to_string(), "Deny".to_string()],
+                                None,
+                            )?;
+                        }
+                        if let Some(why) = close {
+                            cards::close(&route, &identity, &id, &why)?;
+                        }
+                    }
+                    let question = questions::read(&route, &id);
+                    let answer = question
+                        .as_ref()
+                        .and_then(|q| questions::answer_to(&route, q));
+                    let effect = question
+                        .as_ref()
+                        .zip(answer.as_ref())
+                        .is_some_and(|(q, a)| questions::carries_effect(&route, q, a));
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "asked": question.is_some(),
+                            "closed": question.as_ref().is_some_and(|q| cards::is_closed(&route, q)),
+                            "effect": effect,
+                            "answer": answer,
+                        })
+                    );
+                }
                 Some(HeadAction::Card {
                     id,
                     plain_file,

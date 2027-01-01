@@ -2098,7 +2098,10 @@ impl Bridge {
                     };
                     let asked = questions::read(&route, &prompt.id);
                     let answer = asked.as_ref().and_then(|q| questions::answer_to(&route, q));
-                    if asked.is_some() && answer.is_none() {
+                    let closed = asked
+                        .as_ref()
+                        .is_some_and(|q| ferryman_channel::cards::is_closed(&route, q));
+                    if asked.is_some() && answer.is_none() && !closed {
                         kept.push(prompt);
                         continue;
                     }
