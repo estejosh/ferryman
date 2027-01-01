@@ -95,19 +95,34 @@ pub fn kept_elsewhere(route: &ProjectRoute, agent: &str) -> bool {
 }
 
 /// Why an open project's order is not started: it sends the agent into a client's folder.
+///
+/// Walks every string in the payload - nested in objects or arrays, not just the
+/// literal `task` field - because a client path put in `description`, `notes` or an
+/// attachment sends the agent into `law` exactly as surely as one put in `task`
+/// (security finding 2026-12-22-redteam #1).
 #[must_use]
 pub fn hold_reason(route: &ProjectRoute, order: &Order) -> Option<String> {
     if walled(route) {
         return None;
     }
-    let task = order.payload.get("task").and_then(Value::as_str)?;
-    task.split(|c: char| c.is_whitespace() || "`'\"()[]<>,;".contains(c))
-        .find_map(client_of)
-        .map(|_| {
-            "it names a client's folder, and client work is only done in that client's own \
-             project; issue it there"
-                .to_string()
-        })
+    names_client_folder(&order.payload).then(|| {
+        "it names a client's folder, and client work is only done in that client's own \
+         project; issue it there"
+            .to_string()
+    })
+}
+
+/// Whether any string anywhere in `value` - including ones nested in objects or
+/// arrays - names a folder under `law`.
+fn names_client_folder(value: &Value) -> bool {
+    match value {
+        Value::String(text) => text
+            .split(|c: char| c.is_whitespace() || "`'\"()[]<>,;".contains(c))
+            .any(|word| client_of(word).is_some()),
+        Value::Array(items) => items.iter().any(names_client_folder),
+        Value::Object(map) => map.values().any(names_client_folder),
+        Value::Null | Value::Bool(_) | Value::Number(_) => false,
+    }
 }
 
 /// What every agent is told about the wall, in front of its prompt.
@@ -136,5 +151,114 @@ mod tests {
         assert_eq!(client_of(r"X:\ferry\law\_shared\a.md"), None);
         assert_eq!(client_of(r"X:\ferry\creative\law\x"), None);
         assert_eq!(client_of(r"X:\ferry\law"), None);
+    }
+
+    /// Security finding 2026-12-22-redteam #1: `hold_reason` reads only the order's
+    /// `task` field. A client-folder reference anywhere else in the payload (here,
+    /// `description`) gets no hold at all, so a non-walled worker is free to claim
+    /// work that plainly names a client's folder, as long as the literal path isn't
+    /// also repeated in `task`. This fails today; the fix should check every string
+    /// in the payload, not one named field.
+    #[test]
+    fn task_field_is_the_only_thing_checked() {
+        use chrono::Utc;
+        use std::path::PathBuf;
+
+        let workspace = PathBuf::from("/ws/open-project");
+        let route = ProjectRoute {
+            project_id: "open-project".to_string(),
+            workspace: workspace.clone(),
+            attachment: workspace.join(".ferryman"),
+            communications: workspace.join(".ferryman").join("ferryman"),
+            shared_remote: String::new(),
+            git_remote: String::new(),
+            git_visibility: String::new(),
+            agents: Vec::new(),
+        };
+
+        let order = Order {
+            id: "o-1".into(),
+            project_id: "open-project".into(),
+            issued_by: "josh".into(),
+            assigned_to: None,
+            created_at: Utc::now(),
+            payload: serde_json::json!({
+                "task": "write the weekly summary",
+                "description": "pull the numbers from X:\\ferry\\law\\acme\\ledger.csv",
+            }),
+            requires_review: false,
+            requires_approval: false,
+            depends_on: Vec::new(),
+            signed_by: None,
+            signature: None,
+            result_contract: None,
+            interface: None,
+            touches: Vec::new(),
+            needs: None,
+            allow_overlap: false,
+            priority: None,
+        };
+
+        assert!(
+            hold_reason(&route, &order).is_some(),
+            "an order whose description (not task) names a client folder must still hold"
+        );
+    }
+
+    /// The same finding, one level deeper: a path buried in a nested object or an
+    /// array entry must hold exactly as a top-level field would.
+    #[test]
+    fn a_client_folder_nested_in_an_object_or_array_still_holds() {
+        use chrono::Utc;
+        use std::path::PathBuf;
+
+        let workspace = PathBuf::from("/ws/open-project");
+        let route = ProjectRoute {
+            project_id: "open-project".to_string(),
+            workspace: workspace.clone(),
+            attachment: workspace.join(".ferryman"),
+            communications: workspace.join(".ferryman").join("ferryman"),
+            shared_remote: String::new(),
+            git_remote: String::new(),
+            git_visibility: String::new(),
+            agents: Vec::new(),
+        };
+        let base = || Order {
+            id: "o-1".into(),
+            project_id: "open-project".into(),
+            issued_by: "josh".into(),
+            assigned_to: None,
+            created_at: Utc::now(),
+            payload: Value::Null,
+            requires_review: false,
+            requires_approval: false,
+            depends_on: Vec::new(),
+            signed_by: None,
+            signature: None,
+            result_contract: None,
+            interface: None,
+            touches: Vec::new(),
+            needs: None,
+            allow_overlap: false,
+            priority: None,
+        };
+
+        let nested_object = Order {
+            payload: serde_json::json!({
+                "task": "write the weekly summary",
+                "context": {"notes": "see X:\\ferry\\law\\acme\\ledger.csv"},
+            }),
+            ..base()
+        };
+        assert!(hold_reason(&route, &nested_object).is_some());
+
+        let nested_array = Order {
+            payload: serde_json::json!({
+                "task": "write the weekly summary",
+                "attachments": ["s3://bucket/x", "X:\\ferry\\law\\acme\\ledger.csv"],
+            }),
+            ..base()
+        };
+        assert!(hold_reason(&route, &nested_array).is_some());
     }
 }
