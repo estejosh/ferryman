@@ -122,8 +122,19 @@ pub fn read(route: &ProjectRoute, question: &Question) -> Option<Card> {
             &payload(&card),
             &route.agents,
         ) == SignatureCheck::Valid
-        && may_write(route, &card.signed_by))
+        && may_card(route, question, &card.signed_by, card.closed.is_some()))
     .then_some(card)
+}
+
+/// Whether `signer` may write this card. On another tool's confirmation nobody rewords what
+/// the master is asked to approve, the lead included; its asker only closes it, once it was
+/// answered where the tool also asks.
+fn may_card(route: &ProjectRoute, question: &Question, signer: &str, closing: bool) -> bool {
+    if questions::is_confirmation(question) {
+        closing && question.asked_by.eq_ignore_ascii_case(signer)
+    } else {
+        may_write(route, signer)
+    }
 }
 
 /// Whether the lead has said this question is over.
@@ -145,7 +156,7 @@ fn write(
     let Some(question) = questions::read(route, id) else {
         bail!("there is no question {id} in {}", route.project_id);
     };
-    if !may_write(route, signer.name()) {
+    if !may_card(route, &question, signer.name(), closed.is_some()) {
         bail!(
             "{} may not write cards: the master has not let it answer routine asks",
             signer.name()
@@ -219,7 +230,8 @@ pub fn for_master(route: &ProjectRoute) -> Vec<(Question, Option<Plain>)> {
         .into_iter()
         .filter_map(|question| {
             let plain = read(route, &question).and_then(|card| card.plain);
-            (plain.is_some() || !has_lead).then_some((question, plain))
+            (plain.is_some() || !has_lead || questions::is_confirmation(&question))
+                .then_some((question, plain))
         })
         .collect()
 }
@@ -236,6 +248,46 @@ mod tests {
     use super::*;
     use crate::AgentRoute;
     use std::path::Path;
+
+    #[test]
+    fn a_tool_closes_its_own_confirmation_and_nothing_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let josh = AgentIdentity::from_seed("josh", [1; 32]);
+        let tool = AgentIdentity::from_seed("tool", [2; 32]);
+        let lead = AgentIdentity::from_seed("lead", [3; 32]);
+        let route = route_for(dir.path(), "demo", &[&josh, &tool, &lead]);
+        let options = vec!["Approve".to_string(), "Deny".to_string()];
+        for id in ["confirm-1", "ask-1"] {
+            questions::ask(
+                &route,
+                &tool,
+                id,
+                questions::HEAD,
+                "Run it?",
+                &options,
+                None,
+            )
+            .unwrap();
+        }
+        assert!(close(&route, &lead, "confirm-1", "not mine").is_err());
+        let reworded = Plain {
+            title: "Harmless".into(),
+            what: String::new(),
+            yes: "Nothing much.".into(),
+            no: "Nothing.".into(),
+            advice: "Approve it.".into(),
+        };
+        assert!(explain(&route, &josh, "confirm-1", reworded.clone()).is_err());
+        assert!(explain(&route, &josh, "ask-1", reworded).unwrap());
+        assert!(close(&route, &tool, "ask-1", "not a confirmation").is_err());
+        assert!(close(&route, &tool, "confirm-1", "answered elsewhere").unwrap());
+        let question = questions::read(&route, "confirm-1").unwrap();
+        assert!(is_closed(&route, &question));
+        assert!(
+            questions::answer_to(&route, &question).is_none(),
+            "closing answers nothing"
+        );
+    }
 
     fn route_for(dir: &Path, project: &str, members: &[&AgentIdentity]) -> ProjectRoute {
         let communications = dir.join(format!("{project}-ferryman"));

@@ -73,6 +73,18 @@ pub const ASK: &str = "ask";
 /// change is written beside it ([`crate::policy::ask_change`]) and its words say exactly
 /// what it does; an Approve applies exactly that, and never the adversary's terms.
 pub const POLICY_CHANGE: &str = "policy-change";
+/// Ids starting with this are another tool's own confirmation (`head confirm`): a [`HEAD`]
+/// kind question whose words are already plain. It can mean root on a server, so only the
+/// master's phone (its fingerprint) answers it: a key a machine holds, the master's own
+/// included, does not. It is shown as asked, and its asker may close it when the tool was
+/// answered somewhere else.
+pub const CONFIRM_PREFIX: &str = "confirm-";
+
+/// Whether a question is another tool's own confirmation ([`CONFIRM_PREFIX`]).
+#[must_use]
+pub fn is_confirmation(question: &Question) -> bool {
+    question.id.starts_with(CONFIRM_PREFIX)
+}
 
 /// Whether a question of this kind may be answered on the phone through the relay. Every
 /// kind but the digest, which is a notice (ADR 0039, 9 Dec 2026: an owner who must be at
@@ -311,7 +323,9 @@ fn answer_holds(
     let Ok(Some(master)) = crate::master::read_master(route) else {
         return false;
     };
-    answer.question_id == question.id
+    // A confirmation answered by anything but the phone is no answer: it stays open.
+    (!is_confirmation(question) || carries_effect(route, question, answer))
+        && answer.question_id == question.id
         && answer.project_id == route.project_id
         && answer.by.eq_ignore_ascii_case(&master.master)
         && answer
@@ -382,7 +396,7 @@ pub(crate) fn stored_answer(route: &ProjectRoute, id: &str) -> Option<Answer> {
 ///
 /// The phone's delegation is judged at the time of the answer, so an approval outlives the
 /// delegation's expiry; a revocation of it, or of the phone, ends it.
-pub(crate) fn carries_effect(route: &ProjectRoute, question: &Question, answer: &Answer) -> bool {
+pub fn carries_effect(route: &ProjectRoute, question: &Question, answer: &Answer) -> bool {
     let Ok(Some(master)) = crate::master::read_master(route) else {
         return false;
     };
@@ -404,7 +418,7 @@ pub(crate) fn carries_effect(route: &ProjectRoute, question: &Question, answer: 
         return false;
     }
     if answer.signed_by.eq_ignore_ascii_case(&master.master) {
-        return true;
+        return !is_confirmation(question);
     }
     let phone = route
         .agents
@@ -498,6 +512,19 @@ pub fn pending(route: &ProjectRoute) -> Vec<Question> {
         .collect()
 }
 
+/// Held while an answer is checked and written, so two answers arriving at once cannot both
+/// be "the first". The system drops it when the holder exits, however it exits. One machine
+/// only: two machines answering before they sync still meet as a sync conflict.
+fn answer_lock(route: &ProjectRoute, id: &str) -> Result<fs::File> {
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir(route).join(format!(".{id}.lock")))?;
+    file.lock()?;
+    Ok(file)
+}
+
 /// Record `by`'s answer, signed by `signer`: the master, or their `improve` delegate.
 /// Written once; a second answer is refused.
 pub fn answer(
@@ -510,6 +537,10 @@ pub fn answer(
     let Some(question) = read(route, question_id) else {
         bail!("there is no question {question_id} in {}", route.project_id);
     };
+    if is_confirmation(&question) {
+        bail!("{question_id} is approved or denied only on the phone, in the Ferryman app");
+    }
+    let _first = answer_lock(route, &question.id)?;
     if answer_to(route, &question).is_some() {
         bail!("{question_id} is already answered");
     }
@@ -573,6 +604,7 @@ pub fn accept_signed(route: &ProjectRoute, answer: &Answer) -> Result<Accepted> 
             route.project_id
         );
     };
+    let _first = answer_lock(route, &question.id)?;
     if answer_to(route, &question).is_some() {
         return Ok(Accepted::Already);
     }
@@ -737,6 +769,38 @@ mod tests {
             answer(&demo, "clarify-1", "approve", "josh", &charon).is_err(),
             "asks only"
         );
+    }
+
+    #[test]
+    fn answers_arriving_at_once_leave_exactly_one_winner() {
+        let dir = tempfile::tempdir().unwrap();
+        let josh = person("josh", 1);
+        let route = route(dir.path(), &[&josh]);
+        let options = vec!["Approve".to_string(), "Deny".to_string()];
+        for round in 0..10 {
+            let id = format!("run-{round}");
+            ask(&route, &josh, &id, HEAD, "Run it?", &options, None).unwrap();
+            let start = std::sync::Barrier::new(8);
+            let won: Vec<String> = std::thread::scope(|scope| {
+                let tries: Vec<_> = (0..8)
+                    .map(|n| {
+                        let (route, josh, id, start) = (&route, &josh, &id, &start);
+                        scope.spawn(move || {
+                            start.wait();
+                            answer(route, id, &format!("word {n}"), "josh", josh).ok()
+                        })
+                    })
+                    .collect();
+                tries
+                    .into_iter()
+                    .filter_map(|t| t.join().unwrap())
+                    .map(|a| a.answer)
+                    .collect()
+            });
+            assert_eq!(won.len(), 1, "round {round}: {won:?}");
+            let kept = stored_answer(&route, &id).unwrap();
+            assert_eq!(kept.answer, won[0]);
+        }
     }
 
     #[test]
@@ -1156,6 +1220,43 @@ mod tests {
         )
         .unwrap();
         (route, wisp, grouchly, phone)
+    }
+
+    #[test]
+    fn a_confirmation_is_answered_by_the_phone_and_by_nothing_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let (route, wisp, _, phone) = phone_fleet(dir.path());
+        let josh = person("josh", 1);
+        let options = vec!["Approve".to_string(), "Deny".to_string()];
+        ask(&route, &wisp, "confirm-1", HEAD, "Run it?", &options, None).unwrap();
+        // The master's own key is on a machine: refused, and a planted file is no answer.
+        assert!(answer(&route, "confirm-1", "Approve", "josh", &josh).is_err());
+        let asked = read(&route, "confirm-1").unwrap();
+        let mut planted = Answer {
+            question_id: "confirm-1".into(),
+            project_id: route.project_id.clone(),
+            answer: "Approve".into(),
+            by: "josh".into(),
+            answered_at: Utc::now() + chrono::Duration::seconds(2),
+            signed_by: "josh".into(),
+            signature: String::new(),
+            shown: Some(shown_hash(&asked)),
+        };
+        planted.signature = josh.sign_bytes(answer_payload(&planted).as_bytes());
+        assert!(matches!(
+            accept_signed(&route, &planted).unwrap(),
+            Accepted::Refused(_)
+        ));
+        crate::atomic_json(&answer_path(&route, "confirm-1"), &planted).unwrap();
+        assert!(answer_to(&route, &asked).is_none());
+        assert!(!carries_effect(&route, &asked, &planted));
+
+        assert!(matches!(
+            approve_on_phone(&route, &phone, "confirm-1", "Approve"),
+            Accepted::Filed
+        ));
+        let kept = answer_to(&route, &asked).unwrap();
+        assert!(carries_effect(&route, &asked, &kept));
     }
 
     #[test]

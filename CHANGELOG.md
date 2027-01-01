@@ -21,6 +21,7 @@ Charon reads the whole request before it asks Josh (29 Dec, Josh: "it still is a
 Buttons instead of typing (26 Dec, Josh). See docs/CHOICES.md.
 - **A Choices page on the dashboard.** `ferry choices add` hands over a set of clips, pictures or videos; the person hears one, presses a button and the next one plays. Quick reasons and a written note are optional, every press is saved at once, and `--pick-one` shows a few side by side. `ferry choices answers` gives the asker the result as JSON.
 - **Questions with their own buttons.** `ferry_ask_human` takes `options` (2 to 6), shown as buttons on the dashboard, the phone and Telegram. The answer comes back as state `chosen`, never as an approval.
+Another tool's approvals can come into the one inbox (card 310). `ferry channel head confirm` asks an Approve or Deny that only the master's phone can give (no key a machine holds, and nobody can reword it); `scripts/steward_sync.py` and `deploy/steward/` use it for the ferryvps steward, which checks each signature itself (not turned on until installed; see deploy/steward/README.md). Two answers to one question arriving at once on a machine can no longer both be taken.
 
 One long job no longer holds up a whole machine, client work has a wall, and a run is checked before it is paid for (16 Dec, Josh, 371-373).
 - **Projects side by side.** The all-projects worker gives each project its own pass. Choosing and claiming happen one project at a time; running does not wait. `max_parallel` is still the whole worker's limit, and no project takes its last place.
