@@ -159,7 +159,7 @@ object Relay {
     ).mapNotNull { (label, field) -> plain.optString(field).trim().takeIf { it.isNotEmpty() }?.let { label + it } }.joinToString("\n")
 
     /** How long an answer may take to reach a home machine and leave its next list. */
-    private const val TAKES = 10 * 60 * 1000L
+    const val TAKES = 10 * 60 * 1000L
 
     /**
      * An answer to an ask, ready for [post]: signed with the answer key (needs a fingerprint

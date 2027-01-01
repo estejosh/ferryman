@@ -12,6 +12,12 @@ class GroupTest {
     )
 
     @Test
+    fun onlyAnotherToolsConfirmationIsPhoneOnly() {
+        assertEquals(true, Item("ferryman", "confirm-steward-20260101-000000-abcdef", "Say hello", "", ab).phoneOnly)
+        assertEquals(false, policy("hone").phoneOnly)
+    }
+
+    @Test
     fun sameActionAcrossProjectsIsOneCard() {
         val cards = Groups.group(listOf(policy("idle-ish"), policy("ferryman"), policy("hone")))
         assertEquals(1, cards.size)

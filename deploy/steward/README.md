@@ -19,6 +19,10 @@ whatever acts check the signature and the words itself (`inbox.py` does).
 "First answer wins" is exact on one machine. Two machines that answer before they sync still
 meet as a sync conflict, so the tool that acts must also refuse a second run.
 
+At home the phone app sends other answers to the computer, which signs them with its own key.
+For a `confirm-` id it signs them itself and sends them through the relay, home or away, so it
+needs a build that does that.
+
 ## The steward
 
 - `inbox.py` goes beside `/opt/steward/steward.py`; `patch.py` adds `steward-ctl inbox` and

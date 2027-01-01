@@ -103,6 +103,9 @@ data class Item(val project: String, val id: String, val title: String, val why:
     val key get() = "$project/$id"
     val who get() = project.replaceFirstChar { it.uppercase() }
 
+    /** Another tool's own confirmation (root on a server): only this phone's key counts, never the computer's. */
+    val phoneOnly get() = id.startsWith("confirm-")
+
     /** Helpers write "Recommendation: ... Why: ..."; split it so each part gets its own label. */
     private val parts get() = Regex("""^Recommendation:\s*(.*?)\s*Why:\s*(.*)$""", RegexOption.DOT_MATCHES_ALL).find(why.trim())
     val suggest get() = parts?.groupValues?.get(1)
@@ -524,7 +527,9 @@ class MainActivity : AppCompatActivity() {
             val missing = if (Signer.ready(this)) runCatching { Api.signerGap(Vault.base(this), t) }.getOrDefault(SignerGap()) else SignerGap()
             runOnUiThread {
                 gap = missing
-                items = list.filter { it.key !in sending }
+                // One this phone signed shows again only if it still waits ten minutes later.
+                val signed = answered().filterValues { it > System.currentTimeMillis() - Relay.TAKES }
+                items = list.filter { it.key !in sending && !(it.phoneOnly && it.key in signed) }
                 busy = false; offline = false; error = null; Why.detail = ""; updated = System.currentTimeMillis()
             }
         }
@@ -728,7 +733,43 @@ class MainActivity : AppCompatActivity() {
         return sent to kept
     }
 
+    /**
+     * Sign these here, home or away: the computer would answer with its own copy of the key,
+     * which such a question refuses. Never kept for later: if it can't go now, the card stays.
+     */
+    private fun deliverOwn(batch: List<Item>, answer: String) {
+        if (!Signer.ready(this)) { error = "Make this phone a signer first. Nothing was approved."; return }
+        background {
+            try {
+                val key = relayKey ?: Signer.openKey(this)
+                val asks = Relay.asks(key, answered()).associateBy { "${it.project}/${it.id}" }
+                val bodies = batch.map { item ->
+                    item to Relay.sign(this, asks[item.key]
+                        ?: throw Api.Refused(404, "This question isn't on ferryvps yet, or it is over. Wait a minute and try again."), answer)
+                }
+                bodies.forEach { (item, body) -> Relay.post(body); remember(listOf(item)) }
+                runOnUiThread {
+                    items = items.filter { i -> batch.none { it.key == i.key } }
+                    val m = Groups.merged(batch)
+                    history = (listOf(Past(m.who, m.title, answer, System.currentTimeMillis(), "Signed by this phone.")) + history).take(20)
+                    saveHistory(history)
+                    notice = "Sent, signed by this phone. It applies within a minute."
+                }
+            } catch (e: android.security.keystore.UserNotAuthenticatedException) {
+                runOnUiThread { error = "The fingerprint ran out before it was signed. Nothing was sent. Try again." }
+            } catch (e: java.io.IOException) {
+                runOnUiThread { error = "Couldn't reach ferryvps, so this may not have been sent. Check your connection and try again." }
+            }
+        }
+    }
+
     private fun deliver(batch: List<Item>, answer: String) {
+        val own = batch.filter { it.phoneOnly }
+        if (own.isNotEmpty()) {
+            deliverOwn(own, answer)
+            val rest = batch - own.toSet()
+            return if (rest.isEmpty()) Unit else deliver(rest, answer)
+        }
         if (relayMode) return deliverByRelay(batch, answer)
         val t = token ?: return
         background {
