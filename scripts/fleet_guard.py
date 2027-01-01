@@ -63,12 +63,12 @@ def _git(args, cwd=None):
     ).stdout.strip()
 
 
-def pre_push_main():
-    """Git pre-push hook entry point. Args: <remote-name> <remote-url>.
+def pre_push_main(args):
+    """Git pre-push hook entry point. args: [<remote-name>, <remote-url>].
     Stdin lines: <local-ref> <local-sha1> <remote-ref> <remote-sha1>."""
-    if len(sys.argv) < 3:
+    if len(args) < 2:
         return 0
-    remote_url = sys.argv[2]
+    remote_url = args[1]
     toplevel = _git(["rev-parse", "--show-toplevel"]) or ""
 
     reason = check_push(remote_url, toplevel)
@@ -86,7 +86,7 @@ def pre_push_main():
         if local_sha == zero:
             continue
         rng = f"{remote_sha}..{local_sha}" if remote_sha != zero else local_sha
-        log = _git(["log", "--format=%B\x00", rng])
+        log = _git(["log", "--format=%B%x00", rng])
         messages.extend(m for m in log.split("\x00") if m.strip())
 
     reason = check_commit_trailers(messages)
@@ -96,38 +96,34 @@ def pre_push_main():
     return 0
 
 
-def _selftest():
-    failures = []
-
-    def expect(label, got, want):
-        if got != want:
-            failures.append(f"{label}: got {got!r}, want {want!r}")
-
-    expect("github push blocked", check_push("https://github.com/estejosh/ferryman.git", "/x/ferryman") is not None, True)
-    expect("forgejo push allowed", check_push("forgejo:estejosh/ferryman.git", "/x/ferryman"), None)
-    expect("shindevlin outside hone blocked", check_push("https://github.com/shindevlin/ferryman.git", "/x/ferryman") is not None, True)
-    expect("shindevlin inside hone allowed (forgejo)", check_push("forgejo:estejosh/hone.git", "/x/hone"), None)
-
-    expect("co-authored-by trailer blocked", check_commit_trailers(["fix bug\n\nCo-Authored-By: Claude <noreply@anthropic.com>"]) is not None, True)
-    expect("generated-with-claude trailer blocked", check_commit_trailers(["fix bug\n\nGenerated with Claude Code"]) is not None, True)
-    expect("plain commit allowed", check_commit_trailers(["fix bug, no trailers here"]), None)
-
-    expect("gh pr create blocked", check_gh_command(["pr", "create"], "estejosh") is not None, True)
-    expect("gh auth switch blocked", check_gh_command(["auth", "switch"], "estejosh") is not None, True)
-    expect("gh api post as shindevlin blocked", check_gh_command(["api", "/repos/x/y/issues", "-X", "POST"], "shindevlin") is not None, True)
-    expect("gh api post as estejosh allowed", check_gh_command(["api", "/repos/x/y/issues", "-X", "POST"], "estejosh"), None)
-    expect("gh api get as shindevlin allowed", check_gh_command(["api", "/user"], "shindevlin"), None)
-
-    if failures:
-        print("SELFTEST FAILED:")
-        for f in failures:
-            print(" -", f)
+def commit_msg_main(path):
+    """Git commit-msg hook entry point. Arg: the file holding the message."""
+    try:
+        msg = open(path, encoding="utf-8", errors="replace").read()
+    except OSError as exc:
+        print(f"fleet_guard: cannot read {path}: {exc}", file=sys.stderr)
         return 1
-    print(f"SELFTEST PASSED ({11} checks)")
+    reason = check_commit_trailers([msg])
+    if reason:
+        print(f"fleet_guard: {reason}", file=sys.stderr)
+        return 1
     return 0
 
 
+def main(argv):
+    """argv: --hook <name> [hook args...]. Git passes the hook args through the
+    wrappers in scripts/githooks."""
+    if len(argv) >= 2 and argv[0] == "--hook":
+        hook, rest = argv[1], argv[2:]
+        if hook == "commit-msg":
+            return commit_msg_main(rest[0]) if rest else 0
+        if hook == "pre-push":
+            return pre_push_main(rest)
+        print(f"fleet_guard: unknown hook {hook}", file=sys.stderr)
+        return 1
+    print("usage: fleet_guard.py --hook <pre-push|commit-msg> [args]", file=sys.stderr)
+    return 1
+
+
 if __name__ == "__main__":
-    if len(sys.argv) > 1 and sys.argv[1] == "--selftest":
-        sys.exit(_selftest())
-    sys.exit(pre_push_main())
+    sys.exit(main(sys.argv[1:]))

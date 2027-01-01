@@ -1,4 +1,4 @@
 #!/bin/sh
 # Engine-neutral RULES.md push guard. Enable with:
 #   git config core.hooksPath scripts/githooks
-exec python3 "$(git rev-parse --show-toplevel)/scripts/fleet_guard.py" "$@"
+exec python3 "$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)/fleet_guard.py" --hook pre-push "$@"

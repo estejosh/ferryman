@@ -1,0 +1,5 @@
+#!/bin/sh
+# Engine-neutral RULES.md trailer guard: refuses an AI trailer at commit time,
+# not only at push time. Enable with:
+#   git config core.hooksPath scripts/githooks
+exec python3 "$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)/fleet_guard.py" --hook commit-msg "$@"
