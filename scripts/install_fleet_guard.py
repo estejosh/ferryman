@@ -5,7 +5,8 @@ Engine-neutral by design: the git hooks (scripts/githooks) catch every engine,
 because git runs them whoever typed the command; the Claude seat hook catches a
 tool call before it runs. This installs both, on the machine it is run on --
 item (1) of the Hookify order has to be run on each machine, there is no way to
-write another machine's seats from here.
+write another machine's seats from here. The seat hook itself ships in this
+repo at scripts/hooks/fleet-guard.py, so every machine installs the same one.
 
   python3 scripts/install_fleet_guard.py            # say what would change
   python3 scripts/install_fleet_guard.py --apply    # change it
@@ -54,10 +55,15 @@ def read_settings(path):
 def install(repo_root, home, apply_changes):
     """Returns the list of lines describing what changed (or would change)."""
     changes = []
-    source = Path(home) / ".claude" / "hooks" / HOOK_NAME
+    source = Path(repo_root) / "scripts" / "hooks" / HOOK_NAME
+    if not source.is_file():
+        raise SystemExit(
+            f"install_fleet_guard: {source} is missing -- the seat hook ships in this repo. "
+            "Nothing was changed; a settings entry pointing at no file is worse than none."
+        )
     for seat in seat_dirs(home):
         target = seat / "hooks" / HOOK_NAME
-        if source.is_file() and not (target.is_file() and target.read_bytes() == source.read_bytes()):
+        if not (target.is_file() and target.read_bytes() == source.read_bytes()):
             changes.append(f"copy {source} -> {target}")
             if apply_changes:
                 target.parent.mkdir(parents=True, exist_ok=True)
