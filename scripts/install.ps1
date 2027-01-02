@@ -61,7 +61,13 @@ try {
     }
     Say 'checksum verified'
 
-    Expand-Archive $zip -DestinationPath (Join-Path $work 'x') -Force
+    # Not Expand-Archive: launched from pwsh 7, Windows PowerShell 5.1 can inherit
+    # PSModulePath and load pwsh's Microsoft.PowerShell.Archive module instead of its
+    # own, whose Expand-Archive calls ZipFile.ExtractToDirectory with an overload 5.1
+    # doesn't have ("Cannot find an overload ... argument count: 3"). The two-argument
+    # .NET API has no module to get shadowed.
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    [System.IO.Compression.ZipFile]::ExtractToDirectory($zip, (Join-Path $work 'x'))
     $exe = Get-ChildItem (Join-Path $work 'x') -Recurse -Filter 'ferry.exe' | Select-Object -First 1
     if (-not $exe) { throw "ferryman: $asset did not contain ferry.exe" }
 
